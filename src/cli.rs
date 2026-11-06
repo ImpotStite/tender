@@ -32,6 +32,7 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
             | Some("--version")
             | Some("-V")
             | Some("--snapshot")
+            | Some("--preview")
     ) {
         #[cfg(windows)]
         let _ = crossterm::ansi_support::supports_ansi();
@@ -71,6 +72,10 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
             Some(0)
         }
         Some("--snapshot") => Some(crate::snapshot::export()),
+        Some("--preview") => {
+            let scene = args.get(1).map(String::as_str).unwrap_or("welcome");
+            Some(crate::snapshot::preview(scene))
+        }
         _ => None,
     }
 }

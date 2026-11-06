@@ -60,7 +60,17 @@ jobs:
       - name: Create GitHub Release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
         run: |
-          gh release create "${{ github.ref_name }}" dist/* \
-            --title "Tender ${{ github.ref_name }}" \
-            --notes-file CHANGELOG.md
+          VERSION="${TAG#v}"
+          NOTES="$(awk -v ver="$VERSION" '
+            $0 == "## " ver {p=1; next}
+            p && /^## / {exit}
+            p
+          ' CHANGELOG.md | sed '/^[[:space:]]*$/d')"
+          if [ -z "$NOTES" ]; then
+            NOTES="Tender ${VERSION}"
+          fi
+          gh release create "$TAG" dist/* \
+            --title "Tender ${VERSION}" \
+            --notes "$NOTES"

@@ -1,7 +1,12 @@
 use std::fs;
+use std::io::stdout;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
+use crossterm::event::{self, Event, KeyCode};
+use crossterm::execute;
+use crossterm::terminal::SetTitle;
 use ratatui::backend::TestBackend;
 use ratatui::style::Color;
 use ratatui::style::Modifier;
@@ -66,9 +71,66 @@ pub fn export() -> i32 {
     }
 }
 
+pub fn preview(scene: &str) -> i32 {
+    ui::freeze_anim(Some((true, 2)));
+    let built = match scene {
+        "welcome" | "" => scene_welcome(),
+        "conversation" | "chat" => scene_chat(),
+        other => {
+            eprintln!("Unknown preview scene: {other}");
+            return 2;
+        }
+    };
+    let mut app = match built {
+        Ok(app) => app,
+        Err(err) => {
+            eprintln!("{err}");
+            return 1;
+        }
+    };
+    let ms = std::env::var("TENDER_PREVIEW_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(4000);
+    let _ = execute!(stdout(), SetTitle("Tender"));
+    let mut terminal = ratatui::init();
+    let _restore = PreviewRestore;
+    let deadline = Instant::now() + Duration::from_millis(ms);
+    loop {
+        if terminal.draw(|frame| ui::draw(frame, &mut app)).is_err() {
+            return 1;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        match event::poll(Duration::from_millis(50)) {
+            Ok(true) => {
+                if let Ok(Event::Key(key)) = event::read() {
+                    if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+                        break;
+                    }
+                }
+            }
+            Ok(false) => {}
+            Err(_) => break,
+        }
+    }
+    0
+}
+
+struct PreviewRestore;
+
+impl Drop for PreviewRestore {
+    fn drop(&mut self) {
+        ratatui::restore();
+    }
+}
+
 fn scene_welcome() -> Result<App, String> {
     let mut app = App::demo()?;
     app.theme_id = ThemeId::Engine;
+    app.input.clear();
+    app.cursor = 0;
     Ok(app)
 }
 
@@ -300,7 +362,7 @@ $regular = [System.Drawing.FontStyle]::Regular
 $boldStyle = [System.Drawing.FontStyle]::Bold
 $pixel = [System.Drawing.GraphicsUnit]::Pixel
 $fontName = "Consolas"
-foreach ($name in @("Cascadia Mono", "Cascadia Code", "Consolas", "Courier New")) {
+foreach ($name in @("Geist Mono", "Cascadia Mono", "Cascadia Code", "Consolas", "Courier New")) {
     $probe = [System.Drawing.Font]::new($name, 13, $regular, $pixel)
     if ($probe.Name -eq $name -or $probe.FontFamily.Name -eq $name) {
         $fontName = $name
