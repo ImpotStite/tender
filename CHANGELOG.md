@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.2
+
+- Fix Linux and macOS builds (`crossterm::ansi_support` is Windows-only)
+
 ## 0.1.1
 
 - macOS binaries for Apple Silicon and Intel

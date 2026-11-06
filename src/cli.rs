@@ -33,6 +33,7 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
             | Some("-V")
             | Some("--snapshot")
     ) {
+        #[cfg(windows)]
         let _ = crossterm::ansi_support::supports_ansi();
     }
     match args.first().map(String::as_str) {
