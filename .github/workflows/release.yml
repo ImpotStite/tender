@@ -23,16 +23,26 @@ jobs:
             target: x86_64-pc-windows-msvc
             artifact: tender-x86_64-pc-windows-msvc.exe
             bin: tender.exe
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: tender-aarch64-apple-darwin
+            bin: tender
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            artifact: tender-x86_64-apple-darwin
+            bin: tender
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - name: Build
-        run: cargo build --release --locked
+        run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Package
         shell: bash
         run: |
           mkdir -p dist
-          cp "target/release/${{ matrix.bin }}" "dist/${{ matrix.artifact }}"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.artifact }}"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}

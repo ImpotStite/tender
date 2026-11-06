@@ -31,7 +31,7 @@ Tender is not affiliated with FortyTwo Network.
 
 ### Install
 
-Download a Windows or Linux binary from the [GitHub Releases](https://github.com/ImpotStite/tender/releases) page, or build from source:
+Download a Windows, Linux, or macOS binary from the [GitHub Releases](https://github.com/ImpotStite/tender/releases) page, or build from source:
 
     cargo install --path .
     tender --version
@@ -60,16 +60,12 @@ No API key is bundled with the source. Set one through the first-launch menu, or
 | FORTYTWO_API_KEY | API key. Overrides the key saved from the first-launch menu. |
 | FORTYTWO_BASE_URL | API endpoint. Overrides the saved endpoint. Defaults to `https://api.fortytwo.network/v1`. |
 | TENDER_DIR | Root folder for `history/` and `config.json`. |
-| FORTYTWO_ENGINE_DIR | Compatibility alias for `TENDER_DIR`. |
-| FORTYTWO_DIR | Older compatibility alias for `TENDER_DIR`. |
 | config.json | Stores preferences, the API key, the endpoint, the global system prompt, and the TUI draft. |
 
 Default data location:
 
 - While developing with Cargo (`target/debug` or `target/release`): the project folder.
 - Installed or standalone binary: `%APPDATA%\tender` on Windows, `$XDG_CONFIG_HOME/tender` or `~/.config/tender` elsewhere.
-
-Previous `fortytwo-engine` or `fortytwo` config folders are renamed to `tender` on the first run. A previous `historique/` folder is renamed to `history/`.
 
 ---
 

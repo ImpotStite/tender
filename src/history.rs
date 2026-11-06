@@ -90,11 +90,9 @@ pub struct Listed {
 }
 
 pub fn base_dir() -> PathBuf {
-    for var in ["TENDER_DIR", "FORTYTWO_ENGINE_DIR", "FORTYTWO_DIR"] {
-        if let Ok(root) = std::env::var(var) {
-            if !root.trim().is_empty() {
-                return PathBuf::from(root);
-            }
+    if let Ok(root) = std::env::var("TENDER_DIR") {
+        if !root.trim().is_empty() {
+            return PathBuf::from(root);
         }
     }
     cargo_project_dir().unwrap_or_else(user_config_dir)
@@ -157,41 +155,12 @@ fn platform_config_parent() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-fn resolve_app_dir(parent: &Path) -> PathBuf {
-    let current = parent.join("tender");
-    if current.exists() {
-        return current;
-    }
-    for name in ["fortytwo-engine", "fortytwo"] {
-        let legacy = parent.join(name);
-        if legacy.exists() {
-            if fs::rename(&legacy, &current).is_ok() {
-                return current;
-            }
-            return legacy;
-        }
-    }
-    current
-}
-
 fn user_config_dir() -> PathBuf {
-    resolve_app_dir(&platform_config_parent())
-}
-
-fn resolve_history_dir(root: &Path) -> PathBuf {
-    let current = root.join("history");
-    let legacy = root.join("historique");
-    if !current.exists() && legacy.exists() {
-        if fs::rename(&legacy, &current).is_ok() {
-            return current;
-        }
-        return legacy;
-    }
-    current
+    platform_config_parent().join("tender")
 }
 
 pub fn dir() -> PathBuf {
-    resolve_history_dir(&base_dir())
+    base_dir().join("history")
 }
 
 pub fn config_path() -> PathBuf {
@@ -663,48 +632,11 @@ mod tests {
 
     #[test]
     fn app_config_dir_is_named_tender() {
-        let root = std::env::temp_dir().join(format!("tender-cfg-{}-name", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
         assert_eq!(
-            resolve_app_dir(&root)
+            user_config_dir()
                 .file_name()
                 .and_then(|name| name.to_str()),
             Some("tender")
         );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn migrates_legacy_app_config_folder() {
-        let root =
-            std::env::temp_dir().join(format!("tender-cfg-{}-migrate", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let legacy = root.join("fortytwo-engine");
-        fs::create_dir_all(&legacy).unwrap();
-        fs::write(legacy.join("config.json"), "{}").unwrap();
-        let resolved = resolve_app_dir(&root);
-        assert_eq!(resolved, root.join("tender"));
-        assert!(resolved.join("config.json").exists());
-        assert!(!legacy.exists());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn migrates_legacy_history_folder() {
-        let root = std::env::temp_dir().join(format!(
-            "tender-hist-{}-migrate",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        let legacy = root.join("historique");
-        fs::create_dir_all(&legacy).unwrap();
-        fs::write(legacy.join("note.txt"), "kept").unwrap();
-        let resolved = resolve_history_dir(&root);
-        assert_eq!(resolved, root.join("history"));
-        assert!(resolved.join("note.txt").exists());
-        assert!(!legacy.exists());
-        assert_eq!(resolve_history_dir(&root), root.join("history"));
-        let _ = fs::remove_dir_all(&root);
     }
 }
