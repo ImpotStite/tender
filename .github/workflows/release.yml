@@ -63,6 +63,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           VERSION="${TAG#v}"
+          : > /tmp/release-notes.md
           gh release create "$TAG" dist/* \
             --title "Tender ${VERSION}" \
-            --notes ""
+            --notes-file /tmp/release-notes.md
