@@ -1,0 +1,8 @@
+{
+  "model": "qwen/qwen3.8-27b",
+  "effort": "low",
+  "max_tokens": 2048,
+  "show_reasoning": false,
+  "theme": "engine",
+  "endpoint": "https://api.fortytwo.network/v1"
+}

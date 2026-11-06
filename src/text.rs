@@ -1,0 +1,343 @@
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+pub fn char_width(ch: char) -> usize {
+    UnicodeWidthChar::width(ch).unwrap_or(1).max(1)
+}
+
+pub fn display_width(s: &str) -> usize {
+    UnicodeWidthStr::width(s)
+}
+
+/// Finds `needle` without matching case and returns byte indices aligned with
+/// character boundaries in the original text.
+pub fn find_ignore_case(haystack: &str, needle: &str) -> Option<(usize, usize)> {
+    let needle_lower = needle.to_lowercase();
+    if needle_lower.is_empty() {
+        return None;
+    }
+    let hay_lower = haystack.to_lowercase();
+    let start_low = hay_lower.find(&needle_lower)?;
+    let end_low = start_low + needle_lower.len();
+    let mut orig_i = 0usize;
+    let mut low_i = 0usize;
+    let mut start = None;
+    let mut end = haystack.len();
+    for ch in haystack.chars() {
+        let folded: String = ch.to_lowercase().collect();
+        let next_low = low_i + folded.len();
+        let next_orig = orig_i + ch.len_utf8();
+        if start.is_none() && low_i <= start_low && next_low > start_low {
+            start = Some(orig_i);
+        }
+        if next_low >= end_low {
+            end = next_orig;
+            break;
+        }
+        orig_i = next_orig;
+        low_i = next_low;
+    }
+    let start = start?;
+    if end <= start {
+        return None;
+    }
+    Some((start, end))
+}
+
+pub fn clip(s: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if display_width(s) <= width {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut col = 0;
+    let limit = width.saturating_sub(1);
+    for ch in s.chars() {
+        let cw = char_width(ch);
+        if col + cw > limit {
+            break;
+        }
+        out.push(ch);
+        col += cw;
+    }
+    out.push('…');
+    out
+}
+
+pub struct InputLayout {
+    pub lines: Vec<String>,
+    pub starts: Vec<usize>,
+    pub cursor_line: usize,
+    pub cursor_col: usize,
+    pub cursor_char_col: usize,
+}
+
+pub fn layout_input(text: &str, cursor: usize, width: usize) -> InputLayout {
+    let width = width.max(1);
+    let chars: Vec<char> = text.chars().collect();
+    let mut lines = Vec::new();
+    let mut starts = vec![0];
+    let mut current = String::new();
+    let mut col = 0usize;
+    let mut cursor_line = 0usize;
+    let mut cursor_col = 0usize;
+    let mut cursor_char_col = 0usize;
+    let mut recorded = false;
+
+    for i in 0..=chars.len() {
+        if i == chars.len() {
+            if i == cursor {
+                cursor_line = lines.len();
+                cursor_col = col;
+                cursor_char_col = current.chars().count();
+                recorded = true;
+            }
+            break;
+        }
+        let ch = chars[i];
+        if ch == '\n' {
+            if i == cursor {
+                cursor_line = lines.len();
+                cursor_col = col;
+                cursor_char_col = current.chars().count();
+                recorded = true;
+            }
+            lines.push(std::mem::take(&mut current));
+            col = 0;
+            starts.push(i + 1);
+            continue;
+        }
+        let cw = char_width(ch);
+        let wraps = col + cw > width && col > 0;
+        if i == cursor {
+            if wraps {
+                cursor_line = lines.len() + 1;
+                cursor_col = 0;
+                cursor_char_col = 0;
+            } else {
+                cursor_line = lines.len();
+                cursor_col = col;
+                cursor_char_col = current.chars().count();
+            }
+            recorded = true;
+        }
+        if wraps {
+            lines.push(std::mem::take(&mut current));
+            col = 0;
+            starts.push(i);
+        }
+        current.push(ch);
+        col += cw;
+    }
+    lines.push(current);
+    if lines.is_empty() {
+        lines.push(String::new());
+        starts = vec![0];
+    }
+    if !recorded {
+        cursor_line = lines.len().saturating_sub(1);
+        cursor_col = 0;
+        cursor_char_col = 0;
+    }
+    InputLayout {
+        lines,
+        starts,
+        cursor_line,
+        cursor_col,
+        cursor_char_col,
+    }
+}
+
+pub fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    for para in text.split('\n') {
+        if para.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let mut line = String::new();
+        let mut col = 0usize;
+        let mut last_space: Option<usize> = None;
+        for ch in para.chars() {
+            let cw = char_width(ch);
+            if col + cw > width && !line.is_empty() {
+                if let Some(byte) = last_space {
+                    let rest = line[byte + 1..].to_string();
+                    line.truncate(byte);
+                    lines.push(std::mem::take(&mut line));
+                    line = rest;
+                    col = display_width(&line);
+                    last_space = None;
+                    if col + cw > width && col > 0 {
+                        lines.push(std::mem::take(&mut line));
+                        col = 0;
+                    }
+                } else {
+                    lines.push(std::mem::take(&mut line));
+                    col = 0;
+                }
+            }
+            if ch == ' ' {
+                last_space = Some(line.len());
+            }
+            line.push(ch);
+            col += cw;
+        }
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+pub struct ThinkFilter {
+    open: bool,
+    buf: String,
+}
+
+fn trailing_tag_prefix_len(text: &str, tag: &str) -> usize {
+    let text = text.as_bytes();
+    let tag = tag.as_bytes();
+    (1..tag.len())
+        .rev()
+        .find(|size| {
+            let suffix = *size;
+            text.len() >= suffix && text[text.len() - suffix..] == tag[..suffix]
+        })
+        .unwrap_or(0)
+}
+
+impl ThinkFilter {
+    pub fn new() -> Self {
+        Self {
+            open: false,
+            buf: String::new(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.open = false;
+        self.buf.clear();
+    }
+
+    pub fn finish(&mut self) -> (String, String) {
+        let remainder = std::mem::take(&mut self.buf);
+        let result = if self.open {
+            (String::new(), remainder)
+        } else {
+            (remainder, String::new())
+        };
+        self.reset();
+        result
+    }
+
+    pub fn feed(&mut self, chunk: &str) -> (String, String) {
+        self.buf.push_str(chunk);
+        let mut visible = String::new();
+        let mut hidden = String::new();
+        loop {
+            if self.open {
+                if let Some(end) = self.buf.find("</think>") {
+                    hidden.push_str(&self.buf[..end]);
+                    self.buf.drain(..end + "</think>".len());
+                    self.open = false;
+                    continue;
+                }
+                let keep = trailing_tag_prefix_len(&self.buf, "</think>");
+                let cut = self.buf.len() - keep;
+                hidden.push_str(&self.buf[..cut]);
+                self.buf.drain(..cut);
+                break;
+            }
+            if let Some(start) = self.buf.find("<think>") {
+                visible.push_str(&self.buf[..start]);
+                self.buf.drain(..start + "<think>".len());
+                self.open = true;
+                continue;
+            }
+            let hold = trailing_tag_prefix_len(&self.buf, "<think>");
+            let cut = self.buf.len() - hold;
+            visible.push_str(&self.buf[..cut]);
+            self.buf.drain(..cut);
+            break;
+        }
+        (visible, hidden)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wraps_on_word() {
+        let lines = wrap_words("hello world", 8);
+        assert_eq!(lines, vec!["hello".to_string(), "world".to_string()]);
+    }
+
+    #[test]
+    fn cursor_at_end() {
+        let layout = layout_input("ab", 2, 10);
+        assert_eq!(layout.cursor_line, 0);
+        assert_eq!(layout.cursor_col, 2);
+    }
+
+    #[test]
+    fn cursor_before_wrap() {
+        let layout = layout_input("ab", 1, 1);
+        assert_eq!(layout.lines, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(layout.cursor_line, 1);
+        assert_eq!(layout.cursor_col, 0);
+    }
+
+    #[test]
+    fn strips_think_tags() {
+        let mut filter = ThinkFilter::new();
+        let (visible, hidden) = filter.feed("A<think>secret</think>B");
+        assert_eq!(visible, "AB");
+        assert_eq!(hidden, "secret");
+    }
+
+    #[test]
+    fn strips_think_tags_streamed_in_chunks() {
+        let mut filter = ThinkFilter::new();
+        let (v1, h1) = filter.feed("Debut <thi");
+        assert_eq!(v1, "Debut ");
+        assert_eq!(h1, "");
+
+        let (v2, h2) = filter.feed("nk>analyse profonde</thi");
+        assert_eq!(v2, "");
+        assert_eq!(h2, "analyse profonde");
+
+        let (v3, h3) = filter.feed("nk> suite");
+        assert_eq!(v3, " suite");
+        assert_eq!(h3, "");
+    }
+
+    #[test]
+    fn clips_string_with_ellipsis() {
+        assert_eq!(clip("Hello", 4), "Hel…");
+        assert_eq!(clip("Court", 10), "Court");
+        assert_eq!(clip("Test", 0), "");
+    }
+
+    #[test]
+    fn computes_display_width() {
+        assert_eq!(display_width("abc"), 3);
+        assert_eq!(display_width("éàç"), 3);
+    }
+
+    #[test]
+    fn finds_case_insensitive_ranges_on_char_boundaries() {
+        assert_eq!(find_ignore_case("Hello ÉTÉ", "été"), Some((6, 11)));
+        let dotted = find_ignore_case("AİB", "i\u{0307}").expect("match");
+        let hay = "AİB";
+        assert!(hay.is_char_boundary(dotted.0));
+        assert!(hay.is_char_boundary(dotted.1));
+        assert_eq!(&hay[dotted.0..dotted.1], "İ");
+        assert_eq!(find_ignore_case("abc", ""), None);
+    }
+}

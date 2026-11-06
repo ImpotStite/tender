@@ -1,0 +1,837 @@
+use std::future::Future;
+
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
+};
+use ratatui::text::Line;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::task::JoinHandle;
+
+use crate::api::{self, Delta, DEFAULT_MODEL, SYSTEM};
+use crate::history::{self, Conversation};
+use crate::runtime;
+use crate::text::ThinkFilter;
+use crate::theme::ThemeId;
+
+mod commands;
+mod input;
+mod palette;
+mod stream;
+
+pub const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+pub const COMMANDS: [(&str, &str); 22] = [
+    ("/help", "show help and available commands"),
+    ("/sessions", "open the session manager (Left or Ctrl+O)"),
+    ("/cost", "show API usage and estimated costs"),
+    ("/undo", "undo the last turn and restore its prompt"),
+    ("/copy", "copy the last response (or /copy code)"),
+    ("/fork", "duplicate the current conversation"),
+    ("/title", "rename the current conversation"),
+    ("/palette", "open the action palette (Ctrl+P)"),
+    ("/search", "search this conversation (Ctrl+F)"),
+    ("/reasoning", "toggle reasoning display (Ctrl+T)"),
+    ("/theme", "choose a theme from the selection menu"),
+    ("/history", "list saved conversations"),
+    ("/open", "resume a conversation by number"),
+    ("/delete", "delete a saved conversation by number"),
+    ("/export", "export a conversation as Markdown"),
+    ("/new", "start a new conversation"),
+    ("/system", "view or set the global system prompt"),
+    ("/effort", "choose reasoning effort from the selection menu"),
+    ("/max-tokens", "set the response token limit"),
+    ("/models", "list available models"),
+    ("/model", "choose a model from the selection menu"),
+    ("/setup", "set the API key and endpoint"),
+];
+
+#[derive(Clone, Debug)]
+pub struct PaletteItem {
+    pub label: String,
+    pub description: String,
+    pub action: PaletteAction,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChoiceMenu {
+    Model,
+    Effort,
+    Theme,
+}
+
+#[derive(Clone, Debug)]
+pub enum PaletteAction {
+    OpenModelMenu,
+    OpenEffortMenu,
+    OpenThemeMenu,
+    SetModel(String),
+    SetTheme(ThemeId),
+    OpenConversation(usize),
+    OpenSessionPicker,
+    OpenStats,
+    ForkSession,
+    NewConversation,
+    ToggleReasoning,
+    SetEffort(String),
+    ExportMarkdown,
+    CopyLastResponse,
+    CopyLastCode,
+    UndoLastTurn,
+    OpenHelp,
+    Quit,
+}
+
+pub fn base64_encode(data: &[u8]) -> String {
+    const CHARSET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+
+        out.push(CHARSET[(b0 >> 2) as usize] as char);
+        out.push(CHARSET[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(CHARSET[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(CHARSET[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub fn copy_to_clipboard(text: &str) {
+    use std::io::Write;
+    let encoded = base64_encode(text.as_bytes());
+    let _ = write!(std::io::stdout(), "\x1b]52;c;{}\x07", encoded);
+    let _ = std::io::stdout().flush();
+}
+
+pub fn extract_last_code_block(body: &str) -> Option<String> {
+    let mut in_block = false;
+    let mut current_block = Vec::new();
+    let mut last_block = None;
+    for line in body.lines() {
+        if line.trim_start().starts_with("```") {
+            if in_block {
+                in_block = false;
+                if !current_block.is_empty() {
+                    last_block = Some(current_block.join("\n"));
+                }
+                current_block.clear();
+            } else {
+                in_block = true;
+                current_block.clear();
+            }
+        } else if in_block {
+            current_block.push(line);
+        }
+    }
+    last_block
+}
+
+pub fn model_context_limit(_model: &str) -> u32 {
+    api::CONTEXT_TOKENS
+}
+
+pub fn format_tokens(n: u32) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f32 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f32 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+pub fn estimate_cost(_model: &str, tokens_in: u32, tokens_out: u32, tokens_cached: u32) -> f64 {
+    let cached = tokens_cached.min(tokens_in);
+    let fresh = tokens_in - cached;
+    (fresh as f64 / 1_000_000.0) * api::PRICE_INPUT_PER_M
+        + (cached as f64 / 1_000_000.0) * api::PRICE_CACHED_PER_M
+        + (tokens_out as f64 / 1_000_000.0) * api::PRICE_OUTPUT_PER_M
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    User,
+    Assistant,
+    Queued,
+    Note,
+    Error,
+}
+
+pub struct Message {
+    pub kind: Kind,
+    pub body: String,
+    pub reasoning: String,
+    pub pending: bool,
+    pub tokens_in: Option<u32>,
+    pub tokens_out: Option<u32>,
+    pub tokens_cached: Option<u32>,
+}
+
+impl Message {
+    fn user(body: String) -> Self {
+        Self {
+            kind: Kind::User,
+            body,
+            reasoning: String::new(),
+            pending: false,
+            tokens_in: None,
+            tokens_out: None,
+            tokens_cached: None,
+        }
+    }
+
+    fn queued(body: String) -> Self {
+        Self {
+            kind: Kind::Queued,
+            body,
+            reasoning: String::new(),
+            pending: false,
+            tokens_in: None,
+            tokens_out: None,
+            tokens_cached: None,
+        }
+    }
+
+    fn assistant() -> Self {
+        Self {
+            kind: Kind::Assistant,
+            body: String::new(),
+            reasoning: String::new(),
+            pending: true,
+            tokens_in: None,
+            tokens_out: None,
+            tokens_cached: None,
+        }
+    }
+
+    fn note(body: impl Into<String>) -> Self {
+        Self {
+            kind: Kind::Note,
+            body: body.into(),
+            reasoning: String::new(),
+            pending: false,
+            tokens_in: None,
+            tokens_out: None,
+            tokens_cached: None,
+        }
+    }
+
+    fn error(body: impl Into<String>) -> Self {
+        Self {
+            kind: Kind::Error,
+            body: body.into(),
+            reasoning: String::new(),
+            pending: false,
+            tokens_in: None,
+            tokens_out: None,
+            tokens_cached: None,
+        }
+    }
+}
+
+pub struct App {
+    rt: tokio::runtime::Runtime,
+    client: reqwest::Client,
+    tx: UnboundedSender<Delta>,
+    rx: UnboundedReceiver<Delta>,
+    chat_job: Option<JoinHandle<()>>,
+    models_job: Option<JoinHandle<()>>,
+    pub should_quit: bool,
+    pub messages: Vec<Message>,
+    pub input: String,
+    pub cursor: usize,
+    pub scroll: usize,
+    pub stick: bool,
+    pub view_rows: usize,
+    pub input_width: usize,
+    pub help: bool,
+    pub show_reasoning: bool,
+    pub streaming: bool,
+    pub booting: bool,
+    pub effort: String,
+    pub max_tokens: u32,
+    pub model: String,
+    pub default_system_prompt: String,
+    pub models: Vec<String>,
+    pub session_in: u32,
+    pub session_out: u32,
+    pub session_cached: u32,
+    pub sug_i: usize,
+    pub help_scroll: usize,
+    pub theme_id: ThemeId,
+    pub palette_open: bool,
+    pub palette_input: String,
+    pub palette_selected: usize,
+    pub choice_menu: Option<ChoiceMenu>,
+    pub choice_selected: usize,
+    pub search_open: bool,
+    pub search_query: String,
+    pub search_matches: usize,
+    pub session_picker_open: bool,
+    pub session_picker_selected: usize,
+    pub session_picker_preview: Option<Conversation>,
+    pub stats_open: bool,
+    pub interrupt_pending: bool,
+    pub message_queue: std::collections::VecDeque<String>,
+    pub stream_start: Option<std::time::Instant>,
+    pub stream_first_token: Option<std::time::Instant>,
+    pub stream_tokens_seen: usize,
+    pub stream_tok_per_sec: Option<f32>,
+    pub stream_rate_estimated: bool,
+    pub stream_ttft_ms: Option<u128>,
+    pub reasoning_start: Option<std::time::Instant>,
+    pub reasoning_elapsed_secs: Option<f32>,
+    pub(crate) cache_width: usize,
+    pub(crate) cache_theme: ThemeId,
+    pub(crate) cache_reasoning: bool,
+    pub(crate) cache_stable: usize,
+    pub(crate) cache_lines: Vec<Line<'static>>,
+    draft_changed_at: Option<std::time::Instant>,
+    draft_dirty: bool,
+    history: Vec<String>,
+    history_pos: Option<usize>,
+    stash: String,
+    think: ThinkFilter,
+    announce_models: bool,
+    pub conv: Conversation,
+    pending_user: Option<String>,
+    pub setup_open: bool,
+    pub setup_can_cancel: bool,
+    pub setup_env_override: bool,
+    pub setup_field: usize,
+    pub setup_key: String,
+    pub setup_endpoint: String,
+    pub setup_key_cursor: usize,
+    pub setup_endpoint_cursor: usize,
+    pub setup_error: String,
+}
+
+impl App {
+    pub fn new() -> Result<Self, String> {
+        let rt = runtime::build()?;
+        let client = api::client()?;
+        let (tx, rx) = unbounded_channel();
+        let settings = history::load_settings();
+        let mut effort = "low".to_string();
+        if let Some(saved) = settings.get("effort").and_then(serde_json::Value::as_str) {
+            if EFFORTS.contains(&saved) {
+                effort = saved.to_string();
+            }
+        }
+        let mut max_tokens = 2048u32;
+        if let Some(saved) = settings
+            .get("max_tokens")
+            .and_then(serde_json::Value::as_u64)
+        {
+            if (1..=u64::from(api::MAX_OUTPUT_TOKENS)).contains(&saved) {
+                max_tokens = saved as u32;
+            }
+        }
+        let show_reasoning = settings
+            .get("show_reasoning")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let model = match settings.get("model").and_then(serde_json::Value::as_str) {
+            Some(saved) if !saved.is_empty() => saved.to_string(),
+            _ => DEFAULT_MODEL.to_string(),
+        };
+        let theme_id = settings
+            .get("theme")
+            .and_then(serde_json::Value::as_str)
+            .and_then(ThemeId::parse)
+            .unwrap_or(ThemeId::DEFAULT);
+        let default_system_prompt = settings
+            .get("system_prompt")
+            .and_then(serde_json::Value::as_str)
+            .filter(|prompt| !prompt.trim().is_empty())
+            .unwrap_or(SYSTEM)
+            .to_string();
+        let draft = settings
+            .get("draft")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let conv = Conversation::new_with_system_prompt(&model, &default_system_prompt);
+        let messages = Vec::new();
+        let mut app = Self {
+            rt,
+            client,
+            tx,
+            rx,
+            chat_job: None,
+            models_job: None,
+            should_quit: false,
+            messages,
+            input: draft.clone(),
+            cursor: draft.chars().count(),
+            scroll: 0,
+            stick: true,
+            view_rows: 1,
+            input_width: 40,
+            help: false,
+            show_reasoning,
+            streaming: false,
+            booting: true,
+            effort,
+            max_tokens,
+            model,
+            default_system_prompt,
+            models: Vec::new(),
+            session_in: 0,
+            session_out: 0,
+            session_cached: 0,
+            sug_i: 0,
+            help_scroll: 0,
+            theme_id,
+            palette_open: false,
+            palette_input: String::new(),
+            palette_selected: 0,
+            choice_menu: None,
+            choice_selected: 0,
+            search_open: false,
+            search_query: String::new(),
+            search_matches: 0,
+            session_picker_open: false,
+            session_picker_selected: 0,
+            session_picker_preview: None,
+            stats_open: false,
+            interrupt_pending: false,
+            message_queue: std::collections::VecDeque::new(),
+            stream_start: None,
+            stream_first_token: None,
+            stream_tokens_seen: 0,
+            stream_tok_per_sec: None,
+            stream_rate_estimated: false,
+            stream_ttft_ms: None,
+            reasoning_start: None,
+            reasoning_elapsed_secs: None,
+            cache_width: 0,
+            cache_theme: theme_id,
+            cache_reasoning: false,
+            cache_stable: usize::MAX,
+            cache_lines: Vec::new(),
+            draft_changed_at: None,
+            draft_dirty: false,
+            history: Vec::new(),
+            history_pos: None,
+            stash: String::new(),
+            think: ThinkFilter::new(),
+            announce_models: false,
+            conv,
+            pending_user: None,
+            setup_open: false,
+            setup_can_cancel: false,
+            setup_env_override: false,
+            setup_field: 0,
+            setup_key: String::new(),
+            setup_endpoint: String::new(),
+            setup_key_cursor: 0,
+            setup_endpoint_cursor: 0,
+            setup_error: String::new(),
+        };
+        if api::api_key_from_settings(&settings).is_some() {
+            app.spawn_models(false);
+        } else {
+            app.open_setup();
+            app.booting = false;
+        }
+        Ok(app)
+    }
+
+    pub fn open_setup(&mut self) {
+        let settings = history::load_settings();
+        let env_key = std::env::var("FORTYTWO_API_KEY").unwrap_or_default();
+        let env_key = env_key.trim();
+        self.setup_env_override = !env_key.is_empty();
+        self.setup_key = if self.setup_env_override {
+            env_key.to_string()
+        } else {
+            settings
+                .get("api_key")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+        self.setup_endpoint = api::endpoint_from_settings(&settings);
+        self.setup_key_cursor = self.setup_key.chars().count();
+        self.setup_endpoint_cursor = self.setup_endpoint.chars().count();
+        self.setup_field = if self.setup_key.is_empty() { 0 } else { 1 };
+        self.setup_error.clear();
+        self.setup_can_cancel = api::api_key_from_settings(&settings).is_some();
+        self.setup_open = true;
+        self.help = false;
+        self.palette_open = false;
+        self.choice_menu = None;
+        self.search_open = false;
+        self.session_picker_open = false;
+        self.stats_open = false;
+    }
+
+    pub fn submit_setup(&mut self) {
+        let (key, endpoint) = match api::validate_setup(&self.setup_key, &self.setup_endpoint) {
+            Ok(value) => value,
+            Err(error) => {
+                self.setup_error = error.to_string();
+                if self.setup_key.trim().is_empty() {
+                    self.setup_field = 0;
+                } else {
+                    self.setup_field = 1;
+                }
+                return;
+            }
+        };
+        self.setup_key = key.clone();
+        self.setup_endpoint = endpoint.clone();
+        self.setup_key_cursor = self.setup_key.chars().count();
+        self.setup_endpoint_cursor = self.setup_endpoint.chars().count();
+        let mut patch = self.settings_patch();
+        patch["api_key"] = serde_json::json!(key);
+        patch["endpoint"] = serde_json::json!(endpoint);
+        patch["setup_complete"] = serde_json::json!(true);
+        if let Err(error) = history::save_settings(&patch) {
+            self.setup_error = format!("Could not save the configuration: {error}");
+            return;
+        }
+        self.setup_open = false;
+        self.setup_error.clear();
+        self.draft_dirty = false;
+        self.draft_changed_at = None;
+        self.booting = true;
+        self.spawn_models(false);
+        self.push(Message::note("API configuration saved."));
+    }
+
+    pub fn demo() -> Result<Self, String> {
+        let mut app = Self::new()?;
+        if let Some(job) = app.models_job.take() {
+            job.abort();
+        }
+        app.booting = false;
+        app.streaming = false;
+        app.setup_open = false;
+        if app.models.is_empty() {
+            app.models.push(app.model.clone());
+        }
+        app.session_in = 48_200;
+        app.session_out = 860;
+        app.session_cached = 12_400;
+        Ok(app)
+    }
+
+    pub fn seed_turn(&mut self, user: &str, answer: &str, reasoning: &str) {
+        self.messages.push(Message::user(user.to_string()));
+        let mut assistant = Message::assistant();
+        assistant.body = answer.to_string();
+        assistant.reasoning = reasoning.to_string();
+        assistant.pending = false;
+        assistant.tokens_in = Some(48_200);
+        assistant.tokens_out = Some(240);
+        assistant.tokens_cached = Some(12_400);
+        self.messages.push(assistant);
+        self.booting = false;
+        self.cache_width = 0;
+    }
+
+    pub fn seed_streaming(&mut self, user: &str, partial: &str) {
+        self.messages.push(Message::user(user.to_string()));
+        let mut assistant = Message::assistant();
+        assistant.body = partial.to_string();
+        assistant.pending = true;
+        self.messages.push(assistant);
+        self.booting = false;
+        self.streaming = true;
+        self.stream_tok_per_sec = Some(28.4);
+        self.stream_ttft_ms = Some(640);
+        self.stream_rate_estimated = true;
+        self.cache_width = 0;
+    }
+
+    pub fn theme(&self) -> crate::theme::Theme {
+        crate::theme::Theme::get(self.theme_id)
+    }
+
+    pub fn new_conversation(&self) -> Conversation {
+        Conversation::new_with_system_prompt(&self.model, &self.default_system_prompt)
+    }
+
+    pub fn update_session_preview(&mut self) {
+        let items = history::list();
+        if let Some(item) = items.get(self.session_picker_selected) {
+            self.session_picker_preview = history::load(&item.path);
+        } else {
+            self.session_picker_preview = None;
+        }
+    }
+
+    fn settings_patch(&self) -> serde_json::Value {
+        serde_json::json!({
+            "model": self.model,
+            "effort": self.effort,
+            "max_tokens": self.max_tokens,
+            "show_reasoning": self.show_reasoning,
+            "theme": self.theme_id.as_str(),
+            "system_prompt": self.default_system_prompt,
+            "draft": self.input,
+        })
+    }
+
+    fn persist_settings(&self) -> Result<(), String> {
+        history::save_settings(&self.settings_patch())
+    }
+
+    fn save_config(&mut self) {
+        match self.persist_settings() {
+            Ok(()) => {
+                self.draft_dirty = false;
+                self.draft_changed_at = None;
+            }
+            Err(error) => {
+                self.draft_dirty = false;
+                self.draft_changed_at = None;
+                self.push(Message::error(format!("Could not save settings: {error}")));
+            }
+        }
+    }
+
+    pub fn save_draft_if_due(&mut self) -> bool {
+        let due = self
+            .draft_changed_at
+            .is_some_and(|changed| changed.elapsed() >= std::time::Duration::from_millis(500));
+        if self.draft_dirty && due {
+            self.save_config();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn flush_settings(&mut self) -> Result<(), String> {
+        if !self.draft_dirty {
+            return Ok(());
+        }
+        self.persist_settings()?;
+        self.draft_dirty = false;
+        self.draft_changed_at = None;
+        Ok(())
+    }
+
+    fn record(&mut self, partial: bool) {
+        let Some(user) = self.pending_user.take() else {
+            return;
+        };
+        let Some(last) = self.messages.last() else {
+            return;
+        };
+        if last.kind != Kind::Assistant || last.body.trim().is_empty() {
+            return;
+        }
+        let body = last.body.clone();
+        let reasoning = last.reasoning.clone();
+        self.conv.model = self.model.clone();
+        self.conv.messages.push(history::Entry::user(user));
+        let mut assistant = history::Entry::assistant(body, partial);
+        assistant.reasoning = reasoning;
+        self.conv.messages.push(assistant);
+        if let Err(error) = history::save(&mut self.conv) {
+            self.push(Message::error(error));
+        }
+    }
+
+    pub fn suggestions(&self) -> Vec<(String, String)> {
+        let text = self.input.trim();
+        if self.input.contains('\n') {
+            return Vec::new();
+        }
+
+        if text.starts_with('/') {
+            return COMMANDS
+                .iter()
+                .filter(|(name, _)| name.starts_with(text))
+                .map(|(name, desc)| (name.to_string(), desc.to_string()))
+                .collect();
+        }
+
+        Vec::new()
+    }
+
+    pub fn drain(&mut self) -> bool {
+        let mut any = false;
+        while let Ok(delta) = self.rx.try_recv() {
+            self.on_delta(delta);
+            any = true;
+        }
+        any
+    }
+}
+
+fn clip_note(text: &str) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = flat.chars();
+    let clipped: String = chars.by_ref().take(80).collect();
+    if chars.next().is_some() {
+        format!("{clipped}…")
+    } else if clipped.is_empty() {
+        "(vide)".to_string()
+    } else {
+        clipped
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(job) = self.chat_job.take() {
+            job.abort();
+        }
+        if let Some(job) = self.models_job.take() {
+            job.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_base64_accurately() {
+        assert_eq!(base64_encode(b"hello world"), "aGVsbG8gd29ybGQ=");
+        assert_eq!(base64_encode(b"Tender"), "VGVuZGVy");
+        assert_eq!(base64_encode(b""), "");
+    }
+
+    #[test]
+    fn extracts_last_code_block_properly() {
+        let text = "Here's the code:\n```rust\nfn main() {}\n```\nAnd another:\n```python\nprint('hello')\n```\nDone.";
+        let extracted = extract_last_code_block(text);
+        assert_eq!(extracted, Some("print('hello')".to_string()));
+
+        let no_code = "Plain text without code.";
+        assert_eq!(extract_last_code_block(no_code), None);
+    }
+
+    #[test]
+    fn computes_context_limits_and_formats() {
+        assert_eq!(model_context_limit("qwen/qwen3.8-27b"), api::CONTEXT_TOKENS);
+        assert_eq!(model_context_limit("autre"), api::CONTEXT_TOKENS);
+        assert_eq!(api::CONTEXT_TOKENS, 262_144);
+        assert_eq!(api::MAX_OUTPUT_TOKENS, 235_929);
+
+        assert_eq!(format_tokens(500), "500");
+        assert_eq!(format_tokens(15_400), "15.4k");
+        assert_eq!(format_tokens(1_000_000), "1.0M");
+    }
+
+    #[test]
+    fn estimates_costs_accurately() {
+        let cost = estimate_cost("qwen/qwen3.8-27b", 1_000_000, 1_000_000, 0);
+        assert!((cost - 2.975).abs() < 1e-9);
+
+        let cached = estimate_cost("qwen/qwen3.8-27b", 1_000_000, 0, 1_000_000);
+        assert!((cached - 0.085).abs() < 1e-9);
+
+        let partial = estimate_cost("qwen/qwen3.8-27b", 1_000_000, 0, 200_000);
+        assert!((partial - 0.357).abs() < 1e-9);
+    }
+
+    #[test]
+    fn queues_messages_during_streaming() {
+        let mut app = App::new().expect("app initialization failed");
+        app.streaming = true;
+        app.input = "Mon message next".to_string();
+        app.submit();
+
+        assert_eq!(app.message_queue.len(), 1);
+        assert_eq!(app.message_queue[0], "Mon message next");
+        assert!(app
+            .messages
+            .iter()
+            .any(|m| m.kind == Kind::Queued && m.body == "Mon message next"));
+    }
+
+    #[test]
+    fn cancels_the_queue_when_generation_stops() {
+        let mut app = App::new().expect("app initialization failed");
+        app.streaming = true;
+        app.messages.push(Message::queued("suite".to_string()));
+        app.message_queue.push_back("suite".to_string());
+        app.stop();
+        assert!(app.message_queue.is_empty());
+        assert!(!app.streaming);
+        assert!(!app
+            .messages
+            .iter()
+            .any(|message| message.kind == Kind::Queued));
+        assert!(app
+            .messages
+            .iter()
+            .any(|message| { message.kind == Kind::Note && message.body.contains("cancelled") }));
+    }
+
+    #[test]
+    fn opens_session_picker_on_left_arrow_at_empty_input() {
+        let mut app = App::new().expect("app initialization failed");
+        app.input = String::new();
+        app.cursor = 0;
+        app.session_picker_open = false;
+
+        app.setup_open = false;
+        app.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert!(app.session_picker_open);
+    }
+
+    #[test]
+    fn mouse_wheel_moves_one_line_and_page_keys_move_a_screen() {
+        let mut app = App::new().expect("app initialization failed");
+        app.scroll = 40;
+        app.view_rows = 24;
+        app.stick = true;
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.scroll, 39);
+        assert!(!app.stick);
+        app.page(1);
+        assert_eq!(app.scroll, 62);
+    }
+
+    #[test]
+    fn setup_menu_edits_the_active_field_and_rejects_an_empty_key() {
+        let mut app = App::new().expect("app initialization failed");
+        app.setup_open = true;
+        app.setup_can_cancel = true;
+        app.setup_field = 0;
+        app.setup_key.clear();
+        app.setup_key_cursor = 0;
+        app.setup_endpoint = "https://example.test/v1".to_string();
+        app.setup_endpoint_cursor = app.setup_endpoint.chars().count();
+
+        app.on_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+        assert_eq!(app.setup_key, "k");
+        app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.setup_field, 1);
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.setup_open);
+
+        app.setup_open = true;
+        app.setup_can_cancel = false;
+        app.setup_field = 0;
+        app.setup_key.clear();
+        app.setup_key_cursor = 0;
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.setup_open);
+        assert!(app.setup_error.contains("API key"));
+    }
+}

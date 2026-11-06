@@ -1,0 +1,9 @@
+/target/
+/shots/
+/captures/
+/historique/
+/history/
+/config.json
+/.env
+/__pycache__/
+*.py[cod]
