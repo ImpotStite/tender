@@ -4,6 +4,10 @@ An unofficial terminal client, TUI and CLI, for the FortyTwo Network API (OpenAI
 
 Tender is not affiliated with FortyTwo Network.
 
+![Welcome screen](docs/screenshots/welcome.png)
+
+![Conversation](docs/screenshots/conversation.png)
+
 ---
 
 ## Features
@@ -24,6 +28,13 @@ Tender is not affiliated with FortyTwo Network.
 - [Rust and Cargo](https://rustup.rs/) (Rust 2021 edition or later).
 - A FortyTwo Network API key.
 - A modern terminal with ANSI and UTF-8 support, such as Windows Terminal, WezTerm, Alacritty, Kitty, or iTerm2.
+
+### Install
+
+Download a Windows or Linux binary from the [GitHub Releases](https://github.com/ImpotStite/tender/releases) page, or build from source:
+
+    cargo install --path .
+    tender --version
 
 ### Build and run
 

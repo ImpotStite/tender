@@ -262,10 +262,10 @@ fn draw_header_meta(frame: &mut Frame, area: Rect, app: &App) {
     );
     let right = format!("{theme_name} ");
     let used =
-        display_width("  contexte ") + bar_w + display_width(&left_tail) + display_width(&right);
+        display_width("  context ") + bar_w + display_width(&left_tail) + display_width(&right);
     let mut spans = vec![
         Span::styled(
-            "  contexte ",
+            "  context ",
             Style::default().fg(theme.blue).bg(theme.surface),
         ),
         Span::styled(bar_fg, Style::default().fg(theme.green).bg(theme.surface)),
@@ -414,7 +414,7 @@ fn push_message(
     let (label, color) = match message.kind {
         Kind::User => ("You", paint().purple),
         Kind::Assistant => (crate::APP_SHORT, paint().cyan),
-        Kind::Queued => ("En attente", paint().yellow),
+        Kind::Queued => ("Queued", paint().yellow),
         Kind::Note => ("Note", paint().muted),
         Kind::Error => ("Error", paint().red),
     };

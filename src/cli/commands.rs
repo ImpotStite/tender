@@ -154,7 +154,7 @@ impl Repl {
         for entry in &self.conv.messages {
             match entry.role {
                 history::Role::System => {}
-                history::Role::User => println!("{GREEN}toi >{RESET} {}\n", entry.content),
+                history::Role::User => println!("{GREEN}you >{RESET} {}\n", entry.content),
                 history::Role::Assistant => {
                     if self.show_reasoning && !entry.reasoning.trim().is_empty() {
                         println!("{DIM}{}{RESET}\n", entry.reasoning.trim());
@@ -219,7 +219,7 @@ impl Repl {
             return;
         }
         println!("{DIM}Last turn undone.{RESET}");
-        println!("{GREEN}toi >{RESET} {text}\n");
+        println!("{GREEN}you >{RESET} {text}\n");
     }
 
     pub(super) fn copy_last(&self, code_only: bool) {
@@ -325,7 +325,7 @@ Estimated cost: ${:.4}  (published qwen/qwen3.8-27b rates: ${}/M input, ${}/M ca
             }
             hits += 1;
             let who = if entry.role == history::Role::User {
-                "toi"
+                "you"
             } else {
                 crate::APP_SHORT
             };

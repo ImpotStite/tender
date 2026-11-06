@@ -29,6 +29,8 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
             | Some("--once")
             | Some("--help")
             | Some("-h")
+            | Some("--version")
+            | Some("-V")
             | Some("--snapshot")
     ) {
         let _ = crossterm::ansi_support::supports_ansi();
@@ -63,6 +65,10 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
             print_usage();
             Some(0)
         }
+        Some("--version") | Some("-V") => {
+            println!("{} {}", crate::APP_NAME, env!("CARGO_PKG_VERSION"));
+            Some(0)
+        }
         Some("--snapshot") => Some(crate::snapshot::export()),
         _ => None,
     }
@@ -88,6 +94,7 @@ fn print_usage() {
     println!("  {bin} --cli       start the command-line chat");
     println!("  {bin} --check     check the connection and list models");
     println!("  {bin} --once MSG  send a prompt and exit (supports stdin piping)");
+    println!("  {bin} --version   show the version");
     println!("  {bin} --help      show this help");
     println!("  API key: first-launch TUI menu, or FORTYTWO_API_KEY");
     println!("  Endpoint: first-launch TUI menu, or FORTYTWO_BASE_URL");

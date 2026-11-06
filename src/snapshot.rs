@@ -68,13 +68,13 @@ pub fn export() -> i32 {
 
 fn scene_welcome() -> Result<App, String> {
     let mut app = App::demo()?;
-    app.theme_id = ThemeId::GruvboxDark;
+    app.theme_id = ThemeId::Engine;
     Ok(app)
 }
 
 fn scene_chat() -> Result<App, String> {
     let mut app = App::demo()?;
-    app.theme_id = ThemeId::GruvboxDark;
+    app.theme_id = ThemeId::Engine;
     app.show_reasoning = true;
     app.seed_turn(
         "Briefly explain a for loop in Solidity.",
