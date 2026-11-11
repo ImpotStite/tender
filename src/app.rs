@@ -915,6 +915,13 @@ mod tests {
         assert_eq!(base64_encode(b""), "");
     }
 
+    fn chat_app() -> App {
+        let mut app = App::new().expect("app initialization failed");
+        app.setup_open = false;
+        app.booting = false;
+        app
+    }
+
     #[test]
     fn extracts_last_code_block_properly() {
         let text = "Here's the code:\n```rust\nfn main() {}\n```\nAnd another:\n```python\nprint('hello')\n```\nDone.";
@@ -951,7 +958,7 @@ mod tests {
 
     #[test]
     fn queues_messages_during_streaming() {
-        let mut app = App::new().expect("app initialization failed");
+        let mut app = chat_app();
         app.streaming = true;
         app.input = "Mon message next".to_string();
         app.submit();
@@ -966,7 +973,7 @@ mod tests {
 
     #[test]
     fn cancels_the_queue_when_generation_stops() {
-        let mut app = App::new().expect("app initialization failed");
+        let mut app = chat_app();
         app.streaming = true;
         app.messages.push(Message::queued("suite".to_string()));
         app.message_queue.push_back("suite".to_string());
@@ -985,19 +992,17 @@ mod tests {
 
     #[test]
     fn opens_session_picker_on_left_arrow_at_empty_input() {
-        let mut app = App::new().expect("app initialization failed");
+        let mut app = chat_app();
         app.input = String::new();
         app.cursor = 0;
         app.session_picker_open = false;
-
-        app.setup_open = false;
         app.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
         assert!(app.session_picker_open);
     }
 
     #[test]
     fn mouse_wheel_moves_one_line_and_page_keys_move_a_screen() {
-        let mut app = App::new().expect("app initialization failed");
+        let mut app = chat_app();
         app.scroll = 40;
         app.view_rows = 24;
         app.stick = true;
@@ -1015,7 +1020,7 @@ mod tests {
 
     #[test]
     fn mouse_drag_selects_text_and_a_click_clears_it() {
-        let mut app = App::new().expect("app initialization failed");
+        let mut app = chat_app();
         app.on_mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: 4,
@@ -1064,7 +1069,7 @@ mod tests {
 
     #[test]
     fn mouse_up_without_drag_events_keeps_selection_until_copy_shortcut() {
-        let mut app = App::new().expect("app initialization failed");
+        let mut app = chat_app();
         app.on_mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: 4,
@@ -1089,7 +1094,7 @@ mod tests {
 
     #[test]
     fn ctrl_c_copies_selection_instead_of_quitting() {
-        let mut app = App::new().expect("app initialization failed");
+        let mut app = chat_app();
         app.on_mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: 1,
@@ -1114,7 +1119,7 @@ mod tests {
 
     #[test]
     fn ctrl_c_needs_a_second_press_within_two_seconds() {
-        let mut app = App::new().expect("app initialization failed");
+        let mut app = chat_app();
         app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(!app.should_quit);
         assert!(app.quit_confirm_active());
@@ -1129,7 +1134,7 @@ mod tests {
 
     #[test]
     fn escape_clears_selection_before_the_input() {
-        let mut app = App::new().expect("app initialization failed");
+        let mut app = chat_app();
         app.input = "keep me".to_string();
         app.cursor = 7;
         app.on_mouse(MouseEvent {
@@ -1151,7 +1156,7 @@ mod tests {
 
     #[test]
     fn up_recalls_the_last_prompt_without_removing_messages() {
-        let mut app = App::new().expect("app initialization failed");
+        let mut app = chat_app();
         app.messages.push(Message::user("first question".into()));
         app.messages.push(Message::assistant());
         app.messages.last_mut().unwrap().pending = false;
@@ -1164,7 +1169,7 @@ mod tests {
 
     #[test]
     fn ctrl_z_restores_the_previous_input() {
-        let mut app = App::new().expect("app initialization failed");
+        let mut app = chat_app();
         app.input.clear();
         app.cursor = 0;
         app.insert("hello");
@@ -1175,7 +1180,7 @@ mod tests {
 
     #[test]
     fn regenerate_keeps_the_user_message() {
-        let mut app = App::new().expect("app initialization failed");
+        let mut app = chat_app();
         app.messages.push(Message::user("first question".into()));
         app.messages.push(Message::assistant());
         app.messages.last_mut().unwrap().pending = false;
@@ -1196,7 +1201,7 @@ mod tests {
 
     #[test]
     fn double_click_selects_a_word_from_cached_screen_text() {
-        let mut app = App::new().expect("app initialization failed");
+        let mut app = chat_app();
         app.screen_text = vec!["hello world".to_string()];
         app.last_click_at = Some(Instant::now());
         app.last_click_pos = (1, 0);
@@ -1214,7 +1219,7 @@ mod tests {
 
     #[test]
     fn click_in_the_input_places_the_caret() {
-        let mut app = App::new().expect("app initialization failed");
+        let mut app = chat_app();
         app.input = "hello".to_string();
         app.cursor = 5;
         app.input_width = 40;
@@ -1236,7 +1241,7 @@ mod tests {
 
     #[test]
     fn clicking_a_code_copy_hit_copies_without_selecting() {
-        let mut app = App::new().expect("app initialization failed");
+        let mut app = chat_app();
         app.code_hits.push(CodeHit {
             row: 4,
             col_start: 20,
