@@ -279,6 +279,20 @@ pub(super) fn draw_dock(
         drawn += 1;
     }
     app.input_rect = Rect::new(area.x, input_top, area.width, drawn.max(1) as u16);
+    if input.lines.len() > input_rows && app.input_rect.height > 0 {
+        app.input_scroll_bar = app.input_rect;
+        super::draw_bar(
+            frame,
+            app.input_rect,
+            input_scroll,
+            input.lines.len(),
+            input_rows,
+            true,
+            paint().surface_hi,
+        );
+    } else {
+        app.input_scroll_bar = Rect::default();
+    }
     if y < footer_y {
         frame.render_widget(
             Paragraph::new(box_edge(area.width as usize, "╰", "╯"))
@@ -725,7 +739,7 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
         .title(" Recent Conversations (Left Arrow / Ctrl+O) ")
         .title_style(Style::default().fg(theme.cyan).add_modifier(Modifier::BOLD))
         .title_bottom(Span::styled(
-            " ↑/↓ Navigate · Enter Load · d Delete · Esc or → Close ",
+            " ↑/↓ Navigate · Enter Load · n New · d Delete · Esc or → Close ",
             Style::default().fg(theme.muted),
         ))
         .style(Style::default().bg(theme.surface));
@@ -749,10 +763,9 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
     .split(inner);
 
     let sessions = crate::history::list();
+    let count = sessions.len() + 1;
     let visible_rows = cols[0].height as usize;
-    let selected = app
-        .session_picker_selected
-        .min(sessions.len().saturating_sub(1));
+    let selected = app.session_picker_selected.min(count.saturating_sub(1));
     let start_idx = if selected >= visible_rows {
         selected + 1 - visible_rows
     } else {
@@ -760,15 +773,12 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
     };
 
     let mut list_lines = Vec::new();
-    for (i, item) in sessions
-        .iter()
-        .enumerate()
-        .skip(start_idx)
-        .take(visible_rows)
-    {
+    for vis in 0..visible_rows {
+        let i = start_idx + vis;
+        if i >= count {
+            break;
+        }
         let is_selected = i == selected;
-        let is_active = item.id == app.conv.id;
-
         let cursor_span = if is_selected {
             Span::styled(
                 "> ",
@@ -777,8 +787,39 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
         } else {
             Span::raw("  ")
         };
-
         let mut spans = vec![cursor_span];
+
+        if i == 0 {
+            let label = "+ New conversation";
+            if is_selected {
+                spans.push(Span::styled(
+                    label,
+                    Style::default()
+                        .fg(theme.green)
+                        .bg(theme.surface_hi)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                spans.push(Span::styled(
+                    label,
+                    Style::default()
+                        .fg(theme.green)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            list_lines.push(Line::from(spans));
+            app.list_hits.push(crate::app::ClickHit {
+                row: cols[0].y + vis as u16,
+                x: cols[0].x,
+                width: cols[0].width,
+                kind: crate::app::ClickKind::Session,
+                index: 0,
+            });
+            continue;
+        }
+
+        let item = &sessions[i - 1];
+        let is_active = item.id == app.conv.id;
 
         if is_active {
             spans.push(Span::styled(
@@ -817,19 +858,12 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
 
         list_lines.push(Line::from(spans));
         app.list_hits.push(crate::app::ClickHit {
-            row: cols[0].y + (i.saturating_sub(start_idx) as u16),
+            row: cols[0].y + vis as u16,
             x: cols[0].x,
             width: cols[0].width,
             kind: crate::app::ClickKind::Session,
             index: i,
         });
-    }
-
-    if list_lines.is_empty() {
-        list_lines.push(Line::from(Span::styled(
-            "  No saved sessions.",
-            Style::default().fg(theme.muted),
-        )));
     }
     frame.render_widget(Paragraph::new(list_lines), cols[0]);
 
@@ -885,6 +919,23 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
             )));
             preview_lines.push(Line::from(""));
         }
+    } else if app.session_picker_selected == 0 {
+        preview_lines.push(Line::from(Span::styled(
+            "New conversation",
+            Style::default()
+                .fg(theme.green)
+                .add_modifier(Modifier::BOLD),
+        )));
+        preview_lines.push(Line::from(""));
+        preview_lines.push(Line::from(Span::styled(
+            "Start a blank chat. The current conversation stays saved in history.",
+            Style::default().fg(theme.fg),
+        )));
+        preview_lines.push(Line::from(""));
+        preview_lines.push(Line::from(Span::styled(
+            "Enter or click to create it.",
+            Style::default().fg(theme.muted),
+        )));
     } else {
         preview_lines.push(Line::from(Span::styled(
             "Select a session to preview.",

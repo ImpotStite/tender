@@ -8,6 +8,25 @@ pub fn display_width(s: &str) -> usize {
     UnicodeWidthStr::width(s)
 }
 
+pub fn bar_thumb(scroll: usize, total: usize, view: usize) -> usize {
+    let max_scroll = total.saturating_sub(view);
+    let track = view.saturating_sub(1);
+    if max_scroll == 0 || track == 0 {
+        return 0;
+    }
+    (scroll.min(max_scroll) * track + max_scroll / 2) / max_scroll
+}
+
+pub fn bar_scroll(rel: usize, total: usize, view: usize) -> usize {
+    let max_scroll = total.saturating_sub(view);
+    let track = view.saturating_sub(1);
+    if max_scroll == 0 || track == 0 {
+        return 0;
+    }
+    let rel = rel.min(track);
+    (rel * max_scroll + track / 2) / track
+}
+
 /// Finds `needle` without matching case and returns byte indices aligned with
 /// character boundaries in the original text.
 pub fn find_ignore_case(haystack: &str, needle: &str) -> Option<(usize, usize)> {
@@ -338,6 +357,18 @@ pub fn url_spans(line: &str) -> Vec<(usize, usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrollbar_thumb_lands_on_the_clicked_row() {
+        let total = 100;
+        let view = 20;
+        for rel in 0..view {
+            let scroll = bar_scroll(rel, total, view);
+            assert_eq!(bar_thumb(scroll, total, view), rel.min(view - 1));
+        }
+        assert_eq!(bar_scroll(0, total, view), 0);
+        assert_eq!(bar_scroll(view - 1, total, view), total - view);
+    }
 
     #[test]
     fn wraps_on_word() {

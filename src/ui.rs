@@ -33,7 +33,7 @@ fn paint() -> Theme {
     PAINT.with(|cell| cell.get())
 }
 
-const HELP_KEYS: [(&str, &str); 24] = [
+const HELP_KEYS: [(&str, &str); 27] = [
     (
         "enter",
         "send a message or queue it while a response is streaming",
@@ -48,6 +48,8 @@ const HELP_KEYS: [(&str, &str); 24] = [
     ("ctrl+f", "search the conversation"),
     ("ctrl+y", "copy the response to the clipboard"),
     ("ctrl+shift+c", "copy the selected text"),
+    ("ctrl+v", "paste from the clipboard"),
+    ("shift+left/right", "extend the selection in the input"),
     ("ctrl+t", "show or hide reasoning"),
     ("ctrl+j", "insert a newline"),
     ("shift+enter", "insert a newline"),
@@ -76,6 +78,7 @@ const HELP_KEYS: [(&str, &str); 24] = [
         "choose a palette, session, menu, or command suggestion",
     ),
     ("click a link", "open the URL in the browser"),
+    ("scrollbar", "click or drag the bar to scroll the conversation"),
 ];
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -96,7 +99,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         app.sug_i = 0;
     }
     let extra = (area.height as usize).saturating_sub(9);
-    let mut input_rows = input.lines.len().clamp(1, 6);
+    let max_input_rows = extra.saturating_add(1).min(12).max(1);
+    let mut input_rows = input.lines.len().clamp(1, max_input_rows);
     input_rows = input_rows.min(extra + 1).max(1);
     let avail = extra.saturating_sub(input_rows - 1);
     let command_list = app.messages.is_empty() && !suggestions.is_empty();
@@ -110,19 +114,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     let more =
         usize::from(!app.help && suggestions.len() > sug_n && sug_n > 0 && sug_n + 1 <= avail);
-    let mut follow_cursor = 0usize;
-    if input.lines.len() > input_rows && input.cursor_line + 1 > input_rows {
-        follow_cursor = input.cursor_line + 1 - input_rows;
-    }
     let max_input_scroll = input.lines.len().saturating_sub(input_rows);
-    if input.cursor_line < app.input_view_scroll
-        || input.cursor_line >= app.input_view_scroll.saturating_add(input_rows)
-    {
-        app.input_view_scroll = follow_cursor;
-    }
     if app.input_view_scroll > max_input_scroll {
         app.input_view_scroll = max_input_scroll;
     }
+    app.input_view_rows = input_rows;
     let input_scroll = app.input_view_scroll;
     let bottom = (sug_n + more + input_rows + 3) as u16;
 
@@ -499,6 +495,9 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
     if app.messages.is_empty() {
         app.code_hits.clear();
         app.url_hits.clear();
+        app.scroll_bar = Rect::default();
+        app.scroll_total = 0;
+        app.jump_bottom = Rect::default();
         let suggestions = app.suggestions();
         if suggestions.is_empty() {
             draw_welcome(frame, area, app);
@@ -597,16 +596,20 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
         Paragraph::new(visible).style(Style::default().bg(theme.bg).fg(theme.fg)),
         text_area,
     );
-    draw_bar(frame, area, app.scroll, total, view, true);
+    app.scroll_bar = Rect::new(area.x + area.width.saturating_sub(1), area.y, 1, area.height);
+    app.scroll_total = total;
+    draw_bar(frame, area, app.scroll, total, view, true, paint().bg);
 
+    app.jump_bottom = Rect::default();
     if !app.stick && total > view {
-        let lines_above = total.saturating_sub(app.scroll + view);
-        if lines_above > 0 {
-            let pill_text = format!(" ▲ {} lines above · End or Esc ", lines_above);
+        let lines_below = total.saturating_sub(app.scroll + view);
+        if lines_below > 0 {
+            let pill_text = format!(" ▼ {lines_below} · click to jump ");
             let pill_w = display_width(&pill_text) as u16 + 2;
             let pill_x = area.x + area.width.saturating_sub(pill_w + 3);
             let pill_y = area.y + area.height.saturating_sub(2);
             let pill_rect = Rect::new(pill_x, pill_y, pill_w, 1);
+            app.jump_bottom = pill_rect;
             frame.render_widget(Clear, pill_rect);
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
@@ -822,38 +825,32 @@ fn with_rail(line: Line<'static>, accent: Color) -> Line<'static> {
     Line::from(spans)
 }
 
-fn draw_bar(
+pub(super) fn draw_bar(
     frame: &mut Frame,
     area: Rect,
     scroll: usize,
     total: usize,
     view: usize,
     enabled: bool,
+    bg: Color,
 ) {
     if !enabled || area.width == 0 {
         return;
     }
     let x = area.x + area.width - 1;
+    let thumb = text::bar_thumb(scroll, total, view.max(1));
     for row in 0..area.height {
         let (ch, color) = if total <= view {
             (" ", paint().line)
+        } else if row as usize == thumb {
+            ("█", paint().muted)
         } else {
-            let track = view.max(1);
-            let thumb = if total == view {
-                0
-            } else {
-                scroll.saturating_mul(track.saturating_sub(1)) / total.saturating_sub(view).max(1)
-            };
-            if row as usize == thumb.min(track.saturating_sub(1)) {
-                ("█", paint().muted)
-            } else {
-                ("│", paint().line)
-            }
+            ("│", paint().line)
         };
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 ch,
-                Style::default().fg(color).bg(paint().bg),
+                Style::default().fg(color).bg(bg),
             ))),
             Rect::new(x, area.y + row, 1, 1),
         );

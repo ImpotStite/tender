@@ -4,6 +4,13 @@ use std::time::Instant;
 const INPUT_GUTTER: u16 = 4;
 const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(450);
 
+fn shortcut_mods(key: KeyEvent) -> (bool, bool, bool) {
+    let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    (control && !alt, alt && !control, shift)
+}
+
 impl App {
     pub fn handle(&mut self, event: Event) {
         let previous_input = self.input.clone();
@@ -56,10 +63,19 @@ impl App {
                 if self.try_list_click(pos) {
                     return;
                 }
+                if self.try_jump_bottom(pos) {
+                    return;
+                }
                 if !self.in_input(pos) && self.try_open_link_at(pos) {
                     return;
                 }
                 if self.try_copy_code_at(pos) {
+                    return;
+                }
+                if self.try_scroll_bar(pos) {
+                    return;
+                }
+                if self.try_input_scroll_bar(pos) {
                     return;
                 }
                 let clicks = self.register_click(pos);
@@ -96,6 +112,14 @@ impl App {
                 self.selection_copy = false;
             }
             MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Moved => {
+                if self.dragging_input_scroll {
+                    self.jump_input_scroll_to(pos.1);
+                    return;
+                }
+                if self.dragging_scroll {
+                    self.jump_scroll_to(pos.1);
+                    return;
+                }
                 if self.selecting_input {
                     self.place_cursor_at(pos);
                     self.input_sel_end = Some(self.cursor);
@@ -106,6 +130,16 @@ impl App {
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
+                if self.dragging_input_scroll {
+                    self.jump_input_scroll_to(pos.1);
+                    self.dragging_input_scroll = false;
+                    return;
+                }
+                if self.dragging_scroll {
+                    self.jump_scroll_to(pos.1);
+                    self.dragging_scroll = false;
+                    return;
+                }
                 if self.selecting_input {
                     self.place_cursor_at(pos);
                     self.input_sel_end = Some(self.cursor);
@@ -148,6 +182,23 @@ impl App {
         self.copied_code = Some(content);
         self.copied_code_at = Some(Instant::now());
         self.clear_selection();
+        true
+    }
+
+    fn try_jump_bottom(&mut self, pos: (u16, u16)) -> bool {
+        let hit = self.jump_bottom;
+        if hit.width == 0
+            || hit.height == 0
+            || pos.0 < hit.x
+            || pos.0 >= hit.x.saturating_add(hit.width)
+            || pos.1 < hit.y
+            || pos.1 >= hit.y.saturating_add(hit.height)
+        {
+            return false;
+        }
+        self.stick = true;
+        self.clear_selection();
+        self.clear_input_selection();
         true
     }
 
@@ -259,10 +310,13 @@ impl App {
     }
 
     fn confirm_session(&mut self) {
-        let items = history::list();
-        if self.session_picker_selected < items.len() {
-            let idx = self.session_picker_selected;
-            self.execute_palette_action(PaletteAction::OpenConversation(idx));
+        if self.session_picker_selected == 0 {
+            self.execute_palette_action(PaletteAction::NewConversation);
+        } else {
+            let idx = self.session_picker_selected - 1;
+            if idx < history::list().len() {
+                self.execute_palette_action(PaletteAction::OpenConversation(idx));
+            }
         }
         self.session_picker_open = false;
         self.session_picker_preview = None;
@@ -302,6 +356,110 @@ impl App {
         self.selecting_input = false;
     }
 
+    fn extend_input_selection(&mut self, delta: isize) {
+        if self.input_anchor.is_none() {
+            self.input_anchor = Some(self.cursor);
+        }
+        self.move_by(delta);
+        self.input_sel_end = Some(self.cursor);
+        self.clear_selection();
+    }
+
+    fn try_scroll_bar(&mut self, pos: (u16, u16)) -> bool {
+        if self.help
+            || self.palette_open
+            || self.setup_open
+            || self.stats_open
+            || self.session_picker_open
+            || self.choice_menu.is_some()
+        {
+            return false;
+        }
+        if !self.in_scroll_bar(pos) {
+            return false;
+        }
+        self.dragging_scroll = true;
+        self.jump_scroll_to(pos.1);
+        self.clear_selection();
+        self.clear_input_selection();
+        true
+    }
+
+    fn in_scroll_bar(&self, pos: (u16, u16)) -> bool {
+        let bar = self.scroll_bar;
+        bar.width > 0
+            && bar.height > 0
+            && self.scroll_total > self.view_rows
+            && pos.0 == bar.x
+            && pos.1 >= bar.y
+            && pos.1 < bar.y.saturating_add(bar.height)
+    }
+
+    fn jump_scroll_to(&mut self, row: u16) {
+        let bar = self.scroll_bar;
+        let view = self.view_rows.max(bar.height as usize);
+        if bar.height <= 1 || self.scroll_total <= view {
+            return;
+        }
+        let rel = (row.saturating_sub(bar.y) as usize).min(view.saturating_sub(1));
+        let max_scroll = self.scroll_total.saturating_sub(view);
+        self.scroll = crate::text::bar_scroll(rel, self.scroll_total, view);
+        self.stick = self.scroll >= max_scroll;
+    }
+
+    fn try_input_scroll_bar(&mut self, pos: (u16, u16)) -> bool {
+        if self.help
+            || self.palette_open
+            || self.setup_open
+            || self.stats_open
+            || self.session_picker_open
+            || self.choice_menu.is_some()
+        {
+            return false;
+        }
+        if !self.in_input_scroll_bar(pos) {
+            return false;
+        }
+        self.dragging_input_scroll = true;
+        self.jump_input_scroll_to(pos.1);
+        self.clear_selection();
+        true
+    }
+
+    fn in_input_scroll_bar(&self, pos: (u16, u16)) -> bool {
+        let bar = self.input_scroll_bar;
+        bar.width > 0
+            && bar.height > 0
+            && pos.0 + 1 == bar.x + bar.width
+            && pos.1 >= bar.y
+            && pos.1 < bar.y.saturating_add(bar.height)
+    }
+
+    fn jump_input_scroll_to(&mut self, row: u16) {
+        let bar = self.input_scroll_bar;
+        let layout = crate::text::layout_input(&self.input, self.cursor, self.input_width.max(1));
+        let view = (bar.height as usize).max(1);
+        if bar.height <= 1 || layout.lines.len() <= view {
+            return;
+        }
+        let rel = (row.saturating_sub(bar.y) as usize).min(view.saturating_sub(1));
+        self.input_view_scroll = crate::text::bar_scroll(rel, layout.lines.len(), view);
+    }
+
+    fn ensure_input_cursor_visible(&mut self) {
+        let layout = crate::text::layout_input(&self.input, self.cursor, self.input_width.max(1));
+        let visible = self.input_view_rows.max(1);
+        if layout.lines.len() <= visible {
+            self.input_view_scroll = 0;
+            return;
+        }
+        if layout.cursor_line < self.input_view_scroll {
+            self.input_view_scroll = layout.cursor_line;
+        } else if layout.cursor_line >= self.input_view_scroll.saturating_add(visible) {
+            self.input_view_scroll = layout.cursor_line + 1 - visible;
+        }
+    }
+
     fn select_all_input(&mut self) {
         let n = self.input.chars().count();
         self.input_anchor = Some(0);
@@ -309,6 +467,7 @@ impl App {
         self.cursor = n;
         self.selecting_input = false;
         self.clear_selection();
+        self.ensure_input_cursor_visible();
     }
 
     fn select_input_word_at(&mut self, pos: (u16, u16)) {
@@ -350,6 +509,7 @@ impl App {
         self.cursor = a;
         self.clear_input_selection();
         self.history_pos = None;
+        self.ensure_input_cursor_visible();
         true
     }
 
@@ -497,9 +657,7 @@ impl App {
     }
 
     pub(super) fn on_key(&mut self, key: KeyEvent) {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let (ctrl, alt, shift) = shortcut_mods(key);
 
         if ctrl && shift && matches!(key.code, KeyCode::Char('c' | 'C')) {
             if !self.copy_input_selection() {
@@ -507,7 +665,7 @@ impl App {
             }
             return;
         }
-        if ctrl && shift && matches!(key.code, KeyCode::Char('v' | 'V')) {
+        if ctrl && matches!(key.code, KeyCode::Char('v' | 'V')) {
             self.paste_clipboard();
             return;
         }
@@ -567,7 +725,7 @@ impl App {
 
         if self.session_picker_open {
             let items = history::list();
-            let count = items.len();
+            let count = items.len() + 1;
             match key.code {
                 KeyCode::Esc | KeyCode::Right => {
                     self.session_picker_open = false;
@@ -580,14 +738,21 @@ impl App {
                     }
                 }
                 KeyCode::Down => {
-                    if count > 0 && self.session_picker_selected + 1 < count {
+                    if self.session_picker_selected + 1 < count {
                         self.session_picker_selected += 1;
                         self.update_session_preview();
                     }
                 }
                 KeyCode::Enter => self.confirm_session(),
+                KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.session_picker_selected = 0;
+                    self.confirm_session();
+                }
                 KeyCode::Char('d') | KeyCode::Delete => {
-                    if let Some(item) = items.get(self.session_picker_selected) {
+                    if self.session_picker_selected == 0 {
+                        return;
+                    }
+                    if let Some(item) = items.get(self.session_picker_selected - 1) {
                         let is_current = item.id == self.conv.id;
                         let title = item.title.clone();
                         let _ = history::remove(&item.path);
@@ -596,10 +761,9 @@ impl App {
                             self.messages.clear();
                         }
                         self.push(Message::note(format!("Session deleted: {title}.")));
-                        let new_items = history::list();
-                        if self.session_picker_selected >= new_items.len() && !new_items.is_empty()
-                        {
-                            self.session_picker_selected = new_items.len() - 1;
+                        let new_count = history::list().len() + 1;
+                        if self.session_picker_selected >= new_count {
+                            self.session_picker_selected = new_count.saturating_sub(1);
                         }
                         self.update_session_preview();
                     }
@@ -703,11 +867,7 @@ impl App {
             KeyCode::Char('c') if ctrl && !shift => self.request_quit(),
             KeyCode::Char('r') if ctrl && !shift => self.regenerate(),
             KeyCode::Char('z') if ctrl && !shift => self.undo_input(),
-            KeyCode::Char('o') if ctrl => {
-                self.session_picker_open = true;
-                self.session_picker_selected = 0;
-                self.update_session_preview();
-            }
+            KeyCode::Char('o') if ctrl => self.open_session_picker(),
             KeyCode::F(2) => {
                 self.stats_open = true;
             }
@@ -767,12 +927,12 @@ impl App {
             KeyCode::Char('\u{7f}') | KeyCode::Char('\u{8}') => self.backspace(),
             KeyCode::Backspace => self.backspace(),
             KeyCode::Delete => self.delete_forward(),
+            KeyCode::Left if shift => self.extend_input_selection(-1),
+            KeyCode::Right if shift => self.extend_input_selection(1),
             KeyCode::Left => {
                 self.clear_input_selection();
                 if self.input.is_empty() || self.cursor == 0 {
-                    self.session_picker_open = true;
-                    self.session_picker_selected = 0;
-                    self.update_session_preview();
+                    self.open_session_picker();
                 } else {
                     self.move_by(-1);
                 }
@@ -789,10 +949,12 @@ impl App {
             KeyCode::Home => {
                 self.clear_input_selection();
                 self.cursor = 0;
+                self.ensure_input_cursor_visible();
             }
             KeyCode::End => {
                 self.clear_input_selection();
                 self.cursor = self.input.chars().count();
+                self.ensure_input_cursor_visible();
             }
             KeyCode::PageUp => self.page(-1),
             KeyCode::PageDown => self.page(1),
@@ -817,6 +979,7 @@ impl App {
             KeyCode::Char('e') if ctrl => {
                 self.clear_input_selection();
                 self.cursor = self.input.chars().count();
+                self.ensure_input_cursor_visible();
             }
             KeyCode::F(1) => {
                 self.help = true;
@@ -881,6 +1044,7 @@ impl App {
         self.stash.clear();
         self.sug_i = 0;
         self.clear_input_selection();
+        self.input_view_scroll = 0;
     }
 
     pub(super) fn insert(&mut self, text: &str) {
@@ -900,6 +1064,7 @@ impl App {
         self.cursor = at + extra.len();
         self.input = chars.into_iter().collect();
         self.history_pos = None;
+        self.ensure_input_cursor_visible();
     }
 
     pub(super) fn backspace(&mut self) {
@@ -919,6 +1084,7 @@ impl App {
         self.cursor = at - 1;
         self.input = chars.into_iter().collect();
         self.history_pos = None;
+        self.ensure_input_cursor_visible();
     }
 
     pub(super) fn delete_forward(&mut self) {
@@ -933,6 +1099,7 @@ impl App {
         chars.remove(self.cursor);
         self.input = chars.into_iter().collect();
         self.history_pos = None;
+        self.ensure_input_cursor_visible();
     }
 
     pub(super) fn delete_word(&mut self) {
@@ -956,6 +1123,7 @@ impl App {
         self.input = chars.into_iter().collect();
         self.cursor = start;
         self.history_pos = None;
+        self.ensure_input_cursor_visible();
     }
 
     pub(super) fn kill_to_end(&mut self) {
@@ -966,11 +1134,13 @@ impl App {
         let chars: Vec<char> = self.input.chars().take(self.cursor).collect();
         self.cursor = chars.len();
         self.input = chars.into_iter().collect();
+        self.ensure_input_cursor_visible();
     }
 
     pub(super) fn move_by(&mut self, delta: isize) {
         let len = self.input.chars().count() as isize;
         self.cursor = (self.cursor as isize + delta).clamp(0, len) as usize;
+        self.ensure_input_cursor_visible();
     }
 
     pub(super) fn page(&mut self, direction: isize) {
@@ -1030,6 +1200,7 @@ impl App {
             char_col += 1;
         }
         self.cursor = layout.starts[line] + char_col;
+        self.ensure_input_cursor_visible();
     }
 
     fn recall_prompts(&self) -> Vec<String> {
@@ -1072,6 +1243,7 @@ impl App {
         if let Some(pos) = self.history_pos {
             self.input = prompts[pos].clone();
             self.cursor = self.input.chars().count();
+            self.ensure_input_cursor_visible();
         }
     }
 
@@ -1089,6 +1261,7 @@ impl App {
             self.input = prompts[pos + 1].clone();
         }
         self.cursor = self.input.chars().count();
+        self.ensure_input_cursor_visible();
     }
 
     pub(super) fn complete(&mut self) {
@@ -1102,10 +1275,11 @@ impl App {
         self.input = format!("{} ", selected);
         self.cursor = self.input.chars().count();
         self.sug_i = 0;
+        self.ensure_input_cursor_visible();
     }
 
     fn on_setup_key(&mut self, key: KeyEvent) {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let (ctrl, _, _) = shortcut_mods(key);
         match key.code {
             KeyCode::Char('c') if ctrl && !key.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.request_quit();

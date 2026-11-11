@@ -512,6 +512,9 @@ pub struct App {
     pub(crate) pending_clipboard: Option<String>,
     pub input_rect: Rect,
     pub input_view_scroll: usize,
+    pub(crate) input_view_rows: usize,
+    pub(crate) input_scroll_bar: Rect,
+    dragging_input_scroll: bool,
     pub screen_text: Vec<String>,
     click_count: u8,
     last_click_at: Option<Instant>,
@@ -528,6 +531,10 @@ pub struct App {
     pub(super) input_anchor: Option<usize>,
     pub(super) input_sel_end: Option<usize>,
     pub(super) selecting_input: bool,
+    pub(crate) scroll_bar: Rect,
+    pub(crate) scroll_total: usize,
+    dragging_scroll: bool,
+    pub(crate) jump_bottom: Rect,
 }
 
 #[derive(Clone, Debug)]
@@ -699,6 +706,9 @@ impl App {
             pending_clipboard: None,
             input_rect: Rect::default(),
             input_view_scroll: 0,
+            input_view_rows: 1,
+            input_scroll_bar: Rect::default(),
+            dragging_input_scroll: false,
             screen_text: Vec::new(),
             click_count: 0,
             last_click_at: None,
@@ -715,6 +725,10 @@ impl App {
             input_anchor: None,
             input_sel_end: None,
             selecting_input: false,
+            scroll_bar: Rect::default(),
+            scroll_total: 0,
+            dragging_scroll: false,
+            jump_bottom: Rect::default(),
         };
         if api::api_key_from_settings(&settings).is_some() {
             app.spawn_models(false);
@@ -846,9 +860,24 @@ impl App {
         Conversation::new_with_system_prompt(&self.model, &self.default_system_prompt)
     }
 
+    pub fn open_session_picker(&mut self) {
+        self.session_picker_open = true;
+        let items = history::list();
+        self.session_picker_selected = items
+            .iter()
+            .position(|item| item.id == self.conv.id)
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        self.update_session_preview();
+    }
+
     pub fn update_session_preview(&mut self) {
         let items = history::list();
-        if let Some(item) = items.get(self.session_picker_selected) {
+        if self.session_picker_selected == 0 {
+            self.session_picker_preview = None;
+            return;
+        }
+        if let Some(item) = items.get(self.session_picker_selected - 1) {
             self.session_picker_preview = history::load(&item.path);
         } else {
             self.session_picker_preview = None;
@@ -1081,6 +1110,55 @@ mod tests {
         app.session_picker_open = false;
         app.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
         assert!(app.session_picker_open);
+    }
+
+    #[test]
+    fn session_picker_enter_on_new_row_starts_a_conversation() {
+        let mut app = chat_app();
+        app.messages.push(Message::user("old".to_string()));
+        app.session_picker_open = true;
+        app.session_picker_selected = 0;
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.session_picker_open);
+        assert_eq!(app.messages.len(), 1);
+        assert!(app.messages[0].kind == Kind::Note);
+        assert!(app.messages[0].body.contains("New conversation"));
+    }
+
+    #[test]
+    fn session_picker_n_starts_a_new_conversation() {
+        let mut app = chat_app();
+        app.messages.push(Message::user("old".to_string()));
+        app.session_picker_open = true;
+        app.session_picker_selected = 3;
+        app.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert!(!app.session_picker_open);
+        assert_eq!(app.messages.len(), 1);
+        assert!(app.messages[0].kind == Kind::Note);
+        assert!(app.messages[0].body.contains("New conversation"));
+    }
+
+    #[test]
+    fn session_picker_click_starts_a_new_conversation() {
+        let mut app = chat_app();
+        app.messages.push(Message::user("old".to_string()));
+        app.session_picker_open = true;
+        app.list_hits.push(ClickHit {
+            row: 5,
+            x: 2,
+            width: 20,
+            kind: ClickKind::Session,
+            index: 0,
+        });
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 5,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!app.session_picker_open);
+        assert_eq!(app.messages.len(), 1);
+        assert!(app.messages[0].kind == Kind::Note);
     }
 
     #[test]
@@ -1384,6 +1462,181 @@ mod tests {
         });
         assert!(app.input.starts_with('/'));
         assert!(app.input.contains(' '));
+    }
+
+    #[test]
+    fn shift_arrows_extend_the_input_selection() {
+        let mut app = chat_app();
+        app.input = "hello".to_string();
+        app.cursor = 0;
+        app.on_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+        app.on_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+        assert_eq!(app.input_selection_range(), Some((0, 2)));
+        assert_eq!(app.cursor, 2);
+        assert!(!app.session_picker_open);
+
+        app.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
+        assert_eq!(app.input_selection_range(), Some((0, 1)));
+
+        app.cursor = 0;
+        app.input_anchor = None;
+        app.input_sel_end = None;
+        app.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
+        assert!(!app.session_picker_open);
+        assert_eq!(app.cursor, 0);
+    }
+
+    #[test]
+    fn alt_gr_characters_are_inserted_in_the_input() {
+        let mut app = chat_app();
+        let alt_gr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        for ch in ['@', '#', '{', '[', '|', '`', '\\', '~', '€'] {
+            app.input.clear();
+            app.cursor = 0;
+            app.on_key(KeyEvent::new(KeyCode::Char(ch), alt_gr));
+            assert_eq!(app.input, ch.to_string());
+        }
+        app.input = "keep".to_string();
+        app.cursor = 4;
+        app.on_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
+        assert_ne!(app.input, "keepv");
+        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(!app.input.ends_with('c'));
+    }
+
+    #[test]
+    fn ctrl_v_pastes_like_ctrl_shift_v() {
+        let mut app = chat_app();
+        app.input = "keep".to_string();
+        app.cursor = 4;
+        app.on_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
+        assert_ne!(app.input, "keepv");
+        assert!(app.input.starts_with("keep"));
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn mouse_wheel_over_a_long_input_scrolls_the_draft() {
+        let mut app = chat_app();
+        app.input = "a\nb\nc\nd\ne\nf\ng\nh\n".to_string();
+        app.cursor = 0;
+        app.input_width = 20;
+        app.input_view_rows = 3;
+        app.input_view_scroll = 0;
+        app.input_rect = Rect::new(0, 20, 40, 3);
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 5,
+            row: 21,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.input_view_scroll, 1);
+        assert_eq!(app.cursor, 0);
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 5,
+            row: 21,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.input_view_scroll, 2);
+    }
+
+    #[test]
+    fn mouse_on_input_scrollbar_jumps_the_draft() {
+        let mut app = chat_app();
+        app.input = (0..20).map(|i| format!("line{i}\n")).collect();
+        app.cursor = 0;
+        app.input_width = 20;
+        app.input_view_rows = 4;
+        app.input_view_scroll = 0;
+        app.input_rect = Rect::new(0, 20, 40, 4);
+        app.input_scroll_bar = Rect::new(0, 20, 40, 4);
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 39,
+            row: 23,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.input_view_scroll > 0);
+        assert!(app.dragging_input_scroll);
+    }
+
+    #[test]
+    fn moving_through_a_long_input_keeps_the_cursor_in_view() {
+        let mut app = chat_app();
+        app.input = "a\nb\nc\nd\ne\nf\n".to_string();
+        app.cursor = 0;
+        app.input_width = 20;
+        app.input_view_rows = 2;
+        app.input_view_scroll = 0;
+        for _ in 0..4 {
+            app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        assert!(app.cursor > 0);
+        assert!(app.input_view_scroll > 0);
+        app.on_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        assert_eq!(app.cursor, 0);
+        assert_eq!(app.input_view_scroll, 0);
+    }
+
+    #[test]
+    fn mouse_on_scrollbar_jumps_the_transcript() {
+        let mut app = chat_app();
+        app.scroll_bar = Rect::new(79, 2, 1, 20);
+        app.scroll_total = 100;
+        app.view_rows = 20;
+        app.scroll = 0;
+        app.stick = true;
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 79,
+            row: 12,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.scroll, crate::text::bar_scroll(10, 100, 20));
+        assert_eq!(crate::text::bar_thumb(app.scroll, 100, 20), 10);
+        assert!(!app.stick);
+        assert!(app.dragging_scroll);
+
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 79,
+            row: 21,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.scroll, 80);
+        assert!(app.stick);
+
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 79,
+            row: 21,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!app.dragging_scroll);
+    }
+
+    #[test]
+    fn clicking_the_jump_pill_returns_to_the_bottom() {
+        let mut app = chat_app();
+        app.stick = false;
+        app.scroll = 12;
+        app.jump_bottom = Rect::new(50, 18, 22, 1);
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 55,
+            row: 18,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.stick);
+        app.stick = false;
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 10,
+            row: 18,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!app.stick);
     }
 
     #[test]

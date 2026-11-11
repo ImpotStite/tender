@@ -241,9 +241,7 @@ impl App {
                 }
             }
             PaletteAction::OpenSessionPicker => {
-                self.session_picker_open = true;
-                self.session_picker_selected = 0;
-                self.update_session_preview();
+                self.open_session_picker();
             }
             PaletteAction::OpenStats => {
                 self.stats_open = true;

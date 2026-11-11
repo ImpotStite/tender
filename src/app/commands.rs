@@ -331,9 +331,7 @@ impl App {
                 }
             }
             "/sessions" => {
-                self.session_picker_open = true;
-                self.session_picker_selected = 0;
-                self.update_session_preview();
+                self.open_session_picker();
             }
             "/cost" | "/stats" => {
                 self.stats_open = true;
