@@ -109,6 +109,46 @@ pub fn base64_encode(data: &[u8]) -> String {
     out
 }
 
+pub fn open_url(url: &str) {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return;
+    }
+    let url = url.to_string();
+    std::thread::spawn(move || {
+        let _ = open_url_command(&url);
+    });
+}
+
+fn open_url_command(url: &str) -> std::io::Result<std::process::Child> {
+    #[cfg(windows)]
+    {
+        return std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return std::process::Command::new("open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    }
+}
+
 pub fn copy_to_clipboard(text: &str) {
     use std::io::Write;
     #[cfg(windows)]
@@ -482,6 +522,12 @@ pub struct App {
     copied_code: Option<String>,
     pub(crate) code_hits: Vec<CodeHit>,
     pub(crate) cache_code_blocks: Vec<(usize, String)>,
+    pub(crate) cache_links: Vec<(usize, u16, u16, String)>,
+    pub(crate) list_hits: Vec<ClickHit>,
+    pub(crate) url_hits: Vec<UrlHit>,
+    pub(super) input_anchor: Option<usize>,
+    pub(super) input_sel_end: Option<usize>,
+    pub(super) selecting_input: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -490,6 +536,37 @@ pub(crate) struct CodeHit {
     pub col_start: u16,
     pub col_end: u16,
     pub content: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClickKind {
+    Palette,
+    Session,
+    Choice,
+    Suggestion,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClickHit {
+    pub row: u16,
+    pub x: u16,
+    pub width: u16,
+    pub kind: ClickKind,
+    pub index: usize,
+}
+
+impl ClickHit {
+    pub(crate) fn contains(self, pos: (u16, u16)) -> bool {
+        pos.1 == self.row && pos.0 >= self.x && pos.0 < self.x.saturating_add(self.width)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct UrlHit {
+    pub row: u16,
+    pub col_start: u16,
+    pub col_end: u16,
+    pub url: String,
 }
 
 impl App {
@@ -632,6 +709,12 @@ impl App {
             copied_code: None,
             code_hits: Vec::new(),
             cache_code_blocks: Vec::new(),
+            cache_links: Vec::new(),
+            list_hits: Vec::new(),
+            url_hits: Vec::new(),
+            input_anchor: None,
+            input_sel_end: None,
+            selecting_input: false,
         };
         if api::api_key_from_settings(&settings).is_some() {
             app.spawn_models(false);
@@ -1256,6 +1339,63 @@ mod tests {
         });
         assert_eq!(app.copied_code(), Some("fn main() {}"));
         assert_eq!(app.select_anchor, None);
+    }
+
+    #[test]
+    fn shift_enter_inserts_a_newline() {
+        let mut app = chat_app();
+        app.input = "hello".to_string();
+        app.cursor = 5;
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        assert_eq!(app.input, "hello\n");
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn ctrl_a_selects_the_input_and_typing_replaces_it() {
+        let mut app = chat_app();
+        app.input = "draft".to_string();
+        app.cursor = 5;
+        app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(app.input_selection_range(), Some((0, 5)));
+        app.insert("new");
+        assert_eq!(app.input, "new");
+        assert_eq!(app.input_selection_range(), None);
+    }
+
+    #[test]
+    fn clicking_a_suggestion_completes_it() {
+        let mut app = chat_app();
+        app.input = "/he".to_string();
+        app.cursor = 3;
+        app.list_hits.push(ClickHit {
+            row: 8,
+            x: 0,
+            width: 40,
+            kind: ClickKind::Suggestion,
+            index: 0,
+        });
+        app.sug_i = 0;
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 4,
+            row: 8,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.input.starts_with('/'));
+        assert!(app.input.contains(' '));
+    }
+
+    #[test]
+    fn ctrl_x_cuts_the_input_selection() {
+        let mut app = chat_app();
+        app.input = "hello world".to_string();
+        app.cursor = 11;
+        app.input_anchor = Some(0);
+        app.input_sel_end = Some(5);
+        app.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert_eq!(app.input, " world");
+        assert_eq!(app.input_selection_range(), None);
     }
 
     #[test]

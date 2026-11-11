@@ -6,6 +6,7 @@ mod latex;
 pub(super) use code::highlight_code_line;
 use code::push_code_line;
 pub(super) use inline::inline_spans;
+use inline::inline_with_links;
 pub(super) use latex::clean_latex_math;
 
 use super::*;
@@ -13,18 +14,40 @@ use super::*;
 pub(super) const CODE_COPY_ICON: &str = "⧉";
 pub(super) const CODE_COPY_DONE: &str = "✓";
 
+fn push_inline_line(
+    lines: &mut Vec<Line<'static>>,
+    prefix: Vec<Span<'static>>,
+    text: &str,
+    color: Color,
+    links: &mut Vec<(usize, u16, u16, String)>,
+) {
+    let prefix_w = prefix
+        .iter()
+        .map(|span| display_width(span.content.as_ref()))
+        .sum::<usize>();
+    let (inline, found) = inline_with_links(text, color);
+    let mut spans = prefix;
+    spans.extend(inline);
+    let idx = lines.len();
+    for (start, end, url) in found {
+        links.push((idx, (prefix_w + start) as u16, (prefix_w + end) as u16, url));
+    }
+    lines.push(Line::from(spans));
+}
+
 pub(super) fn push_markdown(
     lines: &mut Vec<Line<'static>>,
     body: &str,
     width: usize,
     color: Color,
-) -> Vec<(usize, String)> {
+) -> (Vec<(usize, String)>, Vec<(usize, u16, u16, String)>) {
     let mut in_code = false;
     let mut code_lang = String::new();
     let mut code_line_num = 1usize;
     let mut code_header = 0usize;
     let mut code_body: Vec<String> = Vec::new();
     let mut code_blocks = Vec::new();
+    let mut links = Vec::new();
     let raw_lines: Vec<&str> = body.split('\n').collect();
     let mut i = 0;
 
@@ -260,9 +283,13 @@ pub(super) fn push_markdown(
         // 5. Block quotes (> quote)
         if let Some(quote) = trimmed.strip_prefix("> ") {
             for row in text::wrap_words(quote, width.saturating_sub(4)) {
-                let mut spans = vec![Span::styled("  ▎ ", Style::default().fg(paint().yellow))];
-                spans.extend(inline_spans(&row, paint().muted));
-                lines.push(Line::from(spans));
+                push_inline_line(
+                    lines,
+                    vec![Span::styled("  ▎ ", Style::default().fg(paint().yellow))],
+                    &row,
+                    paint().muted,
+                    &mut links,
+                );
             }
             i += 1;
             continue;
@@ -278,9 +305,13 @@ pub(super) fn push_markdown(
                 .enumerate()
             {
                 let prefix = if idx == 0 { "  ☐ " } else { "    " };
-                let mut spans = vec![Span::styled(prefix, Style::default().fg(paint().muted))];
-                spans.extend(inline_spans(row, color));
-                lines.push(Line::from(spans));
+                push_inline_line(
+                    lines,
+                    vec![Span::styled(prefix, Style::default().fg(paint().muted))],
+                    row,
+                    color,
+                    &mut links,
+                );
             }
             i += 1;
             continue;
@@ -296,14 +327,18 @@ pub(super) fn push_markdown(
                 .enumerate()
             {
                 let prefix = if idx == 0 { "  ☑ " } else { "    " };
-                let mut spans = vec![Span::styled(
-                    prefix,
-                    Style::default()
-                        .fg(paint().green)
-                        .add_modifier(Modifier::BOLD),
-                )];
-                spans.extend(inline_spans(row, color));
-                lines.push(Line::from(spans));
+                push_inline_line(
+                    lines,
+                    vec![Span::styled(
+                        prefix,
+                        Style::default()
+                            .fg(paint().green)
+                            .add_modifier(Modifier::BOLD),
+                    )],
+                    row,
+                    color,
+                    &mut links,
+                );
             }
             i += 1;
             continue;
@@ -327,9 +362,7 @@ pub(super) fn push_markdown(
                 } else {
                     Span::styled(" ".repeat(pfx_w), Style::default())
                 };
-                let mut spans = vec![prefix];
-                spans.extend(inline_spans(row, color));
-                lines.push(Line::from(spans));
+                push_inline_line(lines, vec![prefix], row, color, &mut links);
             }
             i += 1;
             continue;
@@ -346,12 +379,16 @@ pub(super) fn push_markdown(
                 .enumerate()
             {
                 let prefix = if index == 0 { "  • " } else { "    " };
-                let mut spans = vec![Span::styled(
-                    prefix.to_string(),
-                    Style::default().fg(paint().blue),
-                )];
-                spans.extend(inline_spans(row, color));
-                lines.push(Line::from(spans));
+                push_inline_line(
+                    lines,
+                    vec![Span::styled(
+                        prefix.to_string(),
+                        Style::default().fg(paint().blue),
+                    )],
+                    row,
+                    color,
+                    &mut links,
+                );
             }
             i += 1;
             continue;
@@ -362,9 +399,13 @@ pub(super) fn push_markdown(
             lines.push(Line::from(""));
         } else {
             for row in text::wrap_words(raw, width) {
-                let mut spans = vec![Span::styled("  ".to_string(), Style::default())];
-                spans.extend(inline_spans(&row, color));
-                lines.push(Line::from(spans));
+                push_inline_line(
+                    lines,
+                    vec![Span::styled("  ".to_string(), Style::default())],
+                    &row,
+                    color,
+                    &mut links,
+                );
             }
         }
         i += 1;
@@ -378,7 +419,7 @@ pub(super) fn push_markdown(
         )));
         code_blocks.push((code_header, code_body.join("\n")));
     }
-    code_blocks
+    (code_blocks, links)
 }
 
 fn code_header_line(width: usize, lang: &str, copied: bool) -> Line<'static> {

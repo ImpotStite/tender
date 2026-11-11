@@ -36,10 +36,16 @@ impl App {
         let pos = (mouse.column, mouse.row);
         match mouse.kind {
             MouseEventKind::ScrollUp => {
+                if self.scroll_input_at(pos, -1) {
+                    return;
+                }
                 self.clear_selection();
                 self.scroll_lines(-1);
             }
             MouseEventKind::ScrollDown => {
+                if self.scroll_input_at(pos, 1) {
+                    return;
+                }
                 self.clear_selection();
                 self.scroll_lines(1);
             }
@@ -47,10 +53,33 @@ impl App {
                 self.paste_clipboard();
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                if self.try_list_click(pos) {
+                    return;
+                }
+                if !self.in_input(pos) && self.try_open_link_at(pos) {
+                    return;
+                }
                 if self.try_copy_code_at(pos) {
                     return;
                 }
                 let clicks = self.register_click(pos);
+                if self.in_input(pos) {
+                    if clicks == 2 {
+                        self.select_input_word_at(pos);
+                        return;
+                    }
+                    if clicks >= 3 {
+                        self.select_all_input();
+                        return;
+                    }
+                    self.place_cursor_at(pos);
+                    self.input_anchor = Some(self.cursor);
+                    self.input_sel_end = Some(self.cursor);
+                    self.selecting_input = true;
+                    self.clear_selection();
+                    return;
+                }
+                self.clear_input_selection();
                 if clicks == 2 {
                     self.select_word_at(pos);
                     return;
@@ -67,11 +96,25 @@ impl App {
                 self.selection_copy = false;
             }
             MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Moved => {
+                if self.selecting_input {
+                    self.place_cursor_at(pos);
+                    self.input_sel_end = Some(self.cursor);
+                    return;
+                }
                 if self.selecting {
                     self.extend_selection(pos);
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
+                if self.selecting_input {
+                    self.place_cursor_at(pos);
+                    self.input_sel_end = Some(self.cursor);
+                    self.selecting_input = false;
+                    if self.input_anchor == self.input_sel_end {
+                        self.clear_input_selection();
+                    }
+                    return;
+                }
                 self.extend_selection(pos);
                 self.selecting = false;
                 if !self.selection_dragged {
@@ -105,6 +148,217 @@ impl App {
         self.copied_code = Some(content);
         self.copied_code_at = Some(Instant::now());
         self.clear_selection();
+        true
+    }
+
+    fn try_list_click(&mut self, pos: (u16, u16)) -> bool {
+        if self.help || self.setup_open || self.stats_open || self.search_open {
+            return false;
+        }
+        let wanted = if self.palette_open {
+            ClickKind::Palette
+        } else if self.session_picker_open {
+            ClickKind::Session
+        } else if self.choice_menu.is_some() {
+            ClickKind::Choice
+        } else {
+            ClickKind::Suggestion
+        };
+        let Some(hit) = self
+            .list_hits
+            .iter()
+            .copied()
+            .find(|hit| hit.kind == wanted && hit.contains(pos))
+        else {
+            return false;
+        };
+        match hit.kind {
+            ClickKind::Palette => {
+                self.palette_selected = hit.index;
+                self.confirm_palette();
+            }
+            ClickKind::Session => {
+                self.session_picker_selected = hit.index;
+                self.confirm_session();
+            }
+            ClickKind::Choice => {
+                self.choice_selected = hit.index;
+                self.confirm_choice();
+            }
+            ClickKind::Suggestion => {
+                self.sug_i = hit.index;
+                self.complete();
+            }
+        }
+        true
+    }
+
+    fn try_open_link_at(&mut self, pos: (u16, u16)) -> bool {
+        if self.help
+            || self.palette_open
+            || self.setup_open
+            || self.stats_open
+            || self.session_picker_open
+            || self.choice_menu.is_some()
+        {
+            return false;
+        }
+        let Some(url) = self
+            .url_hits
+            .iter()
+            .find(|hit| pos.1 == hit.row && pos.0 >= hit.col_start && pos.0 <= hit.col_end)
+            .map(|hit| hit.url.clone())
+        else {
+            return false;
+        };
+        open_url(&url);
+        self.clear_selection();
+        true
+    }
+
+    fn in_input(&self, pos: (u16, u16)) -> bool {
+        let rect = self.input_rect;
+        rect.width > 0
+            && pos.1 >= rect.y
+            && pos.1 < rect.y.saturating_add(rect.height)
+            && pos.0 >= rect.x
+            && pos.0 < rect.x.saturating_add(rect.width)
+    }
+
+    fn scroll_input_at(&mut self, pos: (u16, u16), direction: isize) -> bool {
+        if !self.in_input(pos) {
+            return false;
+        }
+        let visible = (self.input_rect.height as usize).max(1);
+        let layout = crate::text::layout_input(&self.input, self.cursor, self.input_width.max(1));
+        if layout.lines.len() <= visible {
+            return false;
+        }
+        let max_scroll = layout.lines.len().saturating_sub(visible);
+        if direction < 0 {
+            if self.input_view_scroll == 0 {
+                return true;
+            }
+            self.input_view_scroll -= 1;
+        } else if self.input_view_scroll >= max_scroll {
+            return true;
+        } else {
+            self.input_view_scroll += 1;
+        }
+        true
+    }
+
+    fn confirm_palette(&mut self) {
+        let items = self.filtered_palette_items();
+        if let Some(item) = items.get(self.palette_selected) {
+            let action = item.action.clone();
+            self.execute_palette_action(action);
+        }
+        self.palette_open = false;
+        self.palette_input.clear();
+    }
+
+    fn confirm_session(&mut self) {
+        let items = history::list();
+        if self.session_picker_selected < items.len() {
+            let idx = self.session_picker_selected;
+            self.execute_palette_action(PaletteAction::OpenConversation(idx));
+        }
+        self.session_picker_open = false;
+        self.session_picker_preview = None;
+    }
+
+    fn confirm_choice(&mut self) {
+        let Some(menu) = self.choice_menu else {
+            return;
+        };
+        let action = self
+            .choice_options(menu)
+            .get(self.choice_selected)
+            .map(|(_, action)| action.clone());
+        self.choice_menu = None;
+        if let Some(action) = action {
+            self.execute_palette_action(action);
+        }
+    }
+
+    pub(crate) fn input_selection_range(&self) -> Option<(usize, usize)> {
+        let a = self.input_anchor?;
+        let b = self.input_sel_end?;
+        let (a, b) = if a <= b { (a, b) } else { (b, a) };
+        let n = self.input.chars().count();
+        let a = a.min(n);
+        let b = b.min(n);
+        if a < b {
+            Some((a, b))
+        } else {
+            None
+        }
+    }
+
+    fn clear_input_selection(&mut self) {
+        self.input_anchor = None;
+        self.input_sel_end = None;
+        self.selecting_input = false;
+    }
+
+    fn select_all_input(&mut self) {
+        let n = self.input.chars().count();
+        self.input_anchor = Some(0);
+        self.input_sel_end = Some(n);
+        self.cursor = n;
+        self.selecting_input = false;
+        self.clear_selection();
+    }
+
+    fn select_input_word_at(&mut self, pos: (u16, u16)) {
+        self.place_cursor_at(pos);
+        let chars: Vec<char> = self.input.chars().collect();
+        if chars.is_empty() {
+            return;
+        }
+        let at = self.cursor.min(chars.len().saturating_sub(1));
+        let word = |ch: char| ch.is_alphanumeric() || ch == '_';
+        if !word(chars[at]) {
+            self.input_anchor = Some(at);
+            self.input_sel_end = Some(at + 1);
+            return;
+        }
+        let mut start = at;
+        while start > 0 && word(chars[start - 1]) {
+            start -= 1;
+        }
+        let mut end = at + 1;
+        while end < chars.len() && word(chars[end]) {
+            end += 1;
+        }
+        self.input_anchor = Some(start);
+        self.input_sel_end = Some(end);
+        self.cursor = end;
+        self.selecting_input = false;
+        self.clear_selection();
+    }
+
+    fn delete_input_selection(&mut self) -> bool {
+        let Some((a, b)) = self.input_selection_range() else {
+            return false;
+        };
+        self.push_input_undo();
+        let mut chars: Vec<char> = self.input.chars().collect();
+        chars.drain(a..b);
+        self.input = chars.into_iter().collect();
+        self.cursor = a;
+        self.clear_input_selection();
+        self.history_pos = None;
+        true
+    }
+
+    fn copy_input_selection(&mut self) -> bool {
+        let Some((a, b)) = self.input_selection_range() else {
+            return false;
+        };
+        let text: String = self.input.chars().skip(a).take(b - a).collect();
+        copy_to_clipboard(&text);
         true
     }
 
@@ -215,6 +469,7 @@ impl App {
         self.input = text;
         self.cursor = cursor.min(self.input.chars().count());
         self.history_pos = None;
+        self.clear_input_selection();
     }
 
     fn extend_selection(&mut self, pos: (u16, u16)) {
@@ -247,22 +502,32 @@ impl App {
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
         if ctrl && shift && matches!(key.code, KeyCode::Char('c' | 'C')) {
-            self.request_selection_copy();
+            if !self.copy_input_selection() {
+                self.request_selection_copy();
+            }
             return;
         }
         if ctrl && shift && matches!(key.code, KeyCode::Char('v' | 'V')) {
             self.paste_clipboard();
             return;
         }
-        if ctrl && !shift && matches!(key.code, KeyCode::Char('c' | 'C')) && self.selection_dragged
-        {
-            self.request_selection_copy();
-            return;
+        if ctrl && !shift && matches!(key.code, KeyCode::Char('c' | 'C')) {
+            if self.copy_input_selection() {
+                return;
+            }
+            if self.selection_dragged {
+                self.request_selection_copy();
+                return;
+            }
         }
         if matches!(key.code, KeyCode::Esc)
-            && (self.selecting || self.selection_dragged || self.select_anchor.is_some())
+            && (self.selecting
+                || self.selection_dragged
+                || self.select_anchor.is_some()
+                || self.input_selection_range().is_some())
         {
             self.clear_selection();
+            self.clear_input_selection();
             return;
         }
         if ctrl && !shift && matches!(key.code, KeyCode::Char('z' | 'Z')) {
@@ -294,16 +559,7 @@ impl App {
                         self.choice_selected = (self.choice_selected + 1) % count;
                     }
                 }
-                KeyCode::Enter => {
-                    let action = self
-                        .choice_options(menu)
-                        .get(self.choice_selected)
-                        .map(|(_, action)| action.clone());
-                    self.choice_menu = None;
-                    if let Some(action) = action {
-                        self.execute_palette_action(action);
-                    }
-                }
+                KeyCode::Enter => self.confirm_choice(),
                 _ => {}
             }
             return;
@@ -329,14 +585,7 @@ impl App {
                         self.update_session_preview();
                     }
                 }
-                KeyCode::Enter => {
-                    if self.session_picker_selected < count {
-                        let idx = self.session_picker_selected;
-                        self.execute_palette_action(PaletteAction::OpenConversation(idx));
-                    }
-                    self.session_picker_open = false;
-                    self.session_picker_preview = None;
-                }
+                KeyCode::Enter => self.confirm_session(),
                 KeyCode::Char('d') | KeyCode::Delete => {
                     if let Some(item) = items.get(self.session_picker_selected) {
                         let is_current = item.id == self.conv.id;
@@ -389,15 +638,7 @@ impl App {
                         self.palette_selected = (self.palette_selected + 1) % items.len();
                     }
                 }
-                KeyCode::Enter => {
-                    let items = self.filtered_palette_items();
-                    if let Some(item) = items.get(self.palette_selected) {
-                        let action = item.action.clone();
-                        self.execute_palette_action(action);
-                    }
-                    self.palette_open = false;
-                    self.palette_input.clear();
-                }
+                KeyCode::Enter => self.confirm_palette(),
                 KeyCode::Backspace => {
                     self.palette_input.pop();
                     self.palette_selected = 0;
@@ -518,7 +759,7 @@ impl App {
                     self.clear_input();
                 }
             }
-            KeyCode::Enter if alt || ctrl => self.insert("\n"),
+            KeyCode::Enter if shift || alt || ctrl => self.insert("\n"),
             KeyCode::Char('j') if ctrl => self.insert("\n"),
             KeyCode::Enter => self.submit(),
             KeyCode::Backspace if ctrl || alt => self.delete_word(),
@@ -527,6 +768,7 @@ impl App {
             KeyCode::Backspace => self.backspace(),
             KeyCode::Delete => self.delete_forward(),
             KeyCode::Left => {
+                self.clear_input_selection();
                 if self.input.is_empty() || self.cursor == 0 {
                     self.session_picker_open = true;
                     self.session_picker_selected = 0;
@@ -535,24 +777,47 @@ impl App {
                     self.move_by(-1);
                 }
             }
-            KeyCode::Right => self.move_by(1),
+            KeyCode::Right => {
+                self.clear_input_selection();
+                self.move_by(1);
+            }
             KeyCode::Home if ctrl => {
                 self.stick = false;
                 self.scroll = 0;
             }
             KeyCode::End if ctrl => self.stick = true,
-            KeyCode::Home => self.cursor = 0,
-            KeyCode::End => self.cursor = self.input.chars().count(),
+            KeyCode::Home => {
+                self.clear_input_selection();
+                self.cursor = 0;
+            }
+            KeyCode::End => {
+                self.clear_input_selection();
+                self.cursor = self.input.chars().count();
+            }
             KeyCode::PageUp => self.page(-1),
             KeyCode::PageDown => self.page(1),
-            KeyCode::Up => self.vertical(-1),
-            KeyCode::Down => self.vertical(1),
+            KeyCode::Up => {
+                self.clear_input_selection();
+                self.vertical(-1);
+            }
+            KeyCode::Down => {
+                self.clear_input_selection();
+                self.vertical(1);
+            }
             KeyCode::Tab => self.complete(),
             KeyCode::Char('u') if ctrl => self.clear_input(),
             KeyCode::Char('w') if ctrl => self.delete_word(),
             KeyCode::Char('k') if ctrl => self.kill_to_end(),
-            KeyCode::Char('a') if ctrl => self.cursor = 0,
-            KeyCode::Char('e') if ctrl => self.cursor = self.input.chars().count(),
+            KeyCode::Char('a') if ctrl => self.select_all_input(),
+            KeyCode::Char('x') if ctrl && !shift => {
+                if self.copy_input_selection() {
+                    let _ = self.delete_input_selection();
+                }
+            }
+            KeyCode::Char('e') if ctrl => {
+                self.clear_input_selection();
+                self.cursor = self.input.chars().count();
+            }
             KeyCode::F(1) => {
                 self.help = true;
                 self.help_scroll = 0;
@@ -615,6 +880,7 @@ impl App {
         self.history_pos = None;
         self.stash.clear();
         self.sug_i = 0;
+        self.clear_input_selection();
     }
 
     pub(super) fn insert(&mut self, text: &str) {
@@ -625,7 +891,9 @@ impl App {
         if extra.is_empty() {
             return;
         }
-        self.push_input_undo();
+        if !self.delete_input_selection() {
+            self.push_input_undo();
+        }
         let mut chars: Vec<char> = self.input.chars().collect();
         let at = self.cursor.min(chars.len());
         chars.splice(at..at, extra.iter().copied());
@@ -635,6 +903,9 @@ impl App {
     }
 
     pub(super) fn backspace(&mut self) {
+        if self.delete_input_selection() {
+            return;
+        }
         if self.cursor == 0 {
             return;
         }
@@ -651,6 +922,9 @@ impl App {
     }
 
     pub(super) fn delete_forward(&mut self) {
+        if self.delete_input_selection() {
+            return;
+        }
         self.push_input_undo();
         let mut chars: Vec<char> = self.input.chars().collect();
         if self.cursor >= chars.len() {
@@ -662,6 +936,9 @@ impl App {
     }
 
     pub(super) fn delete_word(&mut self) {
+        if self.delete_input_selection() {
+            return;
+        }
         self.push_input_undo();
         let mut chars: Vec<char> = self.input.chars().collect();
         if self.cursor == 0 || chars.is_empty() {
@@ -682,6 +959,9 @@ impl App {
     }
 
     pub(super) fn kill_to_end(&mut self) {
+        if self.delete_input_selection() {
+            return;
+        }
         self.push_input_undo();
         let chars: Vec<char> = self.input.chars().take(self.cursor).collect();
         self.cursor = chars.len();

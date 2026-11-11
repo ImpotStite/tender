@@ -212,6 +212,13 @@ pub(super) fn draw_dock(
             Paragraph::new(line).style(Style::default().bg(bg)),
             Rect::new(area.x, y, area.width, 1),
         );
+        app.list_hits.push(crate::app::ClickHit {
+            row: y,
+            x: area.x,
+            width: area.width,
+            kind: crate::app::ClickKind::Suggestion,
+            index,
+        });
         y += 1;
     }
     if more && sug_n > 0 && y < footer_y {
@@ -253,6 +260,7 @@ pub(super) fn draw_dock(
             input,
             app.input.is_empty() && absolute == 0,
             area.width as usize,
+            app.input_selection_range(),
         );
         frame.render_widget(
             Paragraph::new(rendered).style(Style::default().bg(paint().surface_hi)),
@@ -262,7 +270,7 @@ pub(super) fn draw_dock(
         drawn += 1;
     }
     while drawn < input_rows && y < footer_y {
-        let rendered = paint_input_line("", usize::MAX, input, false, area.width as usize);
+        let rendered = paint_input_line("", usize::MAX, input, false, area.width as usize, None);
         frame.render_widget(
             Paragraph::new(rendered).style(Style::default().bg(paint().surface_hi)),
             Rect::new(area.x, y, area.width, 1),
@@ -318,6 +326,7 @@ pub(super) fn paint_input_line(
     input: &text::InputLayout,
     placeholder: bool,
     width: usize,
+    selection: Option<(usize, usize)>,
 ) -> Line<'static> {
     let bg = paint().surface_hi;
     let border = Style::default().fg(paint().line).bg(bg);
@@ -326,34 +335,50 @@ pub(super) fn paint_input_line(
         Span::styled("│ ", border),
         Span::styled("› ", Style::default().fg(prompt_color).bg(bg)),
     ];
+    let line_start = input.starts.get(absolute).copied().unwrap_or(0);
+    let selected = selection.filter(|(a, b)| *a < *b);
     if placeholder {
         spans.push(Span::styled(
             "Type a message, or / for a command",
             Style::default().fg(paint().muted).bg(bg),
         ));
-    } else if absolute != input.cursor_line || !blink() {
+    } else if selected.is_some() || (absolute == input.cursor_line && blink()) {
+        let chars: Vec<char> = line.chars().collect();
+        let col = input.cursor_char_col.min(chars.len());
+        if chars.is_empty() && absolute == input.cursor_line && blink() && selected.is_none() {
+            spans.push(Span::styled(
+                " ",
+                Style::default().fg(paint().bg).bg(paint().cyan),
+            ));
+        }
+        for (i, ch) in chars.iter().enumerate() {
+            let idx = line_start + i;
+            let in_sel = selected.is_some_and(|(a, b)| idx >= a && idx < b);
+            let is_cursor =
+                selected.is_none() && absolute == input.cursor_line && i == col && blink();
+            let style = if in_sel || is_cursor {
+                Style::default().fg(paint().bg).bg(paint().cyan)
+            } else {
+                Style::default().fg(paint().fg).bg(bg)
+            };
+            spans.push(Span::styled(ch.to_string(), style));
+        }
+        if selected.is_none()
+            && absolute == input.cursor_line
+            && blink()
+            && col >= chars.len()
+            && !chars.is_empty()
+        {
+            spans.push(Span::styled(
+                " ",
+                Style::default().fg(paint().bg).bg(paint().cyan),
+            ));
+        }
+    } else {
         spans.push(Span::styled(
             line.to_string(),
             Style::default().fg(paint().fg).bg(bg),
         ));
-    } else {
-        let chars: Vec<char> = line.chars().collect();
-        let col = input.cursor_char_col.min(chars.len());
-        let head: String = chars[..col].iter().collect();
-        let tail: String = chars[col + usize::from(col < chars.len())..]
-            .iter()
-            .collect();
-        let cursor_text = if col < chars.len() {
-            chars[col].to_string()
-        } else {
-            " ".to_string()
-        };
-        spans.push(Span::styled(head, Style::default().fg(paint().fg).bg(bg)));
-        spans.push(Span::styled(
-            cursor_text,
-            Style::default().fg(paint().bg).bg(paint().cyan),
-        ));
-        spans.push(Span::styled(tail, Style::default().fg(paint().fg).bg(bg)));
     }
     let used = spans
         .iter()
@@ -549,7 +574,7 @@ pub(super) fn draw_help(frame: &mut Frame, area: Rect, app: &mut App) {
     );
 }
 
-pub(super) fn draw_palette(frame: &mut Frame, area: Rect, app: &App) {
+pub(super) fn draw_palette(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = app.theme();
     let p_width = (area.width * 9 / 10).clamp(48, 100).min(area.width);
     let p_height = (area.height * 6 / 10).clamp(12, 24).min(area.height);
@@ -615,6 +640,7 @@ pub(super) fn draw_palette(frame: &mut Frame, area: Rect, app: &App) {
         0
     };
     let mut lines = Vec::new();
+    let mut vis = 0u16;
     for (i, item) in items.iter().enumerate().skip(start_idx).take(max_items) {
         let is_sel = i == selected;
         let row_w = chunks[2].width as usize;
@@ -659,6 +685,14 @@ pub(super) fn draw_palette(frame: &mut Frame, area: Rect, app: &App) {
                     .bg(bg.unwrap_or(theme.surface)),
             ),
         ]));
+        app.list_hits.push(crate::app::ClickHit {
+            row: chunks[2].y + vis,
+            x: chunks[2].x,
+            width: chunks[2].width,
+            kind: crate::app::ClickKind::Palette,
+            index: i,
+        });
+        vis += 1;
     }
     if lines.is_empty() {
         lines.push(Line::from(Span::styled(
@@ -675,7 +709,7 @@ pub(super) fn draw_palette(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(hint), chunks[3]);
 }
 
-pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &App) {
+pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = app.theme();
     let p_width = (area.width * 85 / 100).clamp(50, 110).min(area.width);
     let p_height = (area.height * 75 / 100).clamp(14, 32).min(area.height);
@@ -782,6 +816,13 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &App) {
         }
 
         list_lines.push(Line::from(spans));
+        app.list_hits.push(crate::app::ClickHit {
+            row: cols[0].y + (i.saturating_sub(start_idx) as u16),
+            x: cols[0].x,
+            width: cols[0].width,
+            kind: crate::app::ClickKind::Session,
+            index: i,
+        });
     }
 
     if list_lines.is_empty() {
@@ -1069,7 +1110,7 @@ fn push_help_entry(
     }
 }
 
-pub(super) fn draw_choice_menu(frame: &mut Frame, area: Rect, app: &App) {
+pub(super) fn draw_choice_menu(frame: &mut Frame, area: Rect, app: &mut App) {
     let Some(menu) = app.choice_menu else {
         return;
     };
@@ -1141,6 +1182,13 @@ pub(super) fn draw_choice_menu(frame: &mut Frame, area: Rect, app: &App) {
             } else {
                 Style::default().fg(theme.fg)
             };
+            app.list_hits.push(crate::app::ClickHit {
+                row: inner.y + (index.saturating_sub(start) as u16),
+                x: inner.x,
+                width: inner.width,
+                kind: crate::app::ClickKind::Choice,
+                index,
+            });
             Line::from(vec![
                 Span::styled(marker, style),
                 Span::styled(clip(label, label_width), style),

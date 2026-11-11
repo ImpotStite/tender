@@ -1,7 +1,24 @@
 use super::*;
+use crate::text::display_width;
 
 pub(in crate::ui) fn inline_spans(text: &str, base_color: Color) -> Vec<Span<'static>> {
+    inline_with_links(text, base_color).0
+}
+
+pub(in crate::ui) fn inline_with_links(
+    text: &str,
+    base_color: Color,
+) -> (Vec<Span<'static>>, Vec<(usize, usize, String)>) {
+    let (spans, links) = inline_spans_inner(text, base_color);
+    (spans, links)
+}
+
+fn inline_spans_inner(
+    text: &str,
+    base_color: Color,
+) -> (Vec<Span<'static>>, Vec<(usize, usize, String)>) {
     let mut spans = Vec::new();
+    let mut links = Vec::new();
     let chars: Vec<char> = text.chars().collect();
     let len = chars.len();
     let mut i = 0;
@@ -62,6 +79,14 @@ pub(in crate::ui) fn inline_spans(text: &str, base_color: Color) -> Vec<Span<'st
                         flush!();
                         let label: String = chars[i + 1..label_end].iter().collect();
                         let url: String = chars[label_end + 2..url_end].iter().collect();
+                        let start = spans
+                            .iter()
+                            .map(|span| display_width(span.content.as_ref()))
+                            .sum::<usize>();
+                        let label_w = display_width(&label);
+                        if !url.is_empty() && label_w > 0 {
+                            links.push((start, start + label_w.saturating_sub(1), url.clone()));
+                        }
                         spans.push(Span::styled(
                             label,
                             Style::default()
@@ -203,5 +228,5 @@ pub(in crate::ui) fn inline_spans(text: &str, base_color: Color) -> Vec<Span<'st
     if spans.is_empty() {
         spans.push(Span::styled(String::new(), Style::default().fg(base_color)));
     }
-    spans
+    (spans, links)
 }

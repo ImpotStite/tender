@@ -294,6 +294,47 @@ impl ThinkFilter {
     }
 }
 
+pub fn url_spans(line: &str) -> Vec<(usize, usize, String)> {
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    while from < line.len() {
+        let rest = &line[from..];
+        let rel = rest
+            .find("https://")
+            .into_iter()
+            .chain(rest.find("http://"))
+            .min();
+        let Some(rel) = rel else {
+            break;
+        };
+        let start = from + rel;
+        let after = &line[start..];
+        let raw_end = after
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\''))
+            .unwrap_or(after.len());
+        let mut url: String = after[..raw_end].to_string();
+        while url.ends_with(|ch| matches!(ch, '.' | ',' | ';' | ':' | '!' | '?')) {
+            url.pop();
+        }
+        if url.ends_with(')') && !url[..url.len() - 1].contains('(') {
+            url.pop();
+        }
+        if url.ends_with(']') && !url.contains('[') {
+            url.pop();
+        }
+        if url.starts_with("https://") || url.starts_with("http://") {
+            let col0 = display_width(&line[..start]);
+            let col1 = col0 + display_width(&url).saturating_sub(1);
+            out.push((col0, col1, url));
+        }
+        from = start + raw_end.max(1);
+        if from <= start {
+            from = start + 1;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,6 +406,14 @@ mod tests {
         assert!(hay.is_char_boundary(dotted.1));
         assert_eq!(&hay[dotted.0..dotted.1], "İ");
         assert_eq!(find_ignore_case("abc", ""), None);
+    }
+
+    #[test]
+    fn url_spans_finds_http_links_and_trims_punctuation() {
+        let spans = url_spans("see https://example.com/a, and http://x.test/y).");
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].2, "https://example.com/a");
+        assert_eq!(spans[1].2, "http://x.test/y");
     }
 
     #[test]

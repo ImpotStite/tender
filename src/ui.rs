@@ -33,7 +33,7 @@ fn paint() -> Theme {
     PAINT.with(|cell| cell.get())
 }
 
-const HELP_KEYS: [(&str, &str); 19] = [
+const HELP_KEYS: [(&str, &str); 24] = [
     (
         "enter",
         "send a message or queue it while a response is streaming",
@@ -50,6 +50,9 @@ const HELP_KEYS: [(&str, &str); 19] = [
     ("ctrl+shift+c", "copy the selected text"),
     ("ctrl+t", "show or hide reasoning"),
     ("ctrl+j", "insert a newline"),
+    ("shift+enter", "insert a newline"),
+    ("ctrl+a", "select all text in the input"),
+    ("ctrl+x", "cut the selected text in the input"),
     ("/undo", "undo the last turn and restore the prompt"),
     ("/copy", "copy the response (or /copy code)"),
     (
@@ -68,6 +71,11 @@ const HELP_KEYS: [(&str, &str); 19] = [
     ),
     ("ctrl+r", "regenerate the last response"),
     ("⧉", "click the icon on a code block to copy it"),
+    (
+        "click",
+        "choose a palette, session, menu, or command suggestion",
+    ),
+    ("click a link", "open the URL in the browser"),
 ];
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -102,10 +110,20 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     let more =
         usize::from(!app.help && suggestions.len() > sug_n && sug_n > 0 && sug_n + 1 <= avail);
-    let mut input_scroll = 0usize;
+    let mut follow_cursor = 0usize;
     if input.lines.len() > input_rows && input.cursor_line + 1 > input_rows {
-        input_scroll = input.cursor_line + 1 - input_rows;
+        follow_cursor = input.cursor_line + 1 - input_rows;
     }
+    let max_input_scroll = input.lines.len().saturating_sub(input_rows);
+    if input.cursor_line < app.input_view_scroll
+        || input.cursor_line >= app.input_view_scroll.saturating_add(input_rows)
+    {
+        app.input_view_scroll = follow_cursor;
+    }
+    if app.input_view_scroll > max_input_scroll {
+        app.input_view_scroll = max_input_scroll;
+    }
+    let input_scroll = app.input_view_scroll;
     let bottom = (sug_n + more + input_rows + 3) as u16;
 
     let rows = Layout::vertical([
@@ -115,9 +133,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     ])
     .split(area);
 
+    app.list_hits.clear();
+    app.url_hits.clear();
     draw_header(frame, rows[0], app);
     draw_transcript(frame, rows[1], app);
-    app.input_view_scroll = input_scroll;
     draw_dock(
         frame,
         rows[2],
@@ -148,6 +167,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_setup(frame, area, app);
     }
     cache_screen(frame, app);
+    cache_url_hits(app);
     paint_selection(frame, app);
     draw_quit_hint(frame, area, app);
 }
@@ -199,6 +219,19 @@ fn draw_quit_hint(frame: &mut Frame, area: Rect, app: &App) {
         ))),
         rect,
     );
+}
+
+fn cache_url_hits(app: &mut App) {
+    for (row, line) in app.screen_text.iter().enumerate() {
+        for (start, end, url) in crate::text::url_spans(line) {
+            app.url_hits.push(crate::app::UrlHit {
+                row: row as u16,
+                col_start: start as u16,
+                col_end: end as u16,
+                url,
+            });
+        }
+    }
 }
 
 fn cache_screen(frame: &mut Frame, app: &mut App) {
@@ -465,6 +498,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
     fill(frame, area, theme.bg);
     if app.messages.is_empty() {
         app.code_hits.clear();
+        app.url_hits.clear();
         let suggestions = app.suggestions();
         if suggestions.is_empty() {
             draw_welcome(frame, area, app);
@@ -476,7 +510,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     let text_width = (area.width as usize).saturating_sub(4).max(8);
     refresh_cache(app, text_width);
-    let (dynamic, pending_blocks) = pending_lines(app, text_width);
+    let (dynamic, pending_blocks, pending_links) = pending_lines(app, text_width);
     let static_len = app.cache_lines.len();
     let total = static_len + dynamic.len();
     let view = area.height as usize;
@@ -536,6 +570,25 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
             });
         }
     }
+    for (vis_i, _) in visible.iter().enumerate() {
+        let index = app.scroll + vis_i;
+        let row = area.y + vis_i as u16;
+        let from_cache = app
+            .cache_links
+            .iter()
+            .filter(|(line_idx, _, _, _)| *line_idx == index);
+        let from_pending = pending_links
+            .iter()
+            .filter(|(line_idx, _, _, _)| static_len + *line_idx == index);
+        for (_, start, end, url) in from_cache.chain(from_pending) {
+            app.url_hits.push(crate::app::UrlHit {
+                row,
+                col_start: area.x.saturating_add(*start),
+                col_end: area.x.saturating_add(*end),
+                url: url.clone(),
+            });
+        }
+    }
     let text_area = Rect {
         width: area.width.saturating_sub(1),
         ..area
@@ -590,6 +643,7 @@ fn refresh_cache(app: &mut App, width: usize) {
     }
     let mut lines = vec![Line::from("")];
     let mut code_blocks = Vec::new();
+    let mut links = Vec::new();
     for message in &app.messages[..stable] {
         push_message(
             &mut lines,
@@ -598,19 +652,29 @@ fn refresh_cache(app: &mut App, width: usize) {
             app.show_reasoning,
             false,
             &mut code_blocks,
+            &mut links,
         );
     }
     app.cache_lines = lines;
     app.cache_code_blocks = code_blocks;
+    app.cache_links = links;
     app.cache_width = width;
     app.cache_reasoning = app.show_reasoning;
     app.cache_theme = app.theme_id;
     app.cache_stable = stable;
 }
 
-fn pending_lines(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<(usize, String)>) {
+fn pending_lines(
+    app: &App,
+    width: usize,
+) -> (
+    Vec<Line<'static>>,
+    Vec<(usize, String)>,
+    Vec<(usize, u16, u16, String)>,
+) {
     let mut lines = Vec::new();
     let mut code_blocks = Vec::new();
+    let mut links = Vec::new();
     if let Some(message) = app.messages.last() {
         if message.kind == Kind::Assistant && message.pending {
             push_message(
@@ -620,10 +684,11 @@ fn pending_lines(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<(usize, St
                 app.show_reasoning,
                 true,
                 &mut code_blocks,
+                &mut links,
             );
         }
     }
-    (lines, code_blocks)
+    (lines, code_blocks, links)
 }
 
 fn push_message(
@@ -633,6 +698,7 @@ fn push_message(
     show_reasoning: bool,
     animate: bool,
     code_blocks: &mut Vec<(usize, String)>,
+    links: &mut Vec<(usize, u16, u16, String)>,
 ) {
     let (label, color) = match message.kind {
         Kind::User => ("You", paint().purple),
@@ -698,13 +764,21 @@ fn push_message(
         lines.push(with_rail(Line::from(""), color));
     } else if matches!(message.kind, Kind::User | Kind::Assistant) {
         let mut body_lines = Vec::new();
-        let blocks = push_markdown(&mut body_lines, &body, inner, body_color);
+        let (blocks, md_links) = push_markdown(&mut body_lines, &body, inner, body_color);
         let start = lines.len();
         for line in body_lines {
             lines.push(with_rail(line, color));
         }
         for (idx, content) in blocks {
             code_blocks.push((start + idx, content));
+        }
+        for (idx, col_start, col_end, url) in md_links {
+            links.push((
+                start + idx,
+                col_start.saturating_add(2),
+                col_end.saturating_add(2),
+                url,
+            ));
         }
     } else {
         for row in text::wrap_words(&body, inner) {
@@ -1070,9 +1144,26 @@ Check: $5437 \times 1 + 453 \times (-12) = 5437 - 5436 = 1$ ✓
     }
 
     #[test]
+    fn markdown_link_labels_are_click_targets() {
+        let mut lines = Vec::new();
+        let (_, links) = push_markdown(
+            &mut lines,
+            "See [the docs](https://example.com/a) please.",
+            80,
+            paint().fg,
+        );
+        assert!(
+            links
+                .iter()
+                .any(|(_, _, _, url)| url == "https://example.com/a"),
+            "expected a click target on the markdown label"
+        );
+    }
+
+    #[test]
     fn copies_code_block_content_from_the_header_icon() {
         let mut lines = Vec::new();
-        let blocks = push_markdown(&mut lines, "```rust\nfn main() {}\n```", 40, paint().fg);
+        let (blocks, _) = push_markdown(&mut lines, "```rust\nfn main() {}\n```", 40, paint().fg);
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].1, "fn main() {}");
     }
