@@ -47,6 +47,9 @@ fn run() -> io::Result<()> {
         if app.save_draft_if_due() {
             dirty = true;
         }
+        if app.poll_transients() {
+            dirty = true;
+        }
         let anim = ui::anim_phase();
         if anim != last_anim {
             last_anim = anim;
@@ -55,6 +58,9 @@ fn run() -> io::Result<()> {
         if dirty {
             terminal.draw(|frame| ui::draw(frame, &mut app))?;
             dirty = false;
+            if let Some(text) = app.take_pending_clipboard() {
+                crate::app::copy_to_clipboard(&text);
+            }
         }
         let wait = if app.streaming { 30 } else { 120 };
         if event::poll(Duration::from_millis(wait))? {

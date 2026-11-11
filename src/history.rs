@@ -594,8 +594,7 @@ mod tests {
 
     #[test]
     fn keeps_a_custom_title_and_the_reasoning() {
-        let folder =
-            std::env::temp_dir().join(format!("tender-hist-{}-title", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("tender-hist-{}-title", std::process::id()));
         let _ = fs::remove_dir_all(&folder);
         fs::create_dir_all(&folder).unwrap();
         let mut conv = Conversation::new("qwen/qwen3.8-27b");
@@ -633,9 +632,7 @@ mod tests {
     #[test]
     fn app_config_dir_is_named_tender() {
         assert_eq!(
-            user_config_dir()
-                .file_name()
-                .and_then(|name| name.to_str()),
+            user_config_dir().file_name().and_then(|name| name.to_str()),
             Some("tender")
         );
     }

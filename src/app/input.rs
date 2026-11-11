@@ -1,4 +1,8 @@
 use super::*;
+use std::time::Instant;
+
+const INPUT_GUTTER: u16 = 4;
+const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(450);
 
 impl App {
     pub fn handle(&mut self, event: Event) {
@@ -29,20 +33,242 @@ impl App {
     }
 
     pub(super) fn on_mouse(&mut self, mouse: MouseEvent) {
+        let pos = (mouse.column, mouse.row);
         match mouse.kind {
             MouseEventKind::ScrollUp => {
+                self.clear_selection();
                 self.scroll_lines(-1);
             }
             MouseEventKind::ScrollDown => {
+                self.clear_selection();
                 self.scroll_lines(1);
+            }
+            MouseEventKind::Down(MouseButton::Middle) => {
+                self.paste_clipboard();
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if self.try_copy_code_at(pos) {
+                    return;
+                }
+                let clicks = self.register_click(pos);
+                if clicks == 2 {
+                    self.select_word_at(pos);
+                    return;
+                }
+                if clicks >= 3 {
+                    self.select_line_at(pos.1);
+                    return;
+                }
+                self.place_cursor_at(pos);
+                self.select_anchor = Some(pos);
+                self.select_end = Some(pos);
+                self.selecting = true;
+                self.selection_dragged = false;
+                self.selection_copy = false;
+            }
+            MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Moved => {
+                if self.selecting {
+                    self.extend_selection(pos);
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.extend_selection(pos);
+                self.selecting = false;
+                if !self.selection_dragged {
+                    self.place_cursor_at(pos);
+                    self.clear_selection();
+                }
             }
             _ => {}
         }
     }
 
+    fn try_copy_code_at(&mut self, pos: (u16, u16)) -> bool {
+        if self.help
+            || self.palette_open
+            || self.setup_open
+            || self.stats_open
+            || self.session_picker_open
+            || self.choice_menu.is_some()
+        {
+            return false;
+        }
+        let Some(content) = self
+            .code_hits
+            .iter()
+            .find(|hit| pos.1 == hit.row && pos.0 >= hit.col_start && pos.0 <= hit.col_end)
+            .map(|hit| hit.content.clone())
+        else {
+            return false;
+        };
+        copy_to_clipboard(&content);
+        self.copied_code = Some(content);
+        self.copied_code_at = Some(Instant::now());
+        self.clear_selection();
+        true
+    }
+
+    fn register_click(&mut self, pos: (u16, u16)) -> u8 {
+        let now = Instant::now();
+        let near = self.last_click_pos.0.abs_diff(pos.0) <= 1
+            && self.last_click_pos.1.abs_diff(pos.1) <= 1;
+        let fast = self
+            .last_click_at
+            .is_some_and(|at| now.duration_since(at) <= DOUBLE_CLICK);
+        self.click_count = if fast && near {
+            self.click_count.saturating_add(1).min(3)
+        } else {
+            1
+        };
+        self.last_click_at = Some(now);
+        self.last_click_pos = pos;
+        self.click_count
+    }
+
+    fn select_word_at(&mut self, pos: (u16, u16)) {
+        let Some(line) = self.screen_text.get(pos.1 as usize) else {
+            return;
+        };
+        let Some((start, end)) = crate::text::word_columns(line, pos.0 as usize) else {
+            return;
+        };
+        self.select_anchor = Some((start as u16, pos.1));
+        self.select_end = Some((end as u16, pos.1));
+        self.selecting = true;
+        self.selection_dragged = true;
+        self.selection_copy = false;
+    }
+
+    fn select_line_at(&mut self, row: u16) {
+        let width = self
+            .screen_text
+            .get(row as usize)
+            .map(|line| crate::text::display_width(line).saturating_sub(1))
+            .unwrap_or(0) as u16;
+        self.select_anchor = Some((0, row));
+        self.select_end = Some((width, row));
+        self.selecting = true;
+        self.selection_dragged = true;
+        self.selection_copy = false;
+    }
+
+    fn place_cursor_at(&mut self, pos: (u16, u16)) {
+        if self.setup_open || self.palette_open || self.help || self.stats_open {
+            return;
+        }
+        let rect = self.input_rect;
+        if rect.width == 0
+            || pos.1 < rect.y
+            || pos.1 >= rect.y.saturating_add(rect.height)
+            || pos.0 < rect.x
+            || pos.0 >= rect.x.saturating_add(rect.width)
+        {
+            return;
+        }
+        let line = (pos.1 - rect.y) as usize + self.input_view_scroll;
+        let layout = crate::text::layout_input(&self.input, self.cursor, self.input_width.max(1));
+        if line >= layout.lines.len() || line >= layout.starts.len() {
+            self.cursor = self.input.chars().count();
+            return;
+        }
+        let text_col = pos.0.saturating_sub(rect.x).saturating_sub(INPUT_GUTTER) as usize;
+        let mut col = 0usize;
+        let mut chars = 0usize;
+        for ch in layout.lines[line].chars() {
+            let width = crate::text::char_width(ch);
+            if col + width.saturating_div(2) >= text_col {
+                break;
+            }
+            col += width;
+            chars += 1;
+        }
+        self.cursor = layout.starts[line] + chars;
+        self.history_pos = None;
+    }
+
+    fn paste_clipboard(&mut self) {
+        let Some(text) = paste_from_clipboard() else {
+            return;
+        };
+        if self.setup_open {
+            self.setup_insert(&text.replace('\n', ""));
+            return;
+        }
+        self.insert(&text);
+    }
+
+    fn push_input_undo(&mut self) {
+        let state = (self.input.clone(), self.cursor);
+        if self.input_undo.last() == Some(&state) {
+            return;
+        }
+        self.input_undo.push(state);
+        if self.input_undo.len() > 100 {
+            self.input_undo.remove(0);
+        }
+    }
+
+    pub(super) fn undo_input(&mut self) {
+        let Some((text, cursor)) = self.input_undo.pop() else {
+            return;
+        };
+        self.input = text;
+        self.cursor = cursor.min(self.input.chars().count());
+        self.history_pos = None;
+    }
+
+    fn extend_selection(&mut self, pos: (u16, u16)) {
+        if self.select_anchor.is_none() {
+            self.select_anchor = Some(pos);
+        }
+        if self.select_anchor.is_some_and(|anchor| anchor != pos) {
+            self.selection_dragged = true;
+        }
+        self.select_end = Some(pos);
+    }
+
+    fn request_selection_copy(&mut self) {
+        if self.selection_dragged && self.select_anchor.is_some() && self.select_end.is_some() {
+            self.selection_copy = true;
+        }
+    }
+
+    pub(super) fn clear_selection(&mut self) {
+        self.select_anchor = None;
+        self.select_end = None;
+        self.selecting = false;
+        self.selection_dragged = false;
+        self.selection_copy = false;
+    }
+
     pub(super) fn on_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+        if ctrl && shift && matches!(key.code, KeyCode::Char('c' | 'C')) {
+            self.request_selection_copy();
+            return;
+        }
+        if ctrl && shift && matches!(key.code, KeyCode::Char('v' | 'V')) {
+            self.paste_clipboard();
+            return;
+        }
+        if ctrl && !shift && matches!(key.code, KeyCode::Char('c' | 'C')) && self.selection_dragged
+        {
+            self.request_selection_copy();
+            return;
+        }
+        if matches!(key.code, KeyCode::Esc)
+            && (self.selecting || self.selection_dragged || self.select_anchor.is_some())
+        {
+            self.clear_selection();
+            return;
+        }
+        if ctrl && !shift && matches!(key.code, KeyCode::Char('z' | 'Z')) {
+            self.undo_input();
+            return;
+        }
 
         if self.setup_open {
             self.on_setup_key(key);
@@ -227,13 +453,15 @@ impl App {
                 KeyCode::Down => self.help_scroll = self.help_scroll.saturating_add(1),
                 KeyCode::PageUp => self.help_scroll = self.help_scroll.saturating_sub(page),
                 KeyCode::PageDown => self.help_scroll = self.help_scroll.saturating_add(page),
-                KeyCode::Char('c') if ctrl => self.quit(),
+                KeyCode::Char('c') if ctrl && !shift => self.request_quit(),
                 _ => {}
             }
             return;
         }
         match key.code {
-            KeyCode::Char('c') if ctrl => self.quit(),
+            KeyCode::Char('c') if ctrl && !shift => self.request_quit(),
+            KeyCode::Char('r') if ctrl && !shift => self.regenerate(),
+            KeyCode::Char('z') if ctrl && !shift => self.undo_input(),
             KeyCode::Char('o') if ctrl => {
                 self.session_picker_open = true;
                 self.session_picker_selected = 0;
@@ -286,6 +514,7 @@ impl App {
                 if self.streaming {
                     self.stop();
                 } else if !self.input.is_empty() {
+                    self.push_input_undo();
                     self.clear_input();
                 }
             }
@@ -389,7 +618,6 @@ impl App {
     }
 
     pub(super) fn insert(&mut self, text: &str) {
-        let mut chars: Vec<char> = self.input.chars().collect();
         let extra: Vec<char> = text
             .chars()
             .filter(|ch| *ch == '\n' || !ch.is_control())
@@ -397,6 +625,8 @@ impl App {
         if extra.is_empty() {
             return;
         }
+        self.push_input_undo();
+        let mut chars: Vec<char> = self.input.chars().collect();
         let at = self.cursor.min(chars.len());
         chars.splice(at..at, extra.iter().copied());
         self.cursor = at + extra.len();
@@ -408,6 +638,7 @@ impl App {
         if self.cursor == 0 {
             return;
         }
+        self.push_input_undo();
         let mut chars: Vec<char> = self.input.chars().collect();
         let at = self.cursor.min(chars.len());
         if at == 0 {
@@ -420,6 +651,7 @@ impl App {
     }
 
     pub(super) fn delete_forward(&mut self) {
+        self.push_input_undo();
         let mut chars: Vec<char> = self.input.chars().collect();
         if self.cursor >= chars.len() {
             return;
@@ -430,6 +662,7 @@ impl App {
     }
 
     pub(super) fn delete_word(&mut self) {
+        self.push_input_undo();
         let mut chars: Vec<char> = self.input.chars().collect();
         if self.cursor == 0 || chars.is_empty() {
             return;
@@ -449,6 +682,7 @@ impl App {
     }
 
     pub(super) fn kill_to_end(&mut self) {
+        self.push_input_undo();
         let chars: Vec<char> = self.input.chars().take(self.cursor).collect();
         self.cursor = chars.len();
         self.input = chars.into_iter().collect();
@@ -494,15 +728,11 @@ impl App {
         let width = self.input_width.max(1);
         let layout = crate::text::layout_input(&self.input, self.cursor, width);
         if direction < 0 && layout.cursor_line == 0 {
-            if !self.input.contains('\n') {
-                self.history_older();
-            }
+            self.history_older();
             return;
         }
         if direction > 0 && layout.cursor_line + 1 >= layout.lines.len() {
-            if !self.input.contains('\n') {
-                self.history_newer();
-            }
+            self.history_newer();
             return;
         }
         let line = (layout.cursor_line as isize + direction) as usize;
@@ -522,20 +752,45 @@ impl App {
         self.cursor = layout.starts[line] + char_col;
     }
 
+    fn recall_prompts(&self) -> Vec<String> {
+        let from_conv: Vec<String> = self
+            .messages
+            .iter()
+            .filter_map(|message| {
+                if message.kind == Kind::User {
+                    Some(if let Some(idx) = message.body.find(" [joint: ") {
+                        message.body[..idx].to_string()
+                    } else {
+                        message.body.clone()
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if from_conv.is_empty() {
+            self.history.clone()
+        } else {
+            from_conv
+        }
+    }
+
     pub(super) fn history_older(&mut self) {
-        if self.history.is_empty() {
+        let prompts = self.recall_prompts();
+        if prompts.is_empty() {
             return;
         }
+        self.push_input_undo();
         if self.history_pos.is_none() {
             self.stash = self.input.clone();
-            self.history_pos = Some(self.history.len() - 1);
+            self.history_pos = Some(prompts.len() - 1);
         } else if let Some(pos) = self.history_pos {
             if pos > 0 {
                 self.history_pos = Some(pos - 1);
             }
         }
         if let Some(pos) = self.history_pos {
-            self.input = self.history[pos].clone();
+            self.input = prompts[pos].clone();
             self.cursor = self.input.chars().count();
         }
     }
@@ -544,12 +799,14 @@ impl App {
         let Some(pos) = self.history_pos else {
             return;
         };
-        if pos + 1 >= self.history.len() {
+        let prompts = self.recall_prompts();
+        self.push_input_undo();
+        if pos + 1 >= prompts.len() {
             self.history_pos = None;
             self.input = self.stash.clone();
         } else {
             self.history_pos = Some(pos + 1);
-            self.input = self.history[pos + 1].clone();
+            self.input = prompts[pos + 1].clone();
         }
         self.cursor = self.input.chars().count();
     }
@@ -559,6 +816,7 @@ impl App {
         if suggestions.is_empty() {
             return;
         }
+        self.push_input_undo();
         let index = self.sug_i.min(suggestions.len() - 1);
         let selected = &suggestions[index].0;
         self.input = format!("{} ", selected);
@@ -569,7 +827,9 @@ impl App {
     fn on_setup_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Char('c') if ctrl => self.should_quit = true,
+            KeyCode::Char('c') if ctrl && !key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.request_quit();
+            }
             KeyCode::Esc if self.setup_can_cancel => {
                 self.setup_open = false;
                 self.setup_error.clear();

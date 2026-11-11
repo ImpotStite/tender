@@ -10,15 +10,21 @@ pub(super) use latex::clean_latex_math;
 
 use super::*;
 
+pub(super) const CODE_COPY_ICON: &str = "⧉";
+pub(super) const CODE_COPY_DONE: &str = "✓";
+
 pub(super) fn push_markdown(
     lines: &mut Vec<Line<'static>>,
     body: &str,
     width: usize,
     color: Color,
-) {
+) -> Vec<(usize, String)> {
     let mut in_code = false;
     let mut code_lang = String::new();
     let mut code_line_num = 1usize;
+    let mut code_header = 0usize;
+    let mut code_body: Vec<String> = Vec::new();
+    let mut code_blocks = Vec::new();
     let raw_lines: Vec<&str> = body.split('\n').collect();
     let mut i = 0;
 
@@ -35,23 +41,9 @@ pub(super) fn push_markdown(
                     .trim()
                     .to_lowercase();
                 code_line_num = 1;
-                let badge = if code_lang.is_empty() {
-                    " code ".to_string()
-                } else {
-                    format!(" {code_lang} ")
-                };
-                let badge_w = display_width(&badge);
-                let bar_len = (width + 2).saturating_sub(5 + badge_w).max(4);
-                lines.push(Line::from(vec![
-                    Span::styled("  ┌─", Style::default().fg(paint().blue)),
-                    Span::styled(
-                        badge,
-                        Style::default()
-                            .fg(paint().cyan)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled("─".repeat(bar_len) + "┐", Style::default().fg(paint().blue)),
-                ]));
+                code_header = lines.len();
+                code_body.clear();
+                lines.push(code_header_line(width, &code_lang, false));
                 in_code = true;
             } else {
                 let bar_len = (width + 2).saturating_sub(4).max(4);
@@ -59,8 +51,10 @@ pub(super) fn push_markdown(
                     format!("  └{}┘", "─".repeat(bar_len)),
                     Style::default().fg(paint().blue),
                 )));
+                code_blocks.push((code_header, code_body.join("\n")));
                 in_code = false;
                 code_lang.clear();
+                code_body.clear();
                 code_line_num = 1;
             }
             i += 1;
@@ -68,6 +62,7 @@ pub(super) fn push_markdown(
         }
 
         if in_code {
+            code_body.push(raw.to_string());
             push_code_line(lines, raw, width, &code_lang, code_line_num);
             code_line_num += 1;
             i += 1;
@@ -381,7 +376,45 @@ pub(super) fn push_markdown(
             format!("  └{}┘", "─".repeat(bar_len)),
             Style::default().fg(paint().blue),
         )));
+        code_blocks.push((code_header, code_body.join("\n")));
     }
+    code_blocks
+}
+
+fn code_header_line(width: usize, lang: &str, copied: bool) -> Line<'static> {
+    let badge = if lang.is_empty() {
+        " code ".to_string()
+    } else {
+        format!(" {lang} ")
+    };
+    let badge_w = display_width(&badge);
+    let icon = if copied {
+        CODE_COPY_DONE
+    } else {
+        CODE_COPY_ICON
+    };
+    let icon_w = display_width(icon);
+    let bar_len = (width + 2)
+        .saturating_sub(4 + badge_w + 1 + icon_w + 2)
+        .max(2);
+    Line::from(vec![
+        Span::styled("  ┌─", Style::default().fg(paint().blue)),
+        Span::styled(
+            badge,
+            Style::default()
+                .fg(paint().cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("─".repeat(bar_len), Style::default().fg(paint().blue)),
+        Span::styled(" ", Style::default().fg(paint().blue)),
+        Span::styled(
+            icon.to_string(),
+            Style::default()
+                .fg(if copied { paint().green } else { paint().cyan })
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" ┐", Style::default().fg(paint().blue)),
+    ])
 }
 
 pub(super) fn parse_ordered_list(s: &str) -> Option<(&str, &str)> {

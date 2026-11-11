@@ -1,7 +1,72 @@
 use super::*;
+use std::time::{Duration, Instant};
+
+const QUIT_CONFIRM: Duration = Duration::from_secs(2);
+const COPY_FLASH: Duration = Duration::from_millis(1500);
 
 impl App {
     pub(super) fn send(&mut self, text: String) {
+        if self.streaming {
+            return;
+        }
+        if self.history.last().map(String::as_str) != Some(text.as_str()) {
+            self.history.push(text.clone());
+        }
+        self.messages.push(Message::user(text.clone()));
+        self.begin_stream(text);
+    }
+
+    pub(super) fn regenerate(&mut self) {
+        if self.streaming {
+            if let Some(job) = self.chat_job.take() {
+                job.abort();
+            }
+            self.streaming = false;
+            self.interrupt_pending = false;
+            self.think.reset();
+        }
+        if self
+            .messages
+            .last()
+            .is_some_and(|message| message.kind == Kind::Note && message.body == "Interrupted.")
+        {
+            self.messages.pop();
+        }
+        if self
+            .messages
+            .last()
+            .is_some_and(|message| message.kind == Kind::Assistant)
+        {
+            self.messages.pop();
+        }
+        let Some(user) = self
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.kind == Kind::User)
+        else {
+            self.push(Message::error("There is no response to regenerate."));
+            return;
+        };
+        let text = if let Some(idx) = user.body.find(" [joint: ") {
+            user.body[..idx].to_string()
+        } else {
+            user.body.clone()
+        };
+        if self
+            .conv
+            .messages
+            .last()
+            .is_some_and(|entry| entry.role == history::Role::Assistant)
+        {
+            self.conv.messages.pop();
+            let _ = history::save(&mut self.conv);
+        }
+        self.cache_width = 0;
+        self.begin_stream(text);
+    }
+
+    fn begin_stream(&mut self, text: String) {
         if self.streaming {
             return;
         }
@@ -11,12 +76,14 @@ impl App {
             return;
         };
 
-        if self.history.last().map(String::as_str) != Some(text.as_str()) {
-            self.history.push(text.clone());
-        }
-
         let mut payload = self.transcript();
-        payload.push(serde_json::json!({"role": "user", "content": text}));
+        let already_has_user = payload.last().is_some_and(|item| {
+            item.get("role").and_then(|role| role.as_str()) == Some("user")
+                && item.get("content").and_then(|content| content.as_str()) == Some(text.as_str())
+        });
+        if !already_has_user {
+            payload.push(serde_json::json!({"role": "user", "content": text}));
+        }
         let removed = api::trim_chat_messages(&mut payload, api::prompt_budget(self.max_tokens));
         if removed > 0 {
             self.push(Message::note(format!(
@@ -25,7 +92,6 @@ impl App {
             )));
         }
 
-        self.messages.push(Message::user(text.clone()));
         self.messages.push(Message::assistant());
         self.pending_user = Some(text);
         self.streaming = true;
@@ -330,6 +396,46 @@ impl App {
     pub fn quit(&mut self) {
         self.stop();
         self.should_quit = true;
+    }
+
+    pub(crate) fn request_quit(&mut self) {
+        let now = Instant::now();
+        if self
+            .quit_armed_at
+            .is_some_and(|at| now.duration_since(at) <= QUIT_CONFIRM)
+        {
+            self.quit();
+            return;
+        }
+        self.quit_armed_at = Some(now);
+    }
+
+    pub(crate) fn quit_confirm_active(&self) -> bool {
+        self.quit_armed_at
+            .is_some_and(|at| Instant::now().duration_since(at) <= QUIT_CONFIRM)
+    }
+
+    pub(crate) fn copy_flash_active(&self) -> bool {
+        self.copied_code_at
+            .is_some_and(|at| Instant::now().duration_since(at) <= COPY_FLASH)
+    }
+
+    pub(crate) fn copied_code(&self) -> Option<&str> {
+        self.copied_code.as_deref()
+    }
+
+    pub fn poll_transients(&mut self) -> bool {
+        let mut changed = false;
+        if self.quit_armed_at.is_some() && !self.quit_confirm_active() {
+            self.quit_armed_at = None;
+            changed = true;
+        }
+        if self.copied_code_at.is_some() && !self.copy_flash_active() {
+            self.copied_code_at = None;
+            self.copied_code = None;
+            changed = true;
+        }
+        changed
     }
 
     pub(super) fn push(&mut self, message: Message) {

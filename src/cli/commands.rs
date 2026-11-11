@@ -87,6 +87,7 @@ impl Repl {
             "/model" | "/modele" => self.change_model(arg),
             "/theme" | "/themes" => self.change_theme(arg),
             "/undo" | "/rewind" => self.undo(),
+            "/regen" | "/retry" | "/regenerate" => self.regen(),
             "/copy" | "/copier" => self.copy_last(arg == "code"),
             "/fork" => self.fork(),
             "/title" | "/titre" | "/rename" => self.rename(arg),
@@ -220,6 +221,33 @@ impl Repl {
         }
         println!("{DIM}Last turn undone.{RESET}");
         println!("{GREEN}you >{RESET} {text}\n");
+    }
+
+    pub(super) fn regen(&mut self) {
+        if self
+            .conv
+            .messages
+            .last()
+            .is_some_and(|entry| entry.role == history::Role::Assistant)
+        {
+            self.conv.messages.pop();
+        }
+        let Some(text) = self.conv.messages.iter().rev().find_map(|entry| {
+            if entry.role == history::Role::User {
+                Some(entry.content.clone())
+            } else {
+                None
+            }
+        }) else {
+            println!("{YELLOW}There is no response to regenerate.{RESET}\n");
+            return;
+        };
+        if let Err(err) = history::save(&mut self.conv) {
+            println!("{RED}{err}{RESET}\n");
+            return;
+        }
+        println!("{DIM}Regenerating.{RESET}");
+        self.send(text);
     }
 
     pub(super) fn copy_last(&self, code_only: bool) {
@@ -411,16 +439,17 @@ Estimated cost: ${:.4}  (published qwen/qwen3.8-27b rates: ${}/M input, ${}/M ca
             println!("{DIM}Current model: {}{RESET}\n", self.model);
             return;
         }
-        let models = match self
-            .rt
-            .block_on(api::fetch_models(&self.client, &self.key, &api::endpoint()))
-        {
-            Ok(models) => models,
-            Err(err) => {
-                println!("{RED}{err}{RESET}\n");
-                return;
-            }
-        };
+        let models =
+            match self
+                .rt
+                .block_on(api::fetch_models(&self.client, &self.key, &api::endpoint()))
+            {
+                Ok(models) => models,
+                Err(err) => {
+                    println!("{RED}{err}{RESET}\n");
+                    return;
+                }
+            };
         if !models.iter().any(|model| model == arg) {
             println!("{YELLOW}Unknown model. Use /models to list available models.{RESET}\n");
             return;

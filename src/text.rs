@@ -65,6 +65,32 @@ pub fn clip(s: &str, width: usize) -> String {
     out
 }
 
+pub fn word_columns(line: &str, col: usize) -> Option<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut x = 0usize;
+    for ch in line.chars() {
+        let width = char_width(ch).max(1);
+        let word = ch.is_alphanumeric() || ch == '_';
+        spans.push((x, x + width - 1, word));
+        x += width;
+    }
+    let index = spans
+        .iter()
+        .position(|(start, end, _)| col >= *start && col <= *end)?;
+    if !spans[index].2 {
+        return Some((spans[index].0, spans[index].1));
+    }
+    let mut lo = index;
+    let mut hi = index;
+    while lo > 0 && spans[lo - 1].2 {
+        lo -= 1;
+    }
+    while hi + 1 < spans.len() && spans[hi + 1].2 {
+        hi += 1;
+    }
+    Some((spans[lo].0, spans[hi].1))
+}
+
 pub struct InputLayout {
     pub lines: Vec<String>,
     pub starts: Vec<usize>,
@@ -339,5 +365,12 @@ mod tests {
         assert!(hay.is_char_boundary(dotted.1));
         assert_eq!(&hay[dotted.0..dotted.1], "İ");
         assert_eq!(find_ignore_case("abc", ""), None);
+    }
+
+    #[test]
+    fn word_columns_selects_the_word_under_the_cursor() {
+        assert_eq!(word_columns("hello world", 1), Some((0, 4)));
+        assert_eq!(word_columns("hello world", 6), Some((6, 10)));
+        assert_eq!(word_columns("hello world", 5), Some((5, 5)));
     }
 }

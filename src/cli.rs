@@ -296,7 +296,11 @@ impl Repl {
 
     fn run(mut self) -> i32 {
         set_title(crate::APP_NAME);
-        println!("{CYAN}{}{RESET}  {DIM}{}{RESET}", crate::APP_NAME, self.model);
+        println!(
+            "{CYAN}{}{RESET}  {DIM}{}{RESET}",
+            crate::APP_NAME,
+            self.model
+        );
         println!("Type a message and press Enter. Use /help for commands or /quit to exit.");
         println!(
             "{DIM}Auto-saved history: {}{RESET}\n",
@@ -345,14 +349,21 @@ impl Repl {
         }
     }
 
-    fn send(&mut self, text: String) {
+    pub(super) fn send(&mut self, text: String) {
         let mut messages: Vec<Value> = self
             .conv
             .messages
             .iter()
             .map(|entry| json!({"role": entry.role.as_str(), "content": entry.content}))
             .collect();
-        messages.push(json!({"role": "user", "content": text}));
+        let already_has_user = self
+            .conv
+            .messages
+            .last()
+            .is_some_and(|entry| entry.role == history::Role::User && entry.content == text);
+        if !already_has_user {
+            messages.push(json!({"role": "user", "content": text}));
+        }
         let removed = api::trim_chat_messages(&mut messages, api::prompt_budget(self.max_tokens));
         if removed > 0 {
             println!("{DIM}{removed} older message(s) omitted to fit the context window.{RESET}");
@@ -401,7 +412,14 @@ impl Repl {
 
     fn record(&mut self, user: String, answer: String, reasoning: String, partial: bool) {
         self.conv.model = self.model.clone();
-        self.conv.messages.push(Entry::user(user));
+        let same_user = self
+            .conv
+            .messages
+            .last()
+            .is_some_and(|entry| entry.role == history::Role::User && entry.content == user);
+        if !same_user {
+            self.conv.messages.push(Entry::user(user));
+        }
         let mut assistant = Entry::assistant(answer, partial);
         assistant.reasoning = reasoning;
         self.conv.messages.push(assistant);
@@ -474,6 +492,7 @@ fn print_help() {
   /model <id>           switch models
   /theme <name>         engine, monad, tokyo, catppuccin, nord, gruvbox
   /undo                 undo the last turn
+  /regen                regenerate the last response
   /copy [code]          copy the last response (or its last code block)
   /fork                 create a branch from this conversation
   /title <text>         rename the conversation

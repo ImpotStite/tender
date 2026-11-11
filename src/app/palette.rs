@@ -94,6 +94,12 @@ impl App {
         });
 
         items.push(PaletteItem {
+            label: "Regenerate the last response (/regen)".to_string(),
+            description: "Keep the conversation and ask again for the last prompt".to_string(),
+            action: PaletteAction::RegenerateLast,
+        });
+
+        items.push(PaletteItem {
             label: "Keyboard shortcuts".to_string(),
             description: "View available commands and keyboard shortcuts".to_string(),
             action: PaletteAction::OpenHelp,
@@ -309,6 +315,9 @@ impl App {
             }
             PaletteAction::UndoLastTurn => {
                 self.command("/undo");
+            }
+            PaletteAction::RegenerateLast => {
+                self.regenerate();
             }
             PaletteAction::OpenHelp => {
                 self.help = true;

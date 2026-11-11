@@ -13,7 +13,7 @@ use crate::theme::{Theme, ThemeId};
 mod markdown;
 mod overlays;
 
-use markdown::{apply_search_highlight, push_markdown};
+use markdown::{apply_search_highlight, push_markdown, CODE_COPY_DONE, CODE_COPY_ICON};
 #[cfg(test)]
 use markdown::{
     clean_latex_math, highlight_code_line, inline_spans, is_table_row, is_table_separator,
@@ -33,7 +33,7 @@ fn paint() -> Theme {
     PAINT.with(|cell| cell.get())
 }
 
-const HELP_KEYS: [(&str, &str); 13] = [
+const HELP_KEYS: [(&str, &str); 19] = [
     (
         "enter",
         "send a message or queue it while a response is streaming",
@@ -47,12 +47,27 @@ const HELP_KEYS: [(&str, &str); 13] = [
     ("f2", "API usage and costs (/cost)"),
     ("ctrl+f", "search the conversation"),
     ("ctrl+y", "copy the response to the clipboard"),
+    ("ctrl+shift+c", "copy the selected text"),
     ("ctrl+t", "show or hide reasoning"),
     ("ctrl+j", "insert a newline"),
     ("/undo", "undo the last turn and restore the prompt"),
     ("/copy", "copy the response (or /copy code)"),
-    ("esc", "stop generation or clear the input"),
-    ("ctrl+c", "quit Tender"),
+    (
+        "esc",
+        "clear the selection, stop generation, or clear the input",
+    ),
+    ("drag", "select text, then ctrl+shift+c or ctrl+c to copy"),
+    (
+        "ctrl+c",
+        "copy the selection, or press twice within 2s to quit",
+    ),
+    ("ctrl+z", "undo the last change in the input"),
+    (
+        "up",
+        "reuse the last prompt as an edit, without removing the conversation",
+    ),
+    ("ctrl+r", "regenerate the last response"),
+    ("⧉", "click the icon on a code block to copy it"),
 ];
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -102,6 +117,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     draw_header(frame, rows[0], app);
     draw_transcript(frame, rows[1], app);
+    app.input_view_scroll = input_scroll;
     draw_dock(
         frame,
         rows[2],
@@ -130,6 +146,163 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     if app.setup_open {
         draw_setup(frame, area, app);
+    }
+    cache_screen(frame, app);
+    paint_selection(frame, app);
+    draw_quit_hint(frame, area, app);
+}
+
+fn flash_copy_icon(line: &mut Line<'static>) {
+    for span in &mut line.spans {
+        if span.content.as_ref() == CODE_COPY_ICON {
+            span.content = CODE_COPY_DONE.into();
+            span.style = span.style.fg(paint().green);
+        }
+    }
+}
+
+fn copy_icon_columns(line: &Line, origin_x: u16) -> Option<(u16, u16)> {
+    let mut col = 0u16;
+    for span in &line.spans {
+        let text = span.content.as_ref();
+        let width = display_width(text) as u16;
+        if text.contains(CODE_COPY_ICON) || text.contains(CODE_COPY_DONE) {
+            let start = origin_x.saturating_add(col.saturating_sub(1));
+            let end = origin_x.saturating_add(col.saturating_add(width));
+            return Some((start, end));
+        }
+        col = col.saturating_add(width);
+    }
+    None
+}
+
+fn draw_quit_hint(frame: &mut Frame, area: Rect, app: &App) {
+    if !app.quit_confirm_active() {
+        return;
+    }
+    let theme = app.theme();
+    let text = " Ctrl+C again to quit ";
+    let width = (display_width(text) as u16)
+        .min(area.width.saturating_sub(2))
+        .max(1);
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(2);
+    let rect = Rect::new(x, y, width, 1);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            clip(text, width as usize),
+            Style::default()
+                .fg(theme.bg)
+                .bg(theme.yellow)
+                .add_modifier(Modifier::BOLD),
+        ))),
+        rect,
+    );
+}
+
+fn cache_screen(frame: &mut Frame, app: &mut App) {
+    let area = frame.area();
+    let buffer = frame.buffer_mut();
+    app.screen_text.clear();
+    app.screen_text
+        .resize(area.y.saturating_add(area.height) as usize, String::new());
+    for y in area.top()..area.bottom() {
+        let mut line = String::new();
+        let mut skip = 0usize;
+        for col in area.left()..area.right() {
+            let symbol = buffer[(col, y)].symbol().to_string();
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            skip = display_width(&symbol).saturating_sub(1);
+            line.push_str(&symbol);
+        }
+        app.screen_text[y as usize] = line;
+    }
+}
+
+fn selection_ends(a: (u16, u16), b: (u16, u16)) -> ((u16, u16), (u16, u16)) {
+    if (a.1, a.0) <= (b.1, b.0) {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+fn cell_in_selection(x: u16, y: u16, start: (u16, u16), end: (u16, u16)) -> bool {
+    if y < start.1 || y > end.1 {
+        return false;
+    }
+    if start.1 == end.1 {
+        return x >= start.0 && x <= end.0;
+    }
+    if y == start.1 {
+        return x >= start.0;
+    }
+    if y == end.1 {
+        return x <= end.0;
+    }
+    true
+}
+
+fn paint_selection(frame: &mut Frame, app: &mut App) {
+    let Some(anchor) = app.select_anchor else {
+        return;
+    };
+    let Some(end) = app.select_end else {
+        return;
+    };
+    if !app.selecting && !app.selection_dragged {
+        return;
+    }
+    let (start, stop) = selection_ends(anchor, end);
+    let area = frame.area();
+    let buffer = frame.buffer_mut();
+    let mut copied = String::new();
+    for y in start.1..=stop.1 {
+        if y < area.y || y >= area.y.saturating_add(area.height) {
+            continue;
+        }
+        let mut line = String::new();
+        let mut skip = 0usize;
+        for col in area.left()..area.right() {
+            let selected = cell_in_selection(col, y, start, stop);
+            let cell = &buffer[(col, y)];
+            let symbol = cell.symbol().to_string();
+            let fg = cell.fg;
+            let bg = cell.bg;
+            let modifier = cell.modifier;
+            if selected {
+                buffer[(col, y)].set_style(
+                    Style::default()
+                        .fg(fg)
+                        .bg(bg)
+                        .add_modifier(modifier)
+                        .add_modifier(Modifier::REVERSED),
+                );
+            }
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            skip = display_width(&symbol).saturating_sub(1);
+            if selected {
+                line.push_str(&symbol);
+            }
+        }
+        if !copied.is_empty() {
+            copied.push('\n');
+        }
+        copied.push_str(line.trim_end());
+    }
+    if app.selection_copy {
+        app.selection_copy = false;
+        let text = copied.trim_end().to_string();
+        if !text.is_empty() {
+            app.pending_clipboard = Some(text);
+        }
     }
 }
 
@@ -291,6 +464,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = app.theme();
     fill(frame, area, theme.bg);
     if app.messages.is_empty() {
+        app.code_hits.clear();
         let suggestions = app.suggestions();
         if suggestions.is_empty() {
             draw_welcome(frame, area, app);
@@ -302,7 +476,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     let text_width = (area.width as usize).saturating_sub(4).max(8);
     refresh_cache(app, text_width);
-    let dynamic = pending_lines(app, text_width);
+    let (dynamic, pending_blocks) = pending_lines(app, text_width);
     let static_len = app.cache_lines.len();
     let total = static_len + dynamic.len();
     let view = area.height as usize;
@@ -330,6 +504,37 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
             line = Line::from(apply_search_highlight(line.spans, &search_q));
         }
         visible.push(line);
+    }
+    let flashing = app.copy_flash_active();
+    let copied = app.copied_code().map(str::to_string);
+    app.code_hits.clear();
+    for (vis_i, line) in visible.iter_mut().enumerate() {
+        let index = app.scroll + vis_i;
+        let content = app
+            .cache_code_blocks
+            .iter()
+            .find(|(line_idx, _)| *line_idx == index)
+            .map(|(_, body)| body.clone())
+            .or_else(|| {
+                pending_blocks
+                    .iter()
+                    .find(|(line_idx, _)| static_len + *line_idx == index)
+                    .map(|(_, body)| body.clone())
+            });
+        let Some(content) = content else {
+            continue;
+        };
+        if flashing && copied.as_deref() == Some(content.as_str()) {
+            flash_copy_icon(line);
+        }
+        if let Some((col_start, col_end)) = copy_icon_columns(line, area.x) {
+            app.code_hits.push(crate::app::CodeHit {
+                row: area.y + vis_i as u16,
+                col_start,
+                col_end,
+                content,
+            });
+        }
     }
     let text_area = Rect {
         width: area.width.saturating_sub(1),
@@ -384,24 +589,41 @@ fn refresh_cache(app: &mut App, width: usize) {
         return;
     }
     let mut lines = vec![Line::from("")];
+    let mut code_blocks = Vec::new();
     for message in &app.messages[..stable] {
-        push_message(&mut lines, message, width, app.show_reasoning, false);
+        push_message(
+            &mut lines,
+            message,
+            width,
+            app.show_reasoning,
+            false,
+            &mut code_blocks,
+        );
     }
     app.cache_lines = lines;
+    app.cache_code_blocks = code_blocks;
     app.cache_width = width;
     app.cache_reasoning = app.show_reasoning;
     app.cache_theme = app.theme_id;
     app.cache_stable = stable;
 }
 
-fn pending_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+fn pending_lines(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<(usize, String)>) {
     let mut lines = Vec::new();
+    let mut code_blocks = Vec::new();
     if let Some(message) = app.messages.last() {
         if message.kind == Kind::Assistant && message.pending {
-            push_message(&mut lines, message, width, app.show_reasoning, true);
+            push_message(
+                &mut lines,
+                message,
+                width,
+                app.show_reasoning,
+                true,
+                &mut code_blocks,
+            );
         }
     }
-    lines
+    (lines, code_blocks)
 }
 
 fn push_message(
@@ -410,6 +632,7 @@ fn push_message(
     width: usize,
     show_reasoning: bool,
     animate: bool,
+    code_blocks: &mut Vec<(usize, String)>,
 ) {
     let (label, color) = match message.kind {
         Kind::User => ("You", paint().purple),
@@ -475,9 +698,13 @@ fn push_message(
         lines.push(with_rail(Line::from(""), color));
     } else if matches!(message.kind, Kind::User | Kind::Assistant) {
         let mut body_lines = Vec::new();
-        push_markdown(&mut body_lines, &body, inner, body_color);
+        let blocks = push_markdown(&mut body_lines, &body, inner, body_color);
+        let start = lines.len();
         for line in body_lines {
             lines.push(with_rail(line, color));
+        }
+        for (idx, content) in blocks {
+            code_blocks.push((start + idx, content));
         }
     } else {
         for row in text::wrap_words(&body, inner) {
@@ -645,9 +872,9 @@ mod tests {
             "Visit [Engine](https://engine.fortytwo.network) now",
             paint().fg,
         );
-        assert!(spans.iter().any(
-            |s| s.content == "Engine" && s.style.add_modifier.contains(Modifier::UNDERLINED)
-        ));
+        assert!(spans
+            .iter()
+            .any(|s| s.content == "Engine" && s.style.add_modifier.contains(Modifier::UNDERLINED)));
         assert!(spans
             .iter()
             .any(|s| s.content == " (https://engine.fortytwo.network)"));
@@ -726,6 +953,9 @@ fn main() {
         assert!(lines
             .iter()
             .any(|l| l.spans.iter().any(|s| s.content.contains('┌'))));
+        assert!(lines
+            .iter()
+            .any(|l| l.spans.iter().any(|s| s.content.as_ref() == CODE_COPY_ICON)));
         assert!(lines
             .iter()
             .any(|l| l.spans.iter().any(|s| s.content.contains('└'))));
@@ -837,6 +1067,14 @@ Check: $5437 \times 1 + 453 \times (-12) = 5437 - 5436 = 1$ ✓
         let spans = vec![Span::raw("AİB")];
         let highlighted = apply_search_highlight(spans, "i\u{0307}");
         assert!(highlighted.iter().any(|span| span.content == "İ"));
+    }
+
+    #[test]
+    fn copies_code_block_content_from_the_header_icon() {
+        let mut lines = Vec::new();
+        let blocks = push_markdown(&mut lines, "```rust\nfn main() {}\n```", 40, paint().fg);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].1, "fn main() {}");
     }
 
     #[test]

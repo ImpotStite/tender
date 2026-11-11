@@ -1,8 +1,10 @@
 use std::future::Future;
+use std::time::Instant;
 
 use crossterm::event::{
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+use ratatui::layout::Rect;
 use ratatui::text::Line;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
@@ -20,11 +22,12 @@ mod stream;
 
 pub const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-pub const COMMANDS: [(&str, &str); 22] = [
+pub const COMMANDS: [(&str, &str); 23] = [
     ("/help", "show help and available commands"),
     ("/sessions", "open the session manager (Left or Ctrl+O)"),
     ("/cost", "show API usage and estimated costs"),
     ("/undo", "undo the last turn and restore its prompt"),
+    ("/regen", "regenerate the last response"),
     ("/copy", "copy the last response (or /copy code)"),
     ("/fork", "duplicate the current conversation"),
     ("/title", "rename the current conversation"),
@@ -77,6 +80,7 @@ pub enum PaletteAction {
     CopyLastResponse,
     CopyLastCode,
     UndoLastTurn,
+    RegenerateLast,
     OpenHelp,
     Quit,
 }
@@ -107,9 +111,156 @@ pub fn base64_encode(data: &[u8]) -> String {
 
 pub fn copy_to_clipboard(text: &str) {
     use std::io::Write;
+    #[cfg(windows)]
+    {
+        if copy_windows_clipboard(text) {
+            return;
+        }
+    }
     let encoded = base64_encode(text.as_bytes());
-    let _ = write!(std::io::stdout(), "\x1b]52;c;{}\x07", encoded);
+    let _ = write!(std::io::stdout(), "\x1b]52;c;{}\x1b\\", encoded);
     let _ = std::io::stdout().flush();
+}
+
+#[cfg(windows)]
+fn copy_windows_clipboard(text: &str) -> bool {
+    use std::ffi::c_void;
+    type Bool = i32;
+    type Uint = u32;
+    const GMEM_MOVEABLE: Uint = 0x0002;
+    const CF_UNICODETEXT: Uint = 13;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(owner: *mut c_void) -> Bool;
+        fn CloseClipboard() -> Bool;
+        fn EmptyClipboard() -> Bool;
+        fn SetClipboardData(format: Uint, mem: *mut c_void) -> *mut c_void;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalAlloc(flags: Uint, bytes: usize) -> *mut c_void;
+        fn GlobalLock(mem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(mem: *mut c_void) -> Bool;
+        fn GlobalFree(mem: *mut c_void) -> *mut c_void;
+    }
+
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    let bytes = wide.len() * 2;
+    unsafe {
+        let mut opened = false;
+        for _ in 0..8 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+        if !opened {
+            return false;
+        }
+        EmptyClipboard();
+        let mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if mem.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        let ptr = GlobalLock(mem);
+        if ptr.is_null() {
+            GlobalFree(mem);
+            CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr as *mut u16, wide.len());
+        GlobalUnlock(mem);
+        let ok = !SetClipboardData(CF_UNICODETEXT, mem).is_null();
+        CloseClipboard();
+        if !ok {
+            GlobalFree(mem);
+        }
+        ok
+    }
+}
+
+pub fn paste_from_clipboard() -> Option<String> {
+    #[cfg(windows)]
+    {
+        if let Some(text) = read_windows_clipboard() {
+            return Some(text);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(text) = read_command_clipboard("pbpaste", &[]) {
+            return Some(text);
+        }
+        if let Some(text) = read_command_clipboard("wl-paste", &["-n"]) {
+            return Some(text);
+        }
+        if let Some(text) = read_command_clipboard("xclip", &["-selection", "clipboard", "-o"]) {
+            return Some(text);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn read_windows_clipboard() -> Option<String> {
+    use std::ffi::c_void;
+    type Bool = i32;
+    type Uint = u32;
+    const CF_UNICODETEXT: Uint = 13;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(owner: *mut c_void) -> Bool;
+        fn CloseClipboard() -> Bool;
+        fn GetClipboardData(format: Uint) -> *mut c_void;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalLock(mem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(mem: *mut c_void) -> Bool;
+    }
+
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let handle = GetClipboardData(CF_UNICODETEXT);
+        if handle.is_null() {
+            CloseClipboard();
+            return None;
+        }
+        let ptr = GlobalLock(handle) as *const u16;
+        if ptr.is_null() {
+            CloseClipboard();
+            return None;
+        }
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+        GlobalUnlock(handle);
+        CloseClipboard();
+        Some(text.replace('\r', ""))
+    }
+}
+
+#[cfg(not(windows))]
+fn read_command_clipboard(cmd: &str, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new(cmd).args(args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).replace('\r', "");
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
 }
 
 pub fn extract_last_code_block(body: &str) -> Option<String> {
@@ -313,6 +464,32 @@ pub struct App {
     pub setup_key_cursor: usize,
     pub setup_endpoint_cursor: usize,
     pub setup_error: String,
+    pub select_anchor: Option<(u16, u16)>,
+    pub select_end: Option<(u16, u16)>,
+    pub(crate) selecting: bool,
+    pub(crate) selection_dragged: bool,
+    pub(crate) selection_copy: bool,
+    pub(crate) pending_clipboard: Option<String>,
+    pub input_rect: Rect,
+    pub input_view_scroll: usize,
+    pub screen_text: Vec<String>,
+    click_count: u8,
+    last_click_at: Option<Instant>,
+    last_click_pos: (u16, u16),
+    input_undo: Vec<(String, usize)>,
+    pub(super) quit_armed_at: Option<Instant>,
+    copied_code_at: Option<Instant>,
+    copied_code: Option<String>,
+    pub(crate) code_hits: Vec<CodeHit>,
+    pub(crate) cache_code_blocks: Vec<(usize, String)>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CodeHit {
+    pub row: u16,
+    pub col_start: u16,
+    pub col_end: u16,
+    pub content: String,
 }
 
 impl App {
@@ -437,6 +614,24 @@ impl App {
             setup_key_cursor: 0,
             setup_endpoint_cursor: 0,
             setup_error: String::new(),
+            select_anchor: None,
+            select_end: None,
+            selecting: false,
+            selection_dragged: false,
+            selection_copy: false,
+            pending_clipboard: None,
+            input_rect: Rect::default(),
+            input_view_scroll: 0,
+            screen_text: Vec::new(),
+            click_count: 0,
+            last_click_at: None,
+            last_click_pos: (0, 0),
+            input_undo: Vec::new(),
+            quit_armed_at: None,
+            copied_code_at: None,
+            copied_code: None,
+            code_hits: Vec::new(),
+            cache_code_blocks: Vec::new(),
         };
         if api::api_key_from_settings(&settings).is_some() {
             app.spawn_models(false);
@@ -445,6 +640,10 @@ impl App {
             app.booting = false;
         }
         Ok(app)
+    }
+
+    pub fn take_pending_clipboard(&mut self) -> Option<String> {
+        self.pending_clipboard.take()
     }
 
     pub fn open_setup(&mut self) {
@@ -638,7 +837,14 @@ impl App {
         let body = last.body.clone();
         let reasoning = last.reasoning.clone();
         self.conv.model = self.model.clone();
-        self.conv.messages.push(history::Entry::user(user));
+        let same_user = self
+            .conv
+            .messages
+            .last()
+            .is_some_and(|entry| entry.role == history::Role::User && entry.content == user);
+        if !same_user {
+            self.conv.messages.push(history::Entry::user(user));
+        }
         let mut assistant = history::Entry::assistant(body, partial);
         assistant.reasoning = reasoning;
         self.conv.messages.push(assistant);
@@ -805,6 +1011,246 @@ mod tests {
         assert!(!app.stick);
         app.page(1);
         assert_eq!(app.scroll, 62);
+    }
+
+    #[test]
+    fn mouse_drag_selects_text_and_a_click_clears_it() {
+        let mut app = App::new().expect("app initialization failed");
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 4,
+            row: 6,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 18,
+            row: 8,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.select_anchor, Some((4, 6)));
+        assert_eq!(app.select_end, Some((18, 8)));
+        assert!(app.selection_dragged);
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 18,
+            row: 8,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!app.selection_copy);
+        assert!(app.selection_dragged);
+        assert!(!app.selecting);
+        app.on_key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert!(app.selection_copy);
+
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 2,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 2,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.select_anchor, None);
+        assert!(!app.selection_copy);
+    }
+
+    #[test]
+    fn mouse_up_without_drag_events_keeps_selection_until_copy_shortcut() {
+        let mut app = App::new().expect("app initialization failed");
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 4,
+            row: 6,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 18,
+            row: 8,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.select_anchor, Some((4, 6)));
+        assert_eq!(app.select_end, Some((18, 8)));
+        assert!(!app.selection_copy);
+        app.on_key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert!(app.selection_copy);
+    }
+
+    #[test]
+    fn ctrl_c_copies_selection_instead_of_quitting() {
+        let mut app = App::new().expect("app initialization failed");
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 8,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.selection_copy);
+        assert!(!app.should_quit);
+        app.clear_selection();
+        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(!app.should_quit);
+        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn ctrl_c_needs_a_second_press_within_two_seconds() {
+        let mut app = App::new().expect("app initialization failed");
+        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(!app.should_quit);
+        assert!(app.quit_confirm_active());
+        app.quit_armed_at = Instant::now().checked_sub(std::time::Duration::from_secs(3));
+        app.poll_transients();
+        assert!(!app.quit_confirm_active());
+        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(!app.should_quit);
+        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn escape_clears_selection_before_the_input() {
+        let mut app = App::new().expect("app initialization failed");
+        app.input = "keep me".to_string();
+        app.cursor = 7;
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 3,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 6,
+            row: 3,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.select_anchor, None);
+        assert_eq!(app.input, "keep me");
+    }
+
+    #[test]
+    fn up_recalls_the_last_prompt_without_removing_messages() {
+        let mut app = App::new().expect("app initialization failed");
+        app.messages.push(Message::user("first question".into()));
+        app.messages.push(Message::assistant());
+        app.messages.last_mut().unwrap().pending = false;
+        app.messages.last_mut().unwrap().body = "an answer".into();
+        app.input.clear();
+        app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.input, "first question");
+        assert_eq!(app.messages.len(), 2);
+    }
+
+    #[test]
+    fn ctrl_z_restores_the_previous_input() {
+        let mut app = App::new().expect("app initialization failed");
+        app.input.clear();
+        app.cursor = 0;
+        app.insert("hello");
+        app.insert(" world");
+        app.undo_input();
+        assert_eq!(app.input, "hello");
+    }
+
+    #[test]
+    fn regenerate_keeps_the_user_message() {
+        let mut app = App::new().expect("app initialization failed");
+        app.messages.push(Message::user("first question".into()));
+        app.messages.push(Message::assistant());
+        app.messages.last_mut().unwrap().pending = false;
+        app.messages.last_mut().unwrap().body = "an answer".into();
+        app.regenerate();
+        assert_eq!(
+            app.messages
+                .iter()
+                .filter(|message| message.kind == Kind::User)
+                .count(),
+            1
+        );
+        assert!(!app
+            .messages
+            .iter()
+            .any(|message| { message.kind == Kind::Assistant && message.body == "an answer" }));
+    }
+
+    #[test]
+    fn double_click_selects_a_word_from_cached_screen_text() {
+        let mut app = App::new().expect("app initialization failed");
+        app.screen_text = vec!["hello world".to_string()];
+        app.last_click_at = Some(Instant::now());
+        app.last_click_pos = (1, 0);
+        app.click_count = 1;
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 1,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.select_anchor, Some((0, 0)));
+        assert_eq!(app.select_end, Some((4, 0)));
+        assert!(app.selection_dragged);
+    }
+
+    #[test]
+    fn click_in_the_input_places_the_caret() {
+        let mut app = App::new().expect("app initialization failed");
+        app.input = "hello".to_string();
+        app.cursor = 5;
+        app.input_width = 40;
+        app.input_rect = Rect::new(0, 10, 50, 1);
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 6,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 6,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.cursor, 2);
+    }
+
+    #[test]
+    fn clicking_a_code_copy_hit_copies_without_selecting() {
+        let mut app = App::new().expect("app initialization failed");
+        app.code_hits.push(CodeHit {
+            row: 4,
+            col_start: 20,
+            col_end: 22,
+            content: "fn main() {}".into(),
+        });
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 21,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.copied_code(), Some("fn main() {}"));
+        assert_eq!(app.select_anchor, None);
     }
 
     #[test]

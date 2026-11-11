@@ -165,7 +165,7 @@ pub(super) fn draw_command_list(
 pub(super) fn draw_dock(
     frame: &mut Frame,
     area: Rect,
-    app: &App,
+    app: &mut App,
     input: &text::InputLayout,
     suggestions: &[(String, String)],
     sug_n: usize,
@@ -239,6 +239,7 @@ pub(super) fn draw_dock(
         );
         y += 1;
     }
+    let input_top = y;
     let shown_end = (input_scroll + input_rows).min(input.lines.len());
     let mut drawn = 0usize;
     for (offset, line) in input.lines[input_scroll..shown_end].iter().enumerate() {
@@ -269,6 +270,7 @@ pub(super) fn draw_dock(
         y += 1;
         drawn += 1;
     }
+    app.input_rect = Rect::new(area.x, input_top, area.width, drawn.max(1) as u16);
     if y < footer_y {
         frame.render_widget(
             Paragraph::new(box_edge(area.width as usize, "╰", "╯"))

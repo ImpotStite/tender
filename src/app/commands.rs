@@ -268,6 +268,9 @@ impl App {
                 self.search_query = arg.to_string();
                 self.cache_width = 0;
             }
+            "/regen" | "/retry" | "/regenerate" => {
+                self.regenerate();
+            }
             "/undo" | "/rewind" => {
                 if self.streaming {
                     self.stop();
