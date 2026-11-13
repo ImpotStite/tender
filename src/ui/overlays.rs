@@ -885,11 +885,11 @@ pub(super) fn draw_palette(frame: &mut Frame, area: Rect, app: &mut App) {
 
 pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = app.theme();
-    let p_width = (area.width * 92 / 100)
-        .max(60)
+    let p_width = (area.width * 86 / 100)
+        .clamp(54, 130)
         .min(area.width.saturating_sub(4).max(1));
-    let p_height = (area.height * 86 / 100)
-        .max(18)
+    let p_height = (area.height * 78 / 100)
+        .clamp(16, 36)
         .min(area.height.saturating_sub(4).max(1));
     let modal_rect = centered(area, p_width, p_height);
     app.modal_rect = modal_rect;
