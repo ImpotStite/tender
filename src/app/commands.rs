@@ -221,6 +221,7 @@ impl App {
                     Conversation::new_with_system_prompt(&self.model, self.conv.system_prompt());
                 forked.messages = self.conv.messages.clone();
                 forked.effort = self.effort.clone();
+                forked.workspace = self.workspace.to_string_lossy().into_owned();
                 let base = if self.conv.title_custom {
                     self.conv.title.clone()
                 } else {

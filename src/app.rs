@@ -430,6 +430,7 @@ pub struct App {
     pub session_picker_selected: usize,
     pub session_picker_preview: Option<Conversation>,
     pub session_rename: Option<String>,
+    pub session_delete_confirm: Option<String>,
     pub stats_open: bool,
     pub interrupt_pending: bool,
     pub message_queue: std::collections::VecDeque<String>,
@@ -490,6 +491,8 @@ pub struct App {
     pub(crate) chrome_hits: Vec<ClickHit>,
     pub(crate) queue_hits: Vec<ClickHit>,
     pub(crate) cache_queue: Vec<(usize, usize, usize)>,
+    pub(crate) edit_hits: Vec<ClickHit>,
+    pub(crate) cache_edits: Vec<(usize, u16, u16, usize)>,
     pub(crate) url_hits: Vec<UrlHit>,
     pub notify_ready: bool,
     pub toasts: Vec<(String, Instant)>,
@@ -532,6 +535,7 @@ pub(crate) enum ClickKind {
     HeaderModel,
     HeaderEffort,
     HeaderTheme,
+    HeaderWorkspace,
     Stop,
     Queue,
     FooterPalette,
@@ -541,6 +545,7 @@ pub(crate) enum ClickKind {
     FooterHelp,
     Toast,
     Fold,
+    EditMessage,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -589,12 +594,8 @@ impl App {
         let mut conv = Conversation::new_with_system_prompt(&model, &default_system_prompt);
         conv.effort = effort.clone();
         let workspace_launch = crate::files::workspace_root();
-        let workspace = settings
-            .get("workspace")
-            .and_then(serde_json::Value::as_str)
-            .map(PathBuf::from)
-            .filter(|path| path.is_dir())
-            .unwrap_or_else(|| workspace_launch.clone());
+        let workspace = workspace_launch.clone();
+        conv.workspace = workspace.to_string_lossy().into_owned();
         let mut app = Self {
             rt,
             client,
@@ -641,6 +642,7 @@ impl App {
             session_picker_selected: 0,
             session_picker_preview: None,
             session_rename: None,
+            session_delete_confirm: None,
             stats_open: false,
             interrupt_pending: false,
             message_queue: std::collections::VecDeque::new(),
@@ -701,6 +703,8 @@ impl App {
             chrome_hits: Vec::new(),
             queue_hits: Vec::new(),
             cache_queue: Vec::new(),
+            edit_hits: Vec::new(),
+            cache_edits: Vec::new(),
             url_hits: Vec::new(),
             notify_ready: false,
             toasts: Vec::new(),
@@ -849,6 +853,7 @@ impl App {
         let mut conv =
             Conversation::new_with_system_prompt(&self.model, &self.default_system_prompt);
         conv.effort = self.effort.clone();
+        conv.workspace = self.workspace_launch.to_string_lossy().into_owned();
         conv
     }
 
@@ -898,7 +903,8 @@ impl App {
             return Err(format!("Not a folder: {}.", path.display()));
         }
         self.workspace = path.clone();
-        self.save_config();
+        self.conv.workspace = path.to_string_lossy().into_owned();
+        self.save_conv_if_started();
         Ok(path)
     }
 
@@ -966,7 +972,6 @@ impl App {
             "theme": self.theme_id.as_str(),
             "system_prompt": self.default_system_prompt,
             "draft": self.input,
-            "workspace": self.workspace.to_string_lossy(),
         })
     }
 
@@ -1106,6 +1111,12 @@ impl App {
         } else {
             conv.effort = self.effort.clone();
         }
+        let saved_ws = PathBuf::from(&conv.workspace);
+        self.workspace = if !conv.workspace.is_empty() && saved_ws.is_dir() {
+            saved_ws
+        } else {
+            self.workspace_launch.clone()
+        };
         self.conv = conv;
         self.expanded_code.clear();
         self.apply_saved_view();
@@ -1122,6 +1133,7 @@ impl App {
         self.stick = true;
         self.notify_ready = false;
         self.expanded_code.clear();
+        self.workspace = self.workspace_launch.clone();
         self.conv = self.new_conversation();
         self.cache_width = 0;
     }
@@ -1216,6 +1228,7 @@ impl App {
             self.session_picker_open = false;
             self.session_picker_preview = None;
             self.session_rename = None;
+            self.session_delete_confirm = None;
         } else if self.palette_open {
             self.palette_open = false;
             self.palette_input.clear();
@@ -2244,6 +2257,65 @@ mod tests {
         let mut app = chat_app();
         app.command("/workspace");
         assert!(app.toast_text().unwrap_or("").contains("Workspace"));
+    }
+
+    #[test]
+    fn workspace_starts_at_launch_directory() {
+        let app = chat_app();
+        assert_eq!(app.workspace, app.workspace_launch);
+        assert!(app.settings_patch().get("workspace").is_none());
+    }
+
+    #[test]
+    fn clicking_edit_restores_message_and_truncates_context() {
+        let mut app = chat_app();
+        app.messages.push(Message::user("first question"));
+        let mut first_reply = Message::assistant();
+        first_reply.body = "first answer".to_string();
+        app.messages.push(first_reply);
+        app.messages.push(Message::user("second question"));
+        let mut second_reply = Message::assistant();
+        second_reply.body = "second answer".to_string();
+        app.messages.push(second_reply);
+
+        app.conv
+            .messages
+            .push(history::Entry::user("first question"));
+        app.conv
+            .messages
+            .push(history::Entry::assistant("first answer", false));
+        app.conv
+            .messages
+            .push(history::Entry::user("second question"));
+        app.conv
+            .messages
+            .push(history::Entry::assistant("second answer", false));
+
+        app.edit_hits.push(ClickHit {
+            row: 3,
+            x: 7,
+            width: 6,
+            kind: ClickKind::EditMessage,
+            index: 2,
+        });
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 8,
+            row: 3,
+            modifiers: KeyModifiers::NONE,
+        });
+
+        assert_eq!(app.input, "second question");
+        assert_eq!(app.messages.len(), 2);
+        assert_eq!(
+            app.conv
+                .messages
+                .iter()
+                .filter(|e| e.role == history::Role::User)
+                .count(),
+            1
+        );
+        assert_eq!(app.conv.messages.last().unwrap().content, "first answer");
     }
 
     #[test]

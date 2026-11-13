@@ -203,6 +203,7 @@ pub(super) struct DockState<'a> {
     pub suggestions: &'a [(String, String)],
     pub sug_n: usize,
     pub more: bool,
+    pub attachments: &'a [(String, bool)],
     pub input_rows: usize,
     pub input_scroll: usize,
 }
@@ -218,6 +219,7 @@ pub(super) fn draw_dock(
         suggestions,
         sug_n,
         more,
+        attachments,
         input_rows,
         input_scroll,
     } = dock;
@@ -281,6 +283,49 @@ pub(super) fn draw_dock(
                 text,
                 Style::default().fg(paint().muted).bg(paint().surface),
             ))),
+            Rect::new(area.x, y, area.width, 1),
+        );
+        y += 1;
+    }
+
+    if !attachments.is_empty() && y < footer_y {
+        let mut spans = vec![Span::styled("  ", Style::default().bg(paint().surface))];
+        let max_w = (area.width as usize).saturating_sub(2);
+        let mut used = 2usize;
+        for (idx, (label, is_image)) in attachments.iter().enumerate() {
+            let tag = if *is_image { "img" } else { "file" };
+            let chip = format!(" {tag}: {} ", clip(label, 28));
+            let chip_w = display_width(&chip);
+            if idx > 0 && used + 1 + chip_w > max_w {
+                let extra = format!(" +{}", attachments.len() - idx);
+                if used + display_width(&extra) <= max_w {
+                    spans.push(Span::styled(
+                        extra,
+                        Style::default().fg(paint().muted).bg(paint().surface),
+                    ));
+                }
+                break;
+            }
+            if idx > 0 {
+                spans.push(Span::styled(" ", Style::default().bg(paint().surface)));
+                used += 1;
+            }
+            let fg = if *is_image {
+                paint().yellow
+            } else {
+                paint().cyan
+            };
+            spans.push(Span::styled(
+                chip,
+                Style::default()
+                    .fg(fg)
+                    .bg(paint().surface_hi)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            used += chip_w;
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)).style(Style::default().bg(paint().surface)),
             Rect::new(area.x, y, area.width, 1),
         );
         y += 1;
@@ -366,7 +411,7 @@ pub(super) fn draw_dock(
         let cursor_line = input.cursor_line.saturating_sub(input_scroll);
         if cursor_line < input_rows {
             let x = area.x + 4 + input.cursor_col as u16;
-            let cursor_y = area.y + 1 + sug_n as u16 + more as u16 + cursor_line as u16;
+            let cursor_y = input_top + cursor_line as u16;
             if x < area.x + area.width && cursor_y < area.y + area.height - 1 {
                 frame.set_cursor_position((x, cursor_y));
             }
@@ -840,8 +885,12 @@ pub(super) fn draw_palette(frame: &mut Frame, area: Rect, app: &mut App) {
 
 pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = app.theme();
-    let p_width = (area.width * 85 / 100).clamp(50, 110).min(area.width);
-    let p_height = (area.height * 75 / 100).clamp(14, 32).min(area.height);
+    let p_width = (area.width * 92 / 100)
+        .max(60)
+        .min(area.width.saturating_sub(4).max(1));
+    let p_height = (area.height * 86 / 100)
+        .max(18)
+        .min(area.height.saturating_sub(4).max(1));
     let modal_rect = centered(area, p_width, p_height);
     app.modal_rect = modal_rect;
     let inner = modal(
@@ -857,9 +906,9 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
     }
 
     let cols = Layout::horizontal([
-        Constraint::Percentage(38),
+        Constraint::Percentage(40),
         Constraint::Length(1),
-        Constraint::Percentage(61),
+        Constraint::Percentage(59),
     ])
     .split(inner);
 
@@ -1050,6 +1099,13 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
                 Style::default().fg(theme.muted),
             ),
         ]));
+        if !conv.workspace.is_empty() {
+            let max_ws = (cols[2].width as usize).saturating_sub(11);
+            preview_lines.push(Line::from(vec![
+                Span::styled("Workspace: ", Style::default().fg(theme.muted)),
+                Span::styled(clip(&conv.workspace, max_ws), Style::default().fg(theme.fg)),
+            ]));
+        }
         preview_lines.push(Line::from(Span::styled(
             "─".repeat(cols[2].width as usize),
             Style::default().fg(theme.line),
@@ -1118,6 +1174,31 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
             Paragraph::new(clip(&prompt, inner_rename.width as usize))
                 .style(Style::default().fg(theme.cyan)),
             inner_rename,
+        );
+    }
+
+    if let Some(ref confirm_id) = app.session_delete_confirm {
+        let title = sessions
+            .iter()
+            .find(|item| &item.id == confirm_id)
+            .map(|item| item.title.as_str())
+            .unwrap_or("conversation");
+        let box_w = inner.width.clamp(24, 68);
+        let rect = Rect::new(
+            modal_rect.x + (modal_rect.width.saturating_sub(box_w)) / 2,
+            modal_rect.y + modal_rect.height.saturating_sub(3),
+            box_w,
+            3,
+        );
+        let inner_confirm = modal(frame, rect, theme.red, " Delete conversation? ".into(), "");
+        let prompt = format!(
+            " Delete \"{}\"? [Enter/y] Confirm · [Esc/n] Cancel",
+            clip(title, (inner_confirm.width as usize).saturating_sub(42))
+        );
+        frame.render_widget(
+            Paragraph::new(clip(&prompt, inner_confirm.width as usize))
+                .style(Style::default().fg(theme.yellow)),
+            inner_confirm,
         );
     }
 }

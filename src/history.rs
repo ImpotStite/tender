@@ -125,6 +125,7 @@ pub struct Conversation {
     pub scroll: usize,
     pub stick: bool,
     pub effort: String,
+    pub workspace: String,
     pub updated: String,
 }
 
@@ -350,6 +351,7 @@ impl Conversation {
             scroll: 0,
             stick: true,
             effort: String::new(),
+            workspace: String::new(),
             updated: created,
         }
     }
@@ -408,6 +410,7 @@ fn write_conversation(conv: &mut Conversation, folder: &Path) -> Result<(), Stri
         "scroll": conv.scroll,
         "stick": conv.stick,
         "effort": conv.effort,
+        "workspace": conv.workspace,
         "updated": conv.updated,
         "messages": items,
     });
@@ -587,6 +590,11 @@ pub fn load(path: &Path) -> Option<Conversation> {
         stick: value.get("stick").and_then(Value::as_bool).unwrap_or(true),
         effort: value
             .get("effort")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        workspace: value
+            .get("workspace")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),

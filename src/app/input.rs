@@ -68,6 +68,9 @@ impl App {
                 if self.try_queue_click(pos) {
                     return;
                 }
+                if self.try_edit_click(pos) {
+                    return;
+                }
                 if !self.in_input(pos) && self.try_open_link_at(pos) {
                     return;
                 }
@@ -245,6 +248,9 @@ impl App {
             ClickKind::HeaderModel => self.open_model_menu(),
             ClickKind::HeaderEffort => self.open_choice_menu(ChoiceMenu::Effort),
             ClickKind::HeaderTheme => self.open_choice_menu(ChoiceMenu::Theme),
+            ClickKind::HeaderWorkspace => {
+                self.toast(format!("Workspace: {}", self.workspace.display()));
+            }
             ClickKind::Stop => {
                 if self.streaming {
                     self.stop();
@@ -280,6 +286,56 @@ impl App {
         };
         self.dismiss_queued(index);
         true
+    }
+
+    fn try_edit_click(&mut self, pos: (u16, u16)) -> bool {
+        if self.modal_open() {
+            return false;
+        }
+        let Some(msg_index) = self
+            .edit_hits
+            .iter()
+            .find(|hit| hit.contains(pos))
+            .map(|hit| hit.index)
+        else {
+            return false;
+        };
+        self.edit_message_at(msg_index);
+        true
+    }
+
+    pub(crate) fn edit_message_at(&mut self, msg_index: usize) {
+        if msg_index >= self.messages.len() || self.messages[msg_index].kind != Kind::User {
+            return;
+        }
+        self.stop();
+        self.pending_user = None;
+        let user_text = self.messages[msg_index].body.clone();
+        let user_ordinal = self.messages[..msg_index]
+            .iter()
+            .filter(|m| m.kind == Kind::User)
+            .count();
+        self.messages.truncate(msg_index);
+        if let Some(conv_pos) = self
+            .conv
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.role == crate::history::Role::User)
+            .nth(user_ordinal)
+            .map(|(i, _)| i)
+        {
+            self.conv.messages.truncate(conv_pos);
+            let _ = self.save_conv();
+        }
+        self.input = user_text;
+        self.cursor = self.input.chars().count();
+        self.input_view_scroll = 0;
+        self.clear_input_selection();
+        self.clear_selection();
+        self.cache_width = 0;
+        self.stick = true;
+        self.toast("Message restored to input. Edit and press Enter to resend.");
     }
 
     fn dismiss_queued(&mut self, index: usize) {
@@ -857,12 +913,42 @@ impl App {
                 return;
             }
             let items = self.sessions();
+            if let Some(ref confirm_id) = self.session_delete_confirm.clone() {
+                match key.code {
+                    KeyCode::Enter
+                    | KeyCode::Char('y')
+                    | KeyCode::Char('Y')
+                    | KeyCode::Char('d')
+                    | KeyCode::Char('D')
+                    | KeyCode::Delete => {
+                        self.session_delete_confirm = None;
+                        if let Some(item) = items.iter().find(|item| &item.id == confirm_id) {
+                            if self.delete_session(item) {
+                                self.push(Message::note(format!(
+                                    "Session deleted: {}.",
+                                    item.title
+                                )));
+                            } else {
+                                self.push(Message::error("Could not delete the conversation."));
+                            }
+                            let new_count = self.sessions().len() + 1;
+                            if self.session_picker_selected >= new_count {
+                                self.session_picker_selected = new_count.saturating_sub(1);
+                            }
+                            self.update_session_preview();
+                        }
+                    }
+                    _ => self.session_delete_confirm = None,
+                }
+                return;
+            }
             let count = items.len() + 1;
             match key.code {
                 KeyCode::Esc | KeyCode::Right => {
                     self.session_picker_open = false;
                     self.session_picker_preview = None;
                     self.session_rename = None;
+                    self.session_delete_confirm = None;
                 }
                 KeyCode::Up => {
                     if self.session_picker_selected > 0 {
@@ -897,16 +983,7 @@ impl App {
                         return;
                     }
                     if let Some(item) = items.get(self.session_picker_selected - 1) {
-                        if self.delete_session(item) {
-                            self.push(Message::note(format!("Session deleted: {}.", item.title)));
-                        } else {
-                            self.push(Message::error("Could not delete the conversation."));
-                        }
-                        let new_count = self.sessions().len() + 1;
-                        if self.session_picker_selected >= new_count {
-                            self.session_picker_selected = new_count.saturating_sub(1);
-                        }
-                        self.update_session_preview();
+                        self.session_delete_confirm = Some(item.id.clone());
                     }
                 }
                 _ => {}

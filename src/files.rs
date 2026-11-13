@@ -71,6 +71,28 @@ pub fn expand_user(text: &str, root: &Path) -> String {
     expand_parts(text, root).0
 }
 
+/// Returns `(label, is_image)` for each `@mention` in `text` that resolves to a valid attachment.
+pub fn attached_labels(text: &str, root: &Path) -> Vec<(String, bool)> {
+    let mentions = mentions(text);
+    if mentions.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (_, _, token) in &mentions {
+        let entry = match read_attachment(root, token) {
+            Ok(Attachment::Text { label, .. }) => Some((label, false)),
+            Ok(Attachment::Image { label, .. }) => Some((label, true)),
+            Err(()) => None,
+        };
+        if let Some(item) = entry {
+            if !out.contains(&item) {
+                out.push(item);
+            }
+        }
+    }
+    out
+}
+
 pub fn user_content(text: &str, root: &Path) -> serde_json::Value {
     let (body, images) = expand_parts(text, root);
     if images.is_empty() {
@@ -112,8 +134,15 @@ fn expand_parts(text: &str, root: &Path) -> (String, Vec<(&'static str, Vec<u8>)
 }
 
 enum Attachment {
-    Text { label: String, contents: String },
-    Image { mime: &'static str, bytes: Vec<u8> },
+    Text {
+        label: String,
+        contents: String,
+    },
+    Image {
+        label: String,
+        mime: &'static str,
+        bytes: Vec<u8>,
+    },
 }
 
 pub fn current_mention(text: &str, cursor: usize) -> Option<String> {
@@ -204,7 +233,7 @@ fn read_attachment(root: &Path, token: &str) -> Result<Attachment, ()> {
                 continue;
             }
             let bytes = fs::read(&path).map_err(|_| ())?;
-            return Ok(Attachment::Image { mime, bytes });
+            return Ok(Attachment::Image { label, mime, bytes });
         }
         if meta.len() > MAX_BYTES {
             continue;
