@@ -1,6 +1,6 @@
 [package]
 name = "tender"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2021"
 description = "Tender, an unofficial terminal client for the FortyTwo Network API"
 license = "MIT"
