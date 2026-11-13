@@ -72,7 +72,7 @@ Default data location:
 ## TUI keyboard shortcuts
 
 - **Enter**: send a message, or queue it while a response is streaming.
-- **Ctrl+J** or **Ctrl+Enter**: insert a newline.
+- **Ctrl+Enter**: insert a newline.
 - **Esc**: stop generation and clear the queue, or clear the input.
 - **Page Up / Page Down**: scroll the conversation.
 - **Up / Down**: recall previous messages when the input is empty.

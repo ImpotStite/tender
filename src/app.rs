@@ -495,7 +495,6 @@ pub struct App {
     pub toasts: Vec<(String, Instant)>,
     pub workspace: PathBuf,
     pub workspace_launch: PathBuf,
-    pub(crate) expanded_messages: HashSet<usize>,
     pub(crate) expanded_code: HashSet<(usize, usize)>,
     pub(crate) cache_folds: Vec<(usize, FoldKey)>,
     pub(crate) fold_keys: Vec<FoldKey>,
@@ -507,6 +506,8 @@ pub struct App {
     pub(crate) scroll_total: usize,
     dragging_scroll: bool,
     pub(crate) jump_bottom: Rect,
+    /// Outer rectangle of the topmost dismissible panel drawn last frame (empty when none).
+    pub(crate) modal_rect: Rect,
 }
 
 #[derive(Clone, Debug)]
@@ -519,7 +520,6 @@ pub(crate) struct CodeHit {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum FoldKey {
-    Message(usize),
     Code(usize, usize),
 }
 
@@ -706,7 +706,6 @@ impl App {
             toasts: Vec::new(),
             workspace,
             workspace_launch,
-            expanded_messages: HashSet::new(),
             expanded_code: HashSet::new(),
             cache_folds: Vec::new(),
             fold_keys: Vec::new(),
@@ -718,6 +717,7 @@ impl App {
             scroll_total: 0,
             dragging_scroll: false,
             jump_bottom: Rect::default(),
+            modal_rect: Rect::default(),
         };
         if api::api_key_from_settings(&settings).is_some() {
             app.spawn_models(false);
@@ -1107,7 +1107,6 @@ impl App {
             conv.effort = self.effort.clone();
         }
         self.conv = conv;
-        self.expanded_messages.clear();
         self.expanded_code.clear();
         self.apply_saved_view();
         self.cache_width = 0;
@@ -1122,7 +1121,6 @@ impl App {
         self.scroll = 0;
         self.stick = true;
         self.notify_ready = false;
-        self.expanded_messages.clear();
         self.expanded_code.clear();
         self.conv = self.new_conversation();
         self.cache_width = 0;
@@ -1140,7 +1138,6 @@ impl App {
         if removed && current {
             self.pending_user = None;
             self.messages.clear();
-            self.expanded_messages.clear();
             self.expanded_code.clear();
             self.conv = self.new_conversation();
             self.cache_width = 0;
@@ -1206,6 +1203,41 @@ impl App {
     pub(super) fn open_help(&mut self) {
         self.help = true;
         self.help_scroll = 0;
+    }
+
+    /// Closes the topmost dismissible panel. Returns false when none is open.
+    pub(super) fn close_top_modal(&mut self) -> bool {
+        if self.choice_menu.is_some() {
+            self.choice_menu = None;
+            self.choice_filter.clear();
+        } else if self.stats_open {
+            self.stats_open = false;
+        } else if self.session_picker_open {
+            self.session_picker_open = false;
+            self.session_picker_preview = None;
+            self.session_rename = None;
+        } else if self.palette_open {
+            self.palette_open = false;
+            self.palette_input.clear();
+        } else if self.help {
+            self.help = false;
+            self.help_scroll = 0;
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// True when a dismissible panel is on screen and `pos` lies outside it.
+    pub(super) fn click_outside_modal(&self, pos: (u16, u16)) -> bool {
+        let r = self.modal_rect;
+        if self.setup_open || r.width == 0 || r.height == 0 {
+            return false;
+        }
+        pos.0 < r.x
+            || pos.0 >= r.x.saturating_add(r.width)
+            || pos.1 < r.y
+            || pos.1 >= r.y.saturating_add(r.height)
     }
 
     /// True while a modal covers the transcript, so clicks must not reach it.
@@ -2144,6 +2176,25 @@ mod tests {
     }
 
     #[test]
+    fn clicking_outside_an_open_panel_closes_it() {
+        let mut app = chat_app();
+        app.help = true;
+        app.modal_rect = Rect::new(10, 5, 30, 10);
+        let click = |app: &mut App, column, row| {
+            app.on_mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            });
+        };
+        click(&mut app, 20, 8);
+        assert!(app.help, "a click inside the panel keeps it open");
+        click(&mut app, 2, 2);
+        assert!(!app.help, "a click outside the panel closes it");
+    }
+
+    #[test]
     fn toasts_stack_instead_of_replacing() {
         let mut app = chat_app();
         app.toast("first");
@@ -2201,41 +2252,6 @@ mod tests {
         app.effort = "xhigh".to_string();
         let conv = app.new_conversation();
         assert_eq!(conv.effort, "xhigh");
-    }
-
-    #[test]
-    fn clicking_a_fold_hit_toggles_expansion() {
-        let mut app = chat_app();
-        app.fold_keys.push(FoldKey::Message(0));
-        app.fold_hits.push(ClickHit {
-            row: 4,
-            x: 0,
-            width: 40,
-            kind: ClickKind::Fold,
-            index: 0,
-        });
-        app.on_mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: 2,
-            row: 4,
-            modifiers: KeyModifiers::NONE,
-        });
-        assert!(app.expanded_messages.contains(&0));
-        app.fold_keys.push(FoldKey::Message(0));
-        app.fold_hits.push(ClickHit {
-            row: 4,
-            x: 0,
-            width: 40,
-            kind: ClickKind::Fold,
-            index: 0,
-        });
-        app.on_mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: 2,
-            row: 4,
-            modifiers: KeyModifiers::NONE,
-        });
-        assert!(!app.expanded_messages.contains(&0));
     }
 
     #[test]

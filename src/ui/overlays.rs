@@ -685,6 +685,7 @@ pub(super) fn draw_help(frame: &mut Frame, area: Rect, app: &mut App) {
     } else {
         " esc close "
     };
+    app.modal_rect = Rect::new(x, y, width, height);
     let inner = modal(
         frame,
         Rect::new(x, y, width, height),
@@ -712,6 +713,7 @@ pub(super) fn draw_palette(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = app.theme();
     let p_width = (area.width * 9 / 10).clamp(48, 100).min(area.width);
     let p_height = (area.height * 6 / 10).clamp(12, 24).min(area.height);
+    app.modal_rect = centered(area, p_width, p_height);
     let inner = modal(
         frame,
         centered(area, p_width, p_height),
@@ -841,6 +843,7 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
     let p_width = (area.width * 85 / 100).clamp(50, 110).min(area.width);
     let p_height = (area.height * 75 / 100).clamp(14, 32).min(area.height);
     let modal_rect = centered(area, p_width, p_height);
+    app.modal_rect = modal_rect;
     let inner = modal(
         frame,
         modal_rect,
@@ -901,12 +904,18 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
         }
         match rows[i] {
             PickerRow::Head(label) => {
-                list_lines.push(Line::from(Span::styled(
-                    format!("  {label}"),
-                    Style::default()
-                        .fg(theme.muted)
-                        .add_modifier(Modifier::BOLD),
-                )));
+                let width = cols[0].width as usize;
+                let lead = format!("── {label} ");
+                let fill = width.saturating_sub(display_width(&lead));
+                list_lines.push(Line::from(vec![
+                    Span::styled(
+                        lead,
+                        Style::default()
+                            .fg(theme.muted)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("─".repeat(fill), Style::default().fg(theme.line)),
+                ]));
                 continue;
             }
             PickerRow::New => {
@@ -957,7 +966,7 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
                 } else {
                     Span::raw("  ")
                 };
-                let mut spans = vec![cursor_span];
+                let mut spans = vec![Span::raw("  "), cursor_span];
                 let item = &sessions[index];
                 let is_active = item.id == app.conv.id;
 
@@ -971,7 +980,7 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
                 }
 
                 let max_title_w =
-                    (cols[0].width as usize).saturating_sub(if is_active { 16 } else { 8 });
+                    (cols[0].width as usize).saturating_sub(if is_active { 18 } else { 10 });
                 let title_clipped = clip(&item.title, max_title_w);
 
                 if is_selected {
@@ -988,7 +997,7 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
 
                 let remaining = (cols[0].width as usize).saturating_sub(
                     display_width(&item.title).min(max_title_w)
-                        + if is_active { 10 } else { 2 }
+                        + if is_active { 12 } else { 4 }
                         + 6,
                 );
                 if remaining > 2 {
@@ -1113,12 +1122,13 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
     }
 }
 
-pub(super) fn draw_stats(frame: &mut Frame, area: Rect, app: &App) {
+pub(super) fn draw_stats(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = app.theme();
     let s_width = (area.width * 70 / 100).clamp(46, 80).min(area.width);
     let s_height = area.height.saturating_sub(7).clamp(12, 28);
     let sx = area.x + (area.width.saturating_sub(s_width)) / 2;
     let sy = 2u16;
+    app.modal_rect = Rect::new(sx, sy, s_width, s_height);
     let inner = modal(
         frame,
         Rect::new(sx, sy, s_width, s_height),
@@ -1333,6 +1343,7 @@ pub(super) fn draw_choice_menu(frame: &mut Frame, area: Rect, app: &mut App) {
     } else {
         " ↑/↓ Navigate · Enter Select · Esc Close "
     };
+    app.modal_rect = centered(area, p_width, p_height);
     let inner = modal(
         frame,
         centered(area, p_width, p_height),

@@ -53,6 +53,9 @@ impl App {
                 self.paste_clipboard();
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                if self.click_outside_modal(pos) && self.close_top_modal() {
+                    return;
+                }
                 if self.try_list_click(pos) {
                     return;
                 }
@@ -197,11 +200,6 @@ impl App {
             return false;
         };
         match key {
-            crate::app::FoldKey::Message(msg) => {
-                if !self.expanded_messages.remove(&msg) {
-                    self.expanded_messages.insert(msg);
-                }
-            }
             crate::app::FoldKey::Code(msg, fence) => {
                 let pair = (msg, fence);
                 if !self.expanded_code.remove(&pair) {
@@ -1022,7 +1020,6 @@ impl App {
                 }
             }
             KeyCode::Enter if shift || alt || ctrl => self.insert("\n"),
-            KeyCode::Char('j') if ctrl => self.insert("\n"),
             KeyCode::Enter => self.submit(),
             KeyCode::Backspace if ctrl || alt => self.delete_word(),
             KeyCode::Char('h') if ctrl => self.backspace(),

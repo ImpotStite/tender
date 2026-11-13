@@ -45,7 +45,7 @@ struct Rendered {
     links: LinkHits,
 }
 
-const HELP_KEYS: [(&str, &str); 27] = [
+const HELP_KEYS: [(&str, &str); 18] = [
     (
         "enter",
         "send a message or queue it while a response is streaming",
@@ -59,11 +59,7 @@ const HELP_KEYS: [(&str, &str); 27] = [
     ("f2", "API usage and costs (/cost)"),
     ("ctrl+f", "search the conversation"),
     ("ctrl+y", "copy the response to the clipboard"),
-    ("ctrl+shift+c", "copy the selected text"),
-    ("ctrl+v", "paste from the clipboard"),
-    ("shift+arrows", "extend the selection in the input"),
     ("ctrl+t", "show or hide reasoning"),
-    ("ctrl+j", "insert a newline"),
     ("shift+enter", "insert a newline"),
     ("ctrl+a", "select all text in the input"),
     ("ctrl+x", "cut the selected text in the input"),
@@ -73,11 +69,6 @@ const HELP_KEYS: [(&str, &str); 27] = [
         "esc",
         "clear the selection, stop generation, or clear the input",
     ),
-    ("drag", "select text, then ctrl+shift+c or ctrl+c to copy"),
-    (
-        "ctrl+c",
-        "copy the selection, or press twice within 2s to quit",
-    ),
     ("ctrl+z", "undo the last change in the input"),
     (
         "up",
@@ -85,15 +76,6 @@ const HELP_KEYS: [(&str, &str); 27] = [
     ),
     ("ctrl+r", "regenerate the last response"),
     ("⧉", "click the icon on a response or code block to copy it"),
-    (
-        "click",
-        "choose a palette, session, menu, or command suggestion",
-    ),
-    ("click a link", "open the URL in the browser"),
-    (
-        "scrollbar",
-        "click or drag the bar to scroll the conversation",
-    ),
 ];
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -149,6 +131,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     app.fold_hits.clear();
     app.fold_keys.clear();
     app.url_hits.clear();
+    app.modal_rect = Rect::default();
     draw_header(frame, rows[0], app);
     draw_transcript(frame, rows[1], app);
     draw_dock(
@@ -826,7 +809,6 @@ fn refresh_cache(app: &mut App, width: usize) {
     };
     let mut queue = Vec::new();
     let mut folds = Vec::new();
-    const FOLD_MESSAGE_LINES: usize = 24;
     for (msg_index, message) in app.messages[..stable].iter().enumerate() {
         let sizes = fence_sizes(&message.body);
         let folded: Vec<usize> = sizes
@@ -848,34 +830,6 @@ fn refresh_cache(app: &mut App, width: usize) {
         }
         if message.kind == Kind::Queued {
             queue.push((start, lines.len(), msg_index));
-        }
-        let produced = lines.len().saturating_sub(start);
-        let foldable =
-            matches!(message.kind, Kind::User | Kind::Assistant) && produced > FOLD_MESSAGE_LINES;
-        if foldable {
-            folds.push((start, FoldKey::Message(msg_index)));
-            if !app.expanded_messages.contains(&msg_index) {
-                let keep = start + 4;
-                if lines.len() > keep + 1 {
-                    let hidden = lines.len().saturating_sub(keep + 1);
-                    lines.truncate(keep);
-                    lines.push(with_rail(
-                        Line::from(Span::styled(
-                            format!("▸ +{hidden} lines"),
-                            Style::default()
-                                .fg(paint().yellow)
-                                .add_modifier(Modifier::BOLD),
-                        )),
-                        match message.kind {
-                            Kind::User => paint().purple,
-                            _ => paint().cyan,
-                        },
-                    ));
-                    lines.push(Line::from(""));
-                    folds.push((keep, FoldKey::Message(msg_index)));
-                    folds.retain(|(line, _)| *line < lines.len());
-                }
-            }
         }
     }
     app.cache_lines = out.lines;
@@ -1040,40 +994,53 @@ fn draw_toast_stack(frame: &mut Frame, area: Rect, app: &mut App) {
     if app.search_open || app.toasts.is_empty() || area.height == 0 {
         return;
     }
+    const TOAST_ROWS: u16 = 3;
     let theme = app.theme();
-    let reserve = if app.stick { 0 } else { 2 };
-    let max_n = area.height.saturating_sub(reserve).max(1) as usize;
+    let reserve = if app.stick { 1 } else { 3 };
+    let max_n = (area.height.saturating_sub(reserve) / TOAST_ROWS).max(1) as usize;
     let n = app.toasts.len().min(max_n);
     let start = app.toasts.len() - n;
-    let y0 = area.y + area.height.saturating_sub(n as u16 + reserve);
-    let bar_w = area
-        .width
-        .saturating_sub(if app.stick { 1 } else { 32 })
-        .max(20);
+    let total_rows = n as u16 * TOAST_ROWS;
+    let y0 = area.y + area.height.saturating_sub(total_rows + reserve);
+    let max_w = area.width.saturating_sub(8).max(16);
+    let style = Style::default()
+        .fg(theme.bg)
+        .bg(theme.cyan)
+        .add_modifier(Modifier::BOLD);
     for (i, (text, _)) in app.toasts.iter().enumerate().skip(start) {
-        let vis = i - start;
-        let y = y0 + vis as u16;
-        let rect = Rect::new(area.x, y, bar_w, 1);
-        let label = format!("  {text} ");
+        let vis = (i - start) as u16;
+        let y = y0 + vis * TOAST_ROWS;
+        let inner_max = (max_w as usize).saturating_sub(6).max(4);
+        let shown = clip(text, inner_max);
+        let bar_w = (display_width(&shown) as u16 + 6)
+            .clamp(16, max_w)
+            .min(area.width);
+        let x = area.x + area.width.saturating_sub(bar_w) / 2;
+        let rect = Rect::new(x, y, bar_w, TOAST_ROWS.min(area.y + area.height - y));
         frame.render_widget(Clear, rect);
+        let label = format!("  {shown}  ");
+        let pad = (bar_w as usize).saturating_sub(display_width(&label));
+        let left = pad / 2;
+        let line = format!("{}{label}{}", " ".repeat(left), " ".repeat(pad - left));
+        let blank = " ".repeat(bar_w as usize);
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                clip(&label, bar_w as usize),
-                Style::default()
-                    .fg(theme.bg)
-                    .bg(theme.cyan)
-                    .add_modifier(Modifier::BOLD),
-            )))
+            Paragraph::new(vec![
+                Line::from(Span::styled(blank.clone(), style)),
+                Line::from(Span::styled(line, style)),
+                Line::from(Span::styled(blank, style)),
+            ])
             .style(Style::default().bg(theme.cyan)),
             rect,
         );
-        app.chrome_hits.push(crate::app::ClickHit {
-            row: y,
-            x: area.x,
-            width: bar_w,
-            kind: crate::app::ClickKind::Toast,
-            index: i,
-        });
+        for row in 0..rect.height {
+            app.chrome_hits.push(crate::app::ClickHit {
+                row: y + row,
+                x,
+                width: bar_w,
+                kind: crate::app::ClickKind::Toast,
+                index: i,
+            });
+        }
     }
 }
 
