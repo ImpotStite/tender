@@ -2,16 +2,102 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedSender;
 
-const BASE: &str = "https://api.fortytwo.network/v1";
+pub const DEFAULT_ENDPOINT: &str = "https://api.fortytwo.network/v1";
 
-/// Published context window for qwen/qwen3.8-27b.
+/// Published context window shared by the current FortyTwo catalog.
 pub const CONTEXT_TOKENS: u32 = 262_144;
-/// Published maximum output size for the same model.
+/// Published maximum output size for the same catalog.
 pub const MAX_OUTPUT_TOKENS: u32 = 235_929;
+
 /// Dollars per million tokens: input, cached input, and output.
-pub const PRICE_INPUT_PER_M: f64 = 0.425;
-pub const PRICE_CACHED_PER_M: f64 = 0.085;
-pub const PRICE_OUTPUT_PER_M: f64 = 2.55;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ModelRates {
+    pub input: f64,
+    pub cached: f64,
+    pub output: f64,
+    pub promotional: bool,
+}
+
+/// List prices from the FortyTwo docs. Promotions are not shown there.
+pub const QWEN_CATALOG: ModelRates = ModelRates {
+    input: 0.425,
+    cached: 0.085,
+    output: 2.55,
+    promotional: false,
+};
+
+/// Current platform rates for Qwen (temporary 80% promotion vs catalog).
+pub const QWEN_RATES: ModelRates = ModelRates {
+    input: 0.085,
+    cached: 0.017,
+    output: 0.51,
+    promotional: true,
+};
+
+pub const NEMOTRON_RATES: ModelRates = ModelRates {
+    input: 0.15,
+    cached: 0.015,
+    output: 0.45,
+    promotional: false,
+};
+
+pub const FREE_RATES: ModelRates = ModelRates {
+    input: 0.0,
+    cached: 0.0,
+    output: 0.0,
+    promotional: false,
+};
+
+impl ModelRates {
+    pub fn cost(self, tokens_in: u32, tokens_out: u32, tokens_cached: u32) -> f64 {
+        let cached = tokens_cached.min(tokens_in);
+        let fresh = tokens_in - cached;
+        (fresh as f64 / 1_000_000.0) * self.input
+            + (cached as f64 / 1_000_000.0) * self.cached
+            + (tokens_out as f64 / 1_000_000.0) * self.output
+    }
+}
+
+/// Billed FortyTwo rates for `model`. IDs ending in `:free` are $0.
+/// Unknown paid IDs fall back to the current Qwen rates.
+pub fn rates_for(model: &str) -> ModelRates {
+    let id = model.trim();
+    if id.ends_with(":free") {
+        return FREE_RATES;
+    }
+    match id {
+        "qwen/qwen3.8-27b" => QWEN_RATES,
+        "nvidia/nemotron-3.5-super-vl" => NEMOTRON_RATES,
+        _ => QWEN_RATES,
+    }
+}
+
+pub fn format_per_million(rate: f64) -> String {
+    if rate == 0.0 {
+        return "$0".to_string();
+    }
+    let mut text = format!("{rate:.4}");
+    while text.contains('.') && text.ends_with('0') {
+        text.pop();
+    }
+    if text.ends_with('.') {
+        text.pop();
+    }
+    format!("${text}")
+}
+
+pub fn rates_note(model: &str) -> Option<String> {
+    let rates = rates_for(model);
+    if !rates.promotional {
+        return None;
+    }
+    Some(format!(
+        "temporary promo, catalog {} / {} / {}",
+        format_per_million(QWEN_CATALOG.input),
+        format_per_million(QWEN_CATALOG.cached),
+        format_per_million(QWEN_CATALOG.output)
+    ))
+}
 
 pub fn prompt_budget(max_output: u32) -> u32 {
     let reserved = max_output.clamp(1, MAX_OUTPUT_TOKENS);
@@ -44,16 +130,16 @@ pub fn trim_chat_messages(messages: &mut Vec<Value>, budget: u32) -> usize {
     fn content_tokens(content: &Value) -> u32 {
         match content {
             Value::String(text) => text_tokens(text),
-            Value::Array(parts) => parts.iter().map(part_tokens).fold(0u32, u32::saturating_add),
+            Value::Array(parts) => parts
+                .iter()
+                .map(part_tokens)
+                .fold(0u32, u32::saturating_add),
             _ => 0,
         }
     }
     fn tokens(messages: &[Value]) -> u32 {
         messages.iter().fold(0u32, |total, message| {
-            let extra = message
-                .get("content")
-                .map(content_tokens)
-                .unwrap_or(0);
+            let extra = message.get("content").map(content_tokens).unwrap_or(0);
             total.saturating_add(extra)
         })
     }
@@ -67,6 +153,7 @@ pub fn trim_chat_messages(messages: &mut Vec<Value>, budget: u32) -> usize {
 }
 
 pub const DEFAULT_MODEL: &str = "qwen/qwen3.8-27b";
+pub const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 pub const MISSING_API_KEY: &str =
     "No API key. Set FORTYTWO_API_KEY, or run Tender and enter it on first launch.";
 pub const SYSTEM: &str =
@@ -89,8 +176,6 @@ pub enum Delta {
     Done,
     Failed(String),
 }
-
-pub const DEFAULT_ENDPOINT: &str = BASE;
 
 pub fn normalize_endpoint(raw: &str) -> String {
     raw.trim().trim_end_matches('/').to_string()
@@ -176,14 +261,28 @@ pub async fn list_models(
     endpoint: String,
     tx: UnboundedSender<Delta>,
 ) {
-    match fetch_models(&client, &key, &endpoint).await {
-        Ok(ids) => {
-            let _ = tx.send(Delta::Models(ids));
-        }
-        Err(message) => {
-            let _ = tx.send(Delta::ModelsFailed(message));
-        }
+    let delta = match fetch_models(&client, &key, &endpoint).await {
+        Ok(ids) => Delta::Models(ids),
+        Err(message) => Delta::ModelsFailed(message),
+    };
+    let _ = tx.send(delta);
+}
+
+fn transport_error(err: reqwest::Error, context: &str) -> String {
+    if err.is_timeout() {
+        "The server took too long to respond.".to_string()
+    } else {
+        format!("{context}: {err}")
     }
+}
+
+async fn checked(resp: reqwest::Response) -> Result<reqwest::Response, String> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+    let body = resp.text().await.unwrap_or_default();
+    Err(http_error(status, &body))
 }
 
 pub async fn fetch_models(
@@ -191,85 +290,79 @@ pub async fn fetch_models(
     key: &str,
     endpoint: &str,
 ) -> Result<Vec<String>, String> {
-    let result = client
+    let resp = client
         .get(format!("{endpoint}/models"))
         .bearer_auth(key)
         .send()
-        .await;
-    let resp = match result {
-        Ok(resp) => resp,
-        Err(err) if err.is_timeout() => {
-            return Err("The model took too long to respond.".to_string());
-        }
-        Err(err) => return Err(format!("Could not connect: {err}")),
-    };
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(http_error(status, &body));
-    }
-    let payload: Value = match resp.json().await {
-        Ok(payload) => payload,
-        Err(err) if err.is_timeout() => {
-            return Err("The model took too long to respond.".to_string());
-        }
-        Err(err) => return Err(format!("Could not parse the response: {err}")),
-    };
-    let mut ids = Vec::new();
-    if let Some(items) = payload.get("data").and_then(|v| v.as_array()) {
-        for item in items {
-            if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                ids.push(id.to_string());
-            }
-        }
-    }
+        .await
+        .map_err(|err| transport_error(err, "Could not connect"))?;
+    let payload: Value = checked(resp)
+        .await?
+        .json()
+        .await
+        .map_err(|err| transport_error(err, "Could not parse the response"))?;
+    let ids = payload
+        .get("data")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.get("id").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect();
     Ok(ids)
 }
 
+pub struct ChatRequest {
+    pub key: String,
+    pub endpoint: String,
+    pub model: String,
+    pub effort: String,
+    pub max_tokens: u32,
+    pub messages: Vec<Value>,
+}
+
+/// Streams one completion into `tx`, always ending with `Done` or `Failed`
+/// unless the receiver is dropped first.
 pub async fn stream_chat(
     client: reqwest::Client,
-    key: String,
-    model: String,
-    effort: String,
-    max_tokens: u32,
-    messages: Vec<Value>,
-    endpoint: String,
+    request: ChatRequest,
     tx: UnboundedSender<Delta>,
 ) {
+    match run_chat(&client, request, &tx).await {
+        Ok(true) => {
+            let _ = tx.send(Delta::Done);
+        }
+        Ok(false) => {}
+        Err(message) => {
+            let _ = tx.send(Delta::Failed(message));
+        }
+    }
+}
+
+/// Returns `Ok(false)` when streaming stopped early because the receiver is gone
+/// or the API already reported a failure.
+async fn run_chat(
+    client: &reqwest::Client,
+    request: ChatRequest,
+    tx: &UnboundedSender<Delta>,
+) -> Result<bool, String> {
     let payload = json!({
-        "model": model,
-        "messages": messages,
+        "model": request.model,
+        "messages": request.messages,
         "stream": true,
         "stream_options": { "include_usage": true },
-        "reasoning_effort": effort,
-        "max_tokens": max_tokens,
+        "reasoning_effort": request.effort,
+        "max_tokens": request.max_tokens,
     });
-    let result = client
-        .post(format!("{endpoint}/chat/completions"))
-        .bearer_auth(&key)
+    let resp = client
+        .post(format!("{}/chat/completions", request.endpoint))
+        .bearer_auth(&request.key)
         .header("Accept", "text/event-stream")
         .json(&payload)
         .send()
-        .await;
-    let resp = match result {
-        Ok(resp) => resp,
-        Err(err) if err.is_timeout() => {
-            let _ = tx.send(Delta::Failed(
-                "The model took too long to respond.".to_string(),
-            ));
-            return;
-        }
-        Err(err) => {
-            let _ = tx.send(Delta::Failed(format!("Could not connect: {err}")));
-            return;
-        }
-    };
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        let _ = tx.send(Delta::Failed(http_error(status, &body)));
-        return;
-    }
+        .await
+        .map_err(|err| transport_error(err, "Could not connect"))?;
+    let resp = checked(resp).await?;
 
     let content_type = resp
         .headers()
@@ -278,77 +371,37 @@ pub async fn stream_chat(
         .unwrap_or("")
         .to_ascii_lowercase();
     if !content_type.contains("text/event-stream") {
-        let payload: Value = match resp.json().await {
-            Ok(payload) => payload,
-            Err(err) if err.is_timeout() => {
-                let _ = tx.send(Delta::Failed(
-                    "The model took too long to respond.".to_string(),
-                ));
-                return;
-            }
-            Err(err) => {
-                let _ = tx.send(Delta::Failed(format!(
-                    "Could not parse the response: {err}"
-                )));
-                return;
-            }
-        };
-        for delta in parse_chat_value(&payload, false) {
-            let failed = matches!(delta, Delta::Failed(_));
-            if tx.send(delta).is_err() || failed {
-                return;
-            }
-        }
-        let _ = tx.send(Delta::Done);
-        return;
+        let payload: Value = resp
+            .json()
+            .await
+            .map_err(|err| transport_error(err, "Could not parse the response"))?;
+        return Ok(forward(parse_chat_value(&payload, false), tx));
     }
 
     let mut stream = resp.bytes_stream();
     let mut raw = Vec::new();
     while let Some(item) = stream.next().await {
-        let chunk = match item {
-            Ok(chunk) => chunk,
-            Err(err) if err.is_timeout() => {
-                let _ = tx.send(Delta::Failed(
-                    "The model took too long to respond.".to_string(),
-                ));
-                return;
-            }
-            Err(err) => {
-                let _ = tx.send(Delta::Failed(format!("Flux interrompu : {err}")));
-                return;
-            }
-        };
+        let chunk = item.map_err(|err| transport_error(err, "The stream was interrupted"))?;
         raw.extend_from_slice(&chunk);
         while let Some(pos) = raw.iter().position(|byte| *byte == b'\n') {
-            let mut line = raw.drain(..=pos).collect::<Vec<_>>();
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            let text = String::from_utf8_lossy(&line);
-            if emit_line(&text, &tx) {
-                return;
+            let line: Vec<u8> = raw.drain(..=pos).collect();
+            if !forward(parse_sse_line(&String::from_utf8_lossy(&line)), tx) {
+                return Ok(false);
             }
         }
     }
-    if !raw.is_empty() {
-        let text = String::from_utf8_lossy(&raw);
-        if emit_line(&text, &tx) {
-            return;
-        }
-    }
-    let _ = tx.send(Delta::Done);
+    Ok(forward(parse_sse_line(&String::from_utf8_lossy(&raw)), tx))
 }
 
-fn emit_line(line: &str, tx: &UnboundedSender<Delta>) -> bool {
-    for delta in parse_sse_line(line) {
+/// Sends `deltas` and reports whether the stream should keep going.
+fn forward(deltas: Vec<Delta>, tx: &UnboundedSender<Delta>) -> bool {
+    for delta in deltas {
         let failed = matches!(delta, Delta::Failed(_));
         if tx.send(delta).is_err() || failed {
-            return true;
+            return false;
         }
     }
-    false
+    true
 }
 
 fn parse_sse_line(line: &str) -> Vec<Delta> {
@@ -627,5 +680,24 @@ mod tests {
             config_api_key(&json!({"api_key": " saved-key "})).as_deref(),
             Some("saved-key")
         );
+    }
+
+    #[test]
+    fn published_rates_match_the_fortytwo_catalog() {
+        assert_eq!(rates_for("qwen/qwen3.8-27b"), QWEN_RATES);
+        assert_eq!(rates_for("nvidia/nemotron-3.5-super-vl"), NEMOTRON_RATES);
+        assert_eq!(rates_for("nvidia/nemotron-3.5-super-vl:free"), FREE_RATES);
+        assert_eq!(rates_for("anything:free"), FREE_RATES);
+        assert_eq!(rates_for("unknown-paid"), QWEN_RATES);
+        assert!(rates_for("qwen/qwen3.8-27b").promotional);
+        assert!(!rates_for("nvidia/nemotron-3.5-super-vl").promotional);
+        assert_eq!(format_per_million(0.425), "$0.425");
+        assert_eq!(format_per_million(0.15), "$0.15");
+        assert_eq!(format_per_million(0.017), "$0.017");
+        assert_eq!(format_per_million(0.0), "$0");
+        assert!(rates_note("qwen/qwen3.8-27b")
+            .unwrap_or_default()
+            .contains("$0.425"));
+        assert!(rates_note("nvidia/nemotron-3.5-super-vl").is_none());
     }
 }

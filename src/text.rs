@@ -84,6 +84,41 @@ pub fn clip(s: &str, width: usize) -> String {
     out
 }
 
+/// Collapses whitespace and cuts after `limit` characters with an ellipsis.
+pub fn one_line(text: &str, limit: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = flat.chars();
+    let clipped: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        format!("{clipped}…")
+    } else {
+        clipped
+    }
+}
+
+pub fn base64(data: &[u8]) -> String {
+    const CHARSET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(CHARSET[(b0 >> 2) as usize] as char);
+        out.push(CHARSET[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            CHARSET[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            CHARSET[(b2 & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 pub fn word_columns(line: &str, col: usize) -> Option<(usize, usize)> {
     let mut spans = Vec::new();
     let mut x = 0usize;
@@ -332,7 +367,7 @@ pub fn url_spans(line: &str) -> Vec<(usize, usize, String)> {
             .find(|ch: char| ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\''))
             .unwrap_or(after.len());
         let mut url: String = after[..raw_end].to_string();
-        while url.ends_with(|ch| matches!(ch, '.' | ',' | ';' | ':' | '!' | '?')) {
+        while url.ends_with(['.', ',', ';', ':', '!', '?']) {
             url.pop();
         }
         if url.ends_with(')') && !url[..url.len() - 1].contains('(') {
@@ -413,6 +448,19 @@ mod tests {
         let (v3, h3) = filter.feed("nk> suite");
         assert_eq!(v3, " suite");
         assert_eq!(h3, "");
+    }
+
+    #[test]
+    fn encodes_base64_accurately() {
+        assert_eq!(base64(b"hello world"), "aGVsbG8gd29ybGQ=");
+        assert_eq!(base64(b"Tender"), "VGVuZGVy");
+        assert_eq!(base64(b""), "");
+    }
+
+    #[test]
+    fn one_line_collapses_and_clips() {
+        assert_eq!(one_line("  a \n b  ", 10), "a b");
+        assert_eq!(one_line("abcdef", 3), "abc…");
     }
 
     #[test]

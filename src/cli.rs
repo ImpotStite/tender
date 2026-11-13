@@ -4,8 +4,8 @@ use crossterm::{execute, terminal::SetTitle};
 use serde_json::{json, Value};
 use tokio::runtime::Runtime;
 
-use crate::api::{self, DEFAULT_MODEL, SYSTEM};
-use crate::history::{self, Conversation, Entry};
+use crate::api::{self, DEFAULT_MODEL, EFFORTS, SYSTEM};
+use crate::history::{self, Conversation, Entry, Prefs};
 use crate::runtime;
 use crate::theme::ThemeId;
 
@@ -13,7 +13,6 @@ mod answer;
 mod commands;
 
 use answer::ask;
-const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 const DIM: &str = "\x1b[2m";
 const RESET: &str = "\x1b[0m";
 const CYAN: &str = "\x1b[36m";
@@ -21,63 +20,46 @@ const GREEN: &str = "\x1b[32m";
 const YELLOW: &str = "\x1b[33m";
 const RED: &str = "\x1b[31m";
 
+/// Handles command-line flags. Returns `None` when there are no arguments and the TUI should start.
 pub fn dispatch(args: &[String]) -> Option<i32> {
-    if matches!(
-        args.first().map(String::as_str),
-        Some("--cli")
-            | Some("--check")
-            | Some("--once")
-            | Some("--help")
-            | Some("-h")
-            | Some("--version")
-            | Some("-V")
-            | Some("--snapshot")
-            | Some("--preview")
-    ) {
-        #[cfg(windows)]
-        let _ = crossterm::ansi_support::supports_ansi();
-    }
-    match args.first().map(String::as_str) {
-        Some("--cli") => Some(repl()),
-        Some("--check") => Some(check()),
-        Some("--once") => {
+    let command = args.first()?.as_str();
+    #[cfg(windows)]
+    let _ = crossterm::ansi_support::supports_ansi();
+    let code = match command {
+        "--cli" => repl(),
+        "--check" => check(),
+        "--once" => {
             let user_arg = args.get(1).map(String::as_str);
-            let piped = read_piped_stdin();
-            match (user_arg, piped) {
-                (Some(prompt), Some(pipe_content)) => {
-                    let full_prompt =
-                        format!("```\n{}\n```\n\n{}", pipe_content.trim(), prompt.trim());
-                    Some(once(&full_prompt))
+            match (user_arg, read_piped_stdin()) {
+                (Some(prompt), Some(piped)) => {
+                    once(&format!("```\n{}\n```\n\n{}", piped.trim(), prompt.trim()))
                 }
-                (Some(prompt), None) => Some(once(prompt)),
-                (None, Some(pipe_content)) if !pipe_content.trim().is_empty() => {
-                    Some(once(pipe_content.trim()))
-                }
-                _ => {
-                    eprintln!(
-                        "Usage: {} --once <message> (or pipe text into {} --once)",
-                        crate::APP_BIN,
-                        crate::APP_BIN
-                    );
-                    Some(2)
+                (Some(prompt), None) => once(prompt),
+                (None, Some(piped)) if !piped.trim().is_empty() => once(piped.trim()),
+                (None, _) => {
+                    let bin = crate::APP_BIN;
+                    eprintln!("Usage: {bin} --once <message> (or pipe text into {bin} --once)");
+                    2
                 }
             }
         }
-        Some("--help") | Some("-h") => {
+        "--help" | "-h" => {
             print_usage();
-            Some(0)
+            0
         }
-        Some("--version") | Some("-V") => {
+        "--version" | "-V" => {
             println!("{} {}", crate::APP_NAME, env!("CARGO_PKG_VERSION"));
-            Some(0)
+            0
         }
-        Some("--snapshot") => Some(crate::snapshot::export()),
-        Some("--preview") => {
-            let scene = args.get(1).map(String::as_str).unwrap_or("welcome");
-            Some(crate::snapshot::preview(scene))
+        "--snapshot" => crate::snapshot::export(),
+        "--preview" => crate::snapshot::preview(args.get(1).map_or("welcome", String::as_str)),
+        _ => {
+            eprintln!("Unknown option: {command}\n");
+            print_usage();
+            2
         }
-        _ => None,
-    }
+    };
+    Some(code)
 }
 
 fn read_piped_stdin() -> Option<String> {
@@ -140,7 +122,7 @@ fn check() -> i32 {
     } else {
         println!("{}", models.join("\n"));
     }
-    println!("selected: {}", preferred_model(models));
+    println!("selected: {}", preferred_model(&load_prefs(), models));
     0
 }
 
@@ -158,23 +140,22 @@ fn once(prompt: &str) -> i32 {
         }
     };
     let prefs = load_prefs();
-    let model = preferred_model(&models);
+    let model = preferred_model(&prefs, &models);
     let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let mut messages = vec![
         json!({"role": "system", "content": prefs.system_prompt}),
         json!({"role": "user", "content": crate::files::user_content(prompt, &root)}),
     ];
     let _ = api::trim_chat_messages(&mut messages, api::prompt_budget(prefs.max_tokens));
-    match ask(
-        &rt,
-        &client,
-        &key,
-        &model,
-        &prefs.effort,
-        prefs.max_tokens,
-        prefs.show_reasoning,
+    let request = api::ChatRequest {
+        key,
+        endpoint: api::endpoint(),
+        model,
+        effort: prefs.effort,
+        max_tokens: prefs.max_tokens,
         messages,
-    ) {
+    };
+    match ask(&rt, &client, request, prefs.show_reasoning) {
         Ok(turn) if !turn.answer.is_empty() => 0,
         Ok(_) => 1,
         Err(err) => {
@@ -184,67 +165,17 @@ fn once(prompt: &str) -> i32 {
     }
 }
 
-struct Prefs {
-    effort: String,
-    max_tokens: u32,
-    show_reasoning: bool,
-    theme_id: ThemeId,
-    system_prompt: String,
-}
-
 fn load_prefs() -> Prefs {
-    let settings = history::load_settings();
-    let effort = settings
-        .get("effort")
-        .and_then(Value::as_str)
-        .filter(|effort| EFFORTS.contains(effort))
-        .unwrap_or("low")
-        .to_string();
-    let max_tokens = settings
-        .get("max_tokens")
-        .and_then(Value::as_u64)
-        .filter(|value| (1..=u64::from(api::MAX_OUTPUT_TOKENS)).contains(value))
-        .unwrap_or(2048) as u32;
-    let show_reasoning = settings
-        .get("show_reasoning")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let theme_id = settings
-        .get("theme")
-        .and_then(Value::as_str)
-        .and_then(ThemeId::parse)
-        .unwrap_or(ThemeId::DEFAULT);
-    let system_prompt = settings
-        .get("system_prompt")
-        .and_then(Value::as_str)
-        .filter(|prompt| !prompt.trim().is_empty())
-        .unwrap_or(SYSTEM)
-        .to_string();
-    Prefs {
-        effort,
-        max_tokens,
-        show_reasoning,
-        theme_id,
-        system_prompt,
-    }
+    Prefs::from_settings(&history::load_settings())
 }
 
-fn preferred_model(models: &[String]) -> String {
-    let settings = history::load_settings();
-    match settings.get("model").and_then(Value::as_str) {
-        Some(model) if models.iter().any(|available| available == model) => model.to_string(),
-        _ => pick_model(models),
-    }
-}
-
-fn pick_model(models: &[String]) -> String {
-    if models.iter().any(|model| model == DEFAULT_MODEL) {
-        DEFAULT_MODEL.to_string()
-    } else {
-        models
-            .first()
-            .cloned()
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string())
+/// The saved model when the server still offers it, then the default model, then the first one listed.
+fn preferred_model(prefs: &Prefs, models: &[String]) -> String {
+    let offered = |id: &str| models.iter().any(|model| model == id);
+    match prefs.model.as_deref() {
+        Some(model) if offered(model) => model.to_string(),
+        _ if offered(DEFAULT_MODEL) || models.is_empty() => DEFAULT_MODEL.to_string(),
+        _ => models[0].clone(),
     }
 }
 
@@ -274,7 +205,7 @@ impl Repl {
             models,
         } = connect()?;
         let prefs = load_prefs();
-        let model = preferred_model(&models);
+        let model = preferred_model(&prefs, &models);
         let default_system_prompt = prefs.system_prompt.clone();
 
         Ok(Repl {
@@ -282,8 +213,7 @@ impl Repl {
             client,
             key,
             conv: {
-                let mut conv =
-                    Conversation::new_with_system_prompt(&model, &default_system_prompt);
+                let mut conv = Conversation::new_with_system_prompt(&model, &default_system_prompt);
                 conv.effort = prefs.effort.clone();
                 conv
             },
@@ -291,7 +221,7 @@ impl Repl {
             effort: prefs.effort,
             max_tokens: prefs.max_tokens,
             show_reasoning: prefs.show_reasoning,
-            theme_id: prefs.theme_id,
+            theme_id: prefs.theme,
             default_system_prompt,
             session_in: 0,
             session_out: 0,
@@ -386,16 +316,15 @@ impl Repl {
             println!("{DIM}{removed} older message(s) omitted to fit the context window.{RESET}");
         }
 
-        match ask(
-            &self.rt,
-            &self.client,
-            &self.key,
-            &self.model,
-            &self.effort,
-            self.max_tokens,
-            self.show_reasoning,
+        let request = api::ChatRequest {
+            key: self.key.clone(),
+            endpoint: api::endpoint(),
+            model: self.model.clone(),
+            effort: self.effort.clone(),
+            max_tokens: self.max_tokens,
             messages,
-        ) {
+        };
+        match ask(&self.rt, &self.client, request, self.show_reasoning) {
             Ok(turn) if turn.interrupted => {
                 if !turn.answer.is_empty() {
                     self.note_usage(turn.usage);

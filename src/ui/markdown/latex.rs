@@ -125,7 +125,7 @@ fn lookup_latex_symbol(cmd: &str) -> Option<&'static str> {
         "bullet" => Some("•"),
         "star" | "ast" => Some("⋆"),
 
-        // Relations & comparaisons
+        // Relations
         "leq" | "le" => Some("≤"),
         "geq" | "ge" => Some("≥"),
         "neq" | "ne" => Some("≠"),
@@ -177,7 +177,7 @@ fn lookup_latex_symbol(cmd: &str) -> Option<&'static str> {
         "nabla" => Some("∇"),
         "infty" => Some("∞"),
 
-        // Fonctions classiques
+        // Named functions
         "gcd" => Some("gcd"),
         "pgcd" => Some("pgcd"),
         "deg" => Some("deg"),
@@ -251,6 +251,79 @@ fn lookup_latex_symbol(cmd: &str) -> Option<&'static str> {
     }
 }
 
+fn wrap_operand(text: &str) -> String {
+    let text = text.trim();
+    if text.contains([' ', '+', '-']) {
+        format!("({text})")
+    } else {
+        text.to_string()
+    }
+}
+
+/// Renders the body of `^{...}` or `_{...}` with Unicode scripts when every
+/// character has one, and as `^(...)` or `_(...)` otherwise.
+fn script(content: &str, marker: char, map: fn(char) -> Option<char>) -> String {
+    let content = clean_latex_math(content);
+    match content.chars().map(map).collect::<Option<String>>() {
+        Some(converted) if !converted.is_empty() => converted,
+        _ => format!("{marker}({})", content.trim()),
+    }
+}
+
+fn command_with_args(cmd: &str, chars: &[char], start: usize) -> Option<(String, usize)> {
+    let braced = || read_braced_content(chars, start);
+    match cmd {
+        "boxed" => {
+            braced().map(|(body, end)| (format!("[{}]", clean_latex_math(&body).trim()), end))
+        }
+        "text" | "mathrm" | "mathbf" | "mathit" | "textbf" | "textit" | "textrm" => braced(),
+        "mathbb" => braced().map(|(body, end)| {
+            let symbol = match body.trim() {
+                "R" => "ℝ",
+                "N" => "ℕ",
+                "Z" => "ℤ",
+                "Q" => "ℚ",
+                "C" => "ℂ",
+                "P" => "ℙ",
+                other => other,
+            };
+            (symbol.to_string(), end)
+        }),
+        "pmod" => {
+            braced().map(|(body, end)| (format!("(mod {})", clean_latex_math(&body).trim()), end))
+        }
+        "frac" => {
+            let (num, after_num) = braced()?;
+            let (den, end) = read_braced_content(chars, after_num)?;
+            let num = wrap_operand(&clean_latex_math(&num));
+            let den = wrap_operand(&clean_latex_math(&den));
+            Some((format!("{num}/{den}"), end))
+        }
+        "sqrt" => {
+            let mut cur = start;
+            while chars.get(cur).is_some_and(|c| c.is_whitespace()) {
+                cur += 1;
+            }
+            let mut degree = String::new();
+            if chars.get(cur) == Some(&'[') {
+                if let Some(close) = chars[cur + 1..].iter().position(|&c| c == ']') {
+                    degree = chars[cur + 1..cur + 1 + close]
+                        .iter()
+                        .map(|&c| to_superscript_char(c).unwrap_or(c))
+                        .collect();
+                    cur += close + 2;
+                }
+            }
+            let (body, end) = read_braced_content(chars, cur)?;
+            Some((
+                format!("{degree}√({})", clean_latex_math(&body).trim()),
+                end,
+            ))
+        }
+        _ => None,
+    }
+}
+
 pub(in crate::ui) fn clean_latex_math(raw: &str) -> String {
     let chars: Vec<char> = raw.chars().collect();
     let len = chars.len();
@@ -260,244 +333,61 @@ pub(in crate::ui) fn clean_latex_math(raw: &str) -> String {
     while i < len {
         let ch = chars[i];
 
-        // Macro starting with a backslash: \command
         if ch == '\\' && i + 1 < len {
             let next = chars[i + 1];
-            // Non-alphabetic macro
             if !next.is_alphabetic() {
                 match next {
-                    '{' => {
-                        out.push('{');
-                        i += 2;
-                        continue;
-                    }
-                    '}' => {
-                        out.push('}');
-                        i += 2;
-                        continue;
-                    }
-                    ',' | ';' | ':' | ' ' => {
-                        out.push(' ');
-                        i += 2;
-                        continue;
-                    }
-                    '!' => {
-                        i += 2;
-                        continue;
-                    }
-                    '\\' => {
-                        out.push(' ');
-                        i += 2;
-                        continue;
-                    }
-                    _ => {
-                        out.push(next);
-                        i += 2;
-                        continue;
-                    }
+                    ',' | ';' | ':' | ' ' | '\\' => out.push(' '),
+                    '!' => {}
+                    other => out.push(other),
                 }
-            }
-
-            // Extract alphabetic command name
-            let mut j = i + 1;
-            while j < len && chars[j].is_alphabetic() {
-                j += 1;
-            }
-            let cmd: String = chars[i + 1..j].iter().collect();
-            i = j;
-
-            // Commands with specific arguments
-            match cmd.as_str() {
-                "boxed" => {
-                    if let Some((content, next_idx)) = read_braced_content(&chars, i) {
-                        let cleaned_inner = clean_latex_math(&content);
-                        out.push_str(&format!("[{}]", cleaned_inner.trim()));
-                        i = next_idx;
-                        continue;
-                    }
-                }
-                "text" | "mathrm" | "mathbf" | "mathit" | "textbf" | "textit" | "textrm" => {
-                    if let Some((content, next_idx)) = read_braced_content(&chars, i) {
-                        out.push_str(&content);
-                        i = next_idx;
-                        continue;
-                    }
-                }
-                "mathbb" => {
-                    if let Some((content, next_idx)) = read_braced_content(&chars, i) {
-                        let sym = match content.trim() {
-                            "R" => "ℝ",
-                            "N" => "ℕ",
-                            "Z" => "ℤ",
-                            "Q" => "ℚ",
-                            "C" => "ℂ",
-                            "P" => "ℙ",
-                            other => other,
-                        };
-                        out.push_str(sym);
-                        i = next_idx;
-                        continue;
-                    }
-                }
-                "sqrt" => {
-                    let mut cur = i;
-                    while cur < len && chars[cur].is_whitespace() {
-                        cur += 1;
-                    }
-                    let mut root_deg = String::new();
-                    if cur < len && chars[cur] == '[' {
-                        if let Some(close_b) = chars[cur + 1..].iter().position(|&c| c == ']') {
-                            let deg: String = chars[cur + 1..cur + 1 + close_b].iter().collect();
-                            for sc in deg.chars() {
-                                if let Some(sup) = to_superscript_char(sc) {
-                                    root_deg.push(sup);
-                                } else {
-                                    root_deg.push(sc);
-                                }
-                            }
-                            cur = cur + 1 + close_b + 1;
-                        }
-                    }
-                    if let Some((content, next_idx)) = read_braced_content(&chars, cur) {
-                        let cleaned_inner = clean_latex_math(&content);
-                        if root_deg.is_empty() {
-                            out.push_str(&format!("√({})", cleaned_inner.trim()));
-                        } else {
-                            out.push_str(&format!("{root_deg}√({})", cleaned_inner.trim()));
-                        }
-                        i = next_idx;
-                        continue;
-                    }
-                }
-                "frac" => {
-                    if let Some((num, next_idx)) = read_braced_content(&chars, i) {
-                        if let Some((den, final_idx)) = read_braced_content(&chars, next_idx) {
-                            let clean_num = clean_latex_math(&num);
-                            let clean_den = clean_latex_math(&den);
-                            let num_s = clean_num.trim();
-                            let den_s = clean_den.trim();
-                            let num_wrapped = if num_s.contains(' ')
-                                || num_s.contains('+')
-                                || num_s.contains('-')
-                            {
-                                format!("({num_s})")
-                            } else {
-                                num_s.to_string()
-                            };
-                            let den_wrapped = if den_s.contains(' ')
-                                || den_s.contains('+')
-                                || den_s.contains('-')
-                            {
-                                format!("({den_s})")
-                            } else {
-                                den_s.to_string()
-                            };
-                            out.push_str(&format!("{num_wrapped}/{den_wrapped}"));
-                            i = final_idx;
-                            continue;
-                        }
-                    }
-                }
-                "pmod" => {
-                    if let Some((content, next_idx)) = read_braced_content(&chars, i) {
-                        let cleaned_inner = clean_latex_math(&content);
-                        out.push_str(&format!("(mod {})", cleaned_inner.trim()));
-                        i = next_idx;
-                        continue;
-                    }
-                }
-                "left" | "right" => {
-                    while i < len && chars[i].is_whitespace() {
-                        i += 1;
-                    }
-                    if i < len {
-                        let delim = chars[i];
-                        if delim != '.' {
-                            out.push(delim);
-                        }
-                        i += 1;
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-
-            if let Some(replacement) = lookup_latex_symbol(&cmd) {
-                out.push_str(replacement);
+                i += 2;
                 continue;
             }
 
-            // Fallback: command name without a backslash
-            out.push_str(&cmd);
+            let mut end = i + 1;
+            while end < len && chars[end].is_alphabetic() {
+                end += 1;
+            }
+            let cmd: String = chars[i + 1..end].iter().collect();
+            i = end;
+
+            if let Some((rendered, next)) = command_with_args(&cmd, &chars, i) {
+                out.push_str(&rendered);
+                i = next;
+            } else if cmd == "left" || cmd == "right" {
+                while i < len && chars[i].is_whitespace() {
+                    i += 1;
+                }
+                // Escaped delimiters such as `\{` or `\langle` are rendered on the next pass.
+                if i < len && chars[i] != '\\' {
+                    if chars[i] != '.' {
+                        out.push(chars[i]);
+                    }
+                    i += 1;
+                }
+            } else {
+                out.push_str(lookup_latex_symbol(&cmd).unwrap_or(&cmd));
+            }
             continue;
         }
 
-        // Superscript: ^
-        if ch == '^' {
-            if i + 1 < len {
-                if chars[i + 1] == '{' {
-                    if let Some((content, next_idx)) = read_braced_content(&chars, i + 1) {
-                        let mut converted = String::new();
-                        let mut all_ok = true;
-                        for sc in content.chars() {
-                            if let Some(super_char) = to_superscript_char(sc) {
-                                converted.push(super_char);
-                            } else {
-                                all_ok = false;
-                                break;
-                            }
-                        }
-                        if all_ok && !converted.is_empty() {
-                            out.push_str(&converted);
-                        } else {
-                            out.push_str(&format!("^({})", content));
-                        }
-                        i = next_idx;
-                        continue;
-                    }
-                } else if let Some(super_char) = to_superscript_char(chars[i + 1]) {
-                    out.push(super_char);
-                    i += 2;
-                    continue;
-                }
+        if (ch == '^' || ch == '_') && i + 1 < len {
+            let map = if ch == '^' {
+                to_superscript_char
+            } else {
+                to_subscript_char
+            };
+            if let Some((body, next)) = read_braced_content(&chars, i + 1) {
+                out.push_str(&script(&body, ch, map));
+                i = next;
+                continue;
             }
-            out.push('^');
-            i += 1;
-            continue;
-        }
-
-        // Subscript: _
-        if ch == '_' {
-            if i + 1 < len {
-                if chars[i + 1] == '{' {
-                    if let Some((content, next_idx)) = read_braced_content(&chars, i + 1) {
-                        let mut converted = String::new();
-                        let mut all_ok = true;
-                        for sc in content.chars() {
-                            if let Some(sub_char) = to_subscript_char(sc) {
-                                converted.push(sub_char);
-                            } else {
-                                all_ok = false;
-                                break;
-                            }
-                        }
-                        if all_ok && !converted.is_empty() {
-                            out.push_str(&converted);
-                        } else {
-                            out.push_str(&format!("_({})", content));
-                        }
-                        i = next_idx;
-                        continue;
-                    }
-                } else if let Some(sub_char) = to_subscript_char(chars[i + 1]) {
-                    out.push(sub_char);
-                    i += 2;
-                    continue;
-                }
+            if let Some(converted) = map(chars[i + 1]) {
+                out.push(converted);
+                i += 2;
+                continue;
             }
-            out.push('_');
-            i += 1;
-            continue;
         }
 
         out.push(ch);

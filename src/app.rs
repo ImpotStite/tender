@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::future::Future;
 use std::path::PathBuf;
@@ -11,10 +12,11 @@ use ratatui::text::Line;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
 
+pub use crate::api::EFFORTS;
 use crate::api::{self, Delta, DEFAULT_MODEL, SYSTEM};
 use crate::history::{self, Conversation};
 use crate::runtime;
-use crate::text::ThinkFilter;
+use crate::text::{one_line, ThinkFilter};
 use crate::theme::ThemeId;
 
 mod commands;
@@ -22,15 +24,16 @@ mod input;
 mod palette;
 mod stream;
 
-pub const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
-
 const TOAST_TTL: Duration = Duration::from_secs(3);
 const TOAST_MAX: usize = 4;
 
 pub const COMMANDS: [(&str, &str); 22] = [
     ("/help", "show help and available commands"),
     ("/sessions", "open the session manager (Left or Ctrl+O)"),
-    ("/workspace", "show or set the folder used by @file mentions"),
+    (
+        "/workspace",
+        "show or set the folder used by @file mentions",
+    ),
     ("/cost", "show API usage and estimated costs"),
     ("/undo", "undo the last turn and restore its prompt"),
     ("/regen", "regenerate the last response"),
@@ -89,79 +92,50 @@ pub enum PaletteAction {
     Quit,
 }
 
-pub fn base64_encode(data: &[u8]) -> String {
-    const CHARSET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
-
-        out.push(CHARSET[(b0 >> 2) as usize] as char);
-        out.push(CHARSET[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(CHARSET[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(CHARSET[(b2 & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
 pub fn open_url(url: &str) {
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
+    if !(url.starts_with("https://") || url.starts_with("http://")) || cfg!(test) {
         return;
     }
     let url = url.to_string();
     std::thread::spawn(move || {
-        let _ = open_url_command(&url);
+        let _ = open_url_command(&url).spawn();
     });
 }
 
-fn open_url_command(url: &str) -> std::io::Result<std::process::Child> {
-    #[cfg(windows)]
-    {
-        return std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        return std::process::Command::new("open")
-            .arg(url)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(url)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-    }
+fn open_url_command(url: &str) -> std::process::Command {
+    use std::process::{Command, Stdio};
+    let mut command = if cfg!(windows) {
+        let mut command = Command::new("cmd");
+        command.args(["/C", "start", "", url]);
+        command
+    } else {
+        let mut command = Command::new(if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        });
+        command.arg(url);
+        command
+    };
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
 }
 
 pub fn copy_to_clipboard(text: &str) {
     use std::io::Write;
+    if cfg!(test) {
+        return;
+    }
     #[cfg(windows)]
     {
         if copy_windows_clipboard(text) {
             return;
         }
     }
-    let encoded = base64_encode(text.as_bytes());
+    let encoded = crate::text::base64(text.as_bytes());
     let _ = write!(std::io::stdout(), "\x1b]52;c;{}\x1b\\", encoded);
     let _ = std::io::stdout().flush();
 }
@@ -228,6 +202,9 @@ fn copy_windows_clipboard(text: &str) -> bool {
 }
 
 pub fn paste_from_clipboard() -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
     #[cfg(windows)]
     {
         if let Some(text) = read_windows_clipboard() {
@@ -266,6 +243,7 @@ fn read_windows_clipboard() -> Option<String> {
     extern "system" {
         fn GlobalLock(mem: *mut c_void) -> *mut c_void;
         fn GlobalUnlock(mem: *mut c_void) -> Bool;
+        fn GlobalSize(mem: *mut c_void) -> usize;
     }
 
     unsafe {
@@ -282,11 +260,12 @@ fn read_windows_clipboard() -> Option<String> {
             CloseClipboard();
             return None;
         }
-        let mut len = 0usize;
-        while *ptr.add(len) != 0 {
-            len += 1;
-        }
-        let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+        let units = std::slice::from_raw_parts(ptr, GlobalSize(handle) / 2);
+        let len = units
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(units.len());
+        let text = String::from_utf16_lossy(&units[..len]);
         GlobalUnlock(handle);
         CloseClipboard();
         Some(text.replace('\r', ""))
@@ -344,12 +323,8 @@ pub fn format_tokens(n: u32) -> String {
     }
 }
 
-pub fn estimate_cost(_model: &str, tokens_in: u32, tokens_out: u32, tokens_cached: u32) -> f64 {
-    let cached = tokens_cached.min(tokens_in);
-    let fresh = tokens_in - cached;
-    (fresh as f64 / 1_000_000.0) * api::PRICE_INPUT_PER_M
-        + (cached as f64 / 1_000_000.0) * api::PRICE_CACHED_PER_M
-        + (tokens_out as f64 / 1_000_000.0) * api::PRICE_OUTPUT_PER_M
+pub fn estimate_cost(model: &str, tokens_in: u32, tokens_out: u32, tokens_cached: u32) -> f64 {
+    api::rates_for(model).cost(tokens_in, tokens_out, tokens_cached)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -372,10 +347,10 @@ pub struct Message {
 }
 
 impl Message {
-    fn user(body: String) -> Self {
+    fn new(kind: Kind, body: impl Into<String>) -> Self {
         Self {
-            kind: Kind::User,
-            body,
+            kind,
+            body: body.into(),
             reasoning: String::new(),
             pending: false,
             tokens_in: None,
@@ -384,52 +359,27 @@ impl Message {
         }
     }
 
-    fn queued(body: String) -> Self {
-        Self {
-            kind: Kind::Queued,
-            body,
-            reasoning: String::new(),
-            pending: false,
-            tokens_in: None,
-            tokens_out: None,
-            tokens_cached: None,
-        }
+    fn user(body: impl Into<String>) -> Self {
+        Self::new(Kind::User, body)
+    }
+
+    fn queued(body: impl Into<String>) -> Self {
+        Self::new(Kind::Queued, body)
     }
 
     fn assistant() -> Self {
         Self {
-            kind: Kind::Assistant,
-            body: String::new(),
-            reasoning: String::new(),
             pending: true,
-            tokens_in: None,
-            tokens_out: None,
-            tokens_cached: None,
+            ..Self::new(Kind::Assistant, String::new())
         }
     }
 
     fn note(body: impl Into<String>) -> Self {
-        Self {
-            kind: Kind::Note,
-            body: body.into(),
-            reasoning: String::new(),
-            pending: false,
-            tokens_in: None,
-            tokens_out: None,
-            tokens_cached: None,
-        }
+        Self::new(Kind::Note, body)
     }
 
     fn error(body: impl Into<String>) -> Self {
-        Self {
-            kind: Kind::Error,
-            body: body.into(),
-            reasoning: String::new(),
-            pending: false,
-            tokens_in: None,
-            tokens_out: None,
-            tokens_cached: None,
-        }
+        Self::new(Kind::Error, body)
     }
 }
 
@@ -438,7 +388,10 @@ pub struct App {
     client: reqwest::Client,
     tx: UnboundedSender<Delta>,
     rx: UnboundedReceiver<Delta>,
+    /// Each generation gets its own channel, so deltas from an aborted stream never reach the next one.
+    chat_rx: Option<UnboundedReceiver<Delta>>,
     chat_job: Option<JoinHandle<()>>,
+    session_cache: RefCell<Option<Vec<history::Listed>>>,
     models_job: Option<JoinHandle<()>>,
     pub should_quit: bool,
     pub messages: Vec<Message>,
@@ -619,40 +572,15 @@ impl App {
         let client = api::client()?;
         let (tx, rx) = unbounded_channel();
         let settings = history::load_settings();
-        let mut effort = "low".to_string();
-        if let Some(saved) = settings.get("effort").and_then(serde_json::Value::as_str) {
-            if EFFORTS.contains(&saved) {
-                effort = saved.to_string();
-            }
-        }
-        let mut max_tokens = 2048u32;
-        if let Some(saved) = settings
-            .get("max_tokens")
-            .and_then(serde_json::Value::as_u64)
-        {
-            if (1..=u64::from(api::MAX_OUTPUT_TOKENS)).contains(&saved) {
-                max_tokens = saved as u32;
-            }
-        }
-        let show_reasoning = settings
-            .get("show_reasoning")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        let model = match settings.get("model").and_then(serde_json::Value::as_str) {
-            Some(saved) if !saved.is_empty() => saved.to_string(),
-            _ => DEFAULT_MODEL.to_string(),
-        };
-        let theme_id = settings
-            .get("theme")
-            .and_then(serde_json::Value::as_str)
-            .and_then(ThemeId::parse)
-            .unwrap_or(ThemeId::DEFAULT);
-        let default_system_prompt = settings
-            .get("system_prompt")
-            .and_then(serde_json::Value::as_str)
-            .filter(|prompt| !prompt.trim().is_empty())
-            .unwrap_or(SYSTEM)
-            .to_string();
+        let history::Prefs {
+            model,
+            effort,
+            max_tokens,
+            show_reasoning,
+            theme: theme_id,
+            system_prompt: default_system_prompt,
+        } = history::Prefs::from_settings(&settings);
+        let model = model.unwrap_or_else(|| DEFAULT_MODEL.to_string());
         let draft = settings
             .get("draft")
             .and_then(serde_json::Value::as_str)
@@ -667,16 +595,17 @@ impl App {
             .map(PathBuf::from)
             .filter(|path| path.is_dir())
             .unwrap_or_else(|| workspace_launch.clone());
-        let messages = Vec::new();
         let mut app = Self {
             rt,
             client,
             tx,
             rx,
+            chat_rx: None,
             chat_job: None,
+            session_cache: RefCell::new(None),
             models_job: None,
             should_quit: false,
-            messages,
+            messages: Vec::new(),
             input: draft.clone(),
             cursor: draft.chars().count(),
             scroll: 0,
@@ -924,14 +853,7 @@ impl App {
     }
 
     pub fn toast(&mut self, text: impl Into<String>) {
-        let flat = text.into().split_whitespace().collect::<Vec<_>>().join(" ");
-        let mut chars = flat.chars();
-        let clipped: String = chars.by_ref().take(120).collect();
-        let body = if chars.next().is_some() {
-            format!("{clipped}…")
-        } else {
-            clipped
-        };
+        let body = one_line(&text.into(), 120);
         if let Some((last, at)) = self.toasts.last_mut() {
             if last == &body {
                 *at = Instant::now();
@@ -970,9 +892,7 @@ impl App {
             } else {
                 self.workspace_launch.join(candidate)
             };
-            resolved
-                .canonicalize()
-                .unwrap_or(resolved)
+            resolved.canonicalize().unwrap_or(resolved)
         };
         if !path.is_dir() {
             return Err(format!("Not a folder: {}.", path.display()));
@@ -982,29 +902,59 @@ impl App {
         Ok(path)
     }
 
+    /// Saved conversations, newest first. Parsing every file is too slow to repeat on each
+    /// frame, so the list is cached until `invalidate_sessions` runs.
+    pub fn sessions(&self) -> Vec<history::Listed> {
+        self.session_cache
+            .borrow_mut()
+            .get_or_insert_with(history::list)
+            .clone()
+    }
+
+    pub(crate) fn invalidate_sessions(&self) {
+        self.session_cache.replace(None);
+    }
+
+    pub(super) fn save_conv(&mut self) -> Result<(), String> {
+        self.invalidate_sessions();
+        history::save(&mut self.conv)
+    }
+
+    /// Saves the current conversation only once it holds a user message, so browsing
+    /// never leaves empty "(untitled)" files behind.
+    pub(super) fn save_conv_if_started(&mut self) {
+        if self
+            .conv
+            .messages
+            .iter()
+            .any(|entry| entry.role == history::Role::User)
+        {
+            self.persist_view();
+            let _ = self.save_conv();
+        }
+    }
+
     pub fn open_session_picker(&mut self) {
+        self.invalidate_sessions();
         self.session_picker_open = true;
         self.session_rename = None;
-        let items = history::list();
-        self.session_picker_selected = items
+        self.session_picker_selected = self
+            .sessions()
             .iter()
             .position(|item| item.id == self.conv.id)
-            .map(|i| i + 1)
-            .unwrap_or(0);
+            .map_or(0, |i| i + 1);
         self.update_session_preview();
     }
 
     pub fn update_session_preview(&mut self) {
-        let items = history::list();
-        if self.session_picker_selected == 0 {
-            self.session_picker_preview = None;
-            return;
-        }
-        if let Some(item) = items.get(self.session_picker_selected - 1) {
-            self.session_picker_preview = history::load(&item.path);
-        } else {
-            self.session_picker_preview = None;
-        }
+        self.session_picker_preview =
+            self.session_picker_selected
+                .checked_sub(1)
+                .and_then(|index| {
+                    self.sessions()
+                        .get(index)
+                        .and_then(|item| history::load(&item.path))
+                });
     }
 
     fn settings_patch(&self) -> serde_json::Value {
@@ -1027,14 +977,7 @@ impl App {
     pub(super) fn persist_effort(&mut self) {
         self.conv.effort = self.effort.clone();
         self.save_config();
-        if self
-            .conv
-            .messages
-            .iter()
-            .any(|entry| entry.role == history::Role::User)
-        {
-            let _ = history::save(&mut self.conv);
-        }
+        self.save_conv_if_started();
     }
 
     fn save_config(&mut self) {
@@ -1077,7 +1020,7 @@ impl App {
         let Some(user) = self.pending_user.take() else {
             return;
         };
-        let Some(last) = self.messages.last() else {
+        let Some(last) = self.messages.iter().rev().find(|m| m.kind != Kind::Queued) else {
             return;
         };
         if last.kind != Kind::Assistant || last.body.trim().is_empty() {
@@ -1098,7 +1041,7 @@ impl App {
         assistant.reasoning = reasoning;
         self.conv.messages.push(assistant);
         self.persist_view();
-        if let Err(error) = history::save(&mut self.conv) {
+        if let Err(error) = self.save_conv() {
             self.push(Message::error(error));
         }
     }
@@ -1140,27 +1083,24 @@ impl App {
         let Some(mut conv) = history::load(&item.path) else {
             return false;
         };
-        self.persist_view();
-        let _ = history::save(&mut self.conv);
-        if self.streaming {
-            self.stop();
-        }
+        self.stop();
+        self.save_conv_if_started();
         self.pending_user = None;
         self.messages.clear();
         for entry in &conv.messages {
             match entry.role {
-                history::Role::User => self.messages.push(Message::user(entry.content.clone())),
+                history::Role::User => self.messages.push(Message::user(entry.content.as_str())),
                 history::Role::Assistant => {
-                    let mut assistant = Message::assistant();
-                    assistant.body = entry.content.clone();
+                    let mut assistant = Message::new(Kind::Assistant, entry.content.as_str());
                     assistant.reasoning = entry.reasoning.clone();
-                    assistant.pending = false;
                     self.messages.push(assistant);
                 }
-                _ => {}
+                history::Role::System => {}
             }
         }
-        self.model = conv.model.clone();
+        if !conv.model.is_empty() {
+            self.model = conv.model.clone();
+        }
         if EFFORTS.contains(&conv.effort.as_str()) {
             self.effort = conv.effort.clone();
         } else {
@@ -1174,9 +1114,117 @@ impl App {
         true
     }
 
+    pub(super) fn start_new_conversation(&mut self) {
+        self.stop();
+        self.save_conv_if_started();
+        self.pending_user = None;
+        self.messages.clear();
+        self.scroll = 0;
+        self.stick = true;
+        self.notify_ready = false;
+        self.expanded_messages.clear();
+        self.expanded_code.clear();
+        self.conv = self.new_conversation();
+        self.cache_width = 0;
+    }
+
+    /// Deletes a saved conversation. Deleting the open one also clears the screen,
+    /// otherwise the next save would bring it back.
+    pub(super) fn delete_session(&mut self, item: &history::Listed) -> bool {
+        let current = item.id == self.conv.id;
+        if current {
+            self.stop();
+        }
+        let removed = history::remove(&item.path);
+        self.invalidate_sessions();
+        if removed && current {
+            self.pending_user = None;
+            self.messages.clear();
+            self.expanded_messages.clear();
+            self.expanded_code.clear();
+            self.conv = self.new_conversation();
+            self.cache_width = 0;
+        }
+        removed
+    }
+
+    pub(super) fn toggle_reasoning(&mut self) {
+        self.show_reasoning = !self.show_reasoning;
+        self.save_config();
+        let state = if self.show_reasoning {
+            "visible"
+        } else {
+            "hidden"
+        };
+        self.push(Message::note(format!("Reasoning is {state}.")));
+    }
+
+    pub(super) fn copy_last_response(&mut self, code_only: bool) {
+        let Some(body) = self
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.kind == Kind::Assistant && !m.pending)
+            .map(|m| m.body.clone())
+        else {
+            self.push(Message::error("No response to copy."));
+            return;
+        };
+        let text = if code_only {
+            extract_last_code_block(&body).unwrap_or(body)
+        } else {
+            body
+        };
+        copy_to_clipboard(&text);
+        let len = text.chars().count();
+        self.push(Message::note(format!(
+            "Copied {len} characters to the clipboard."
+        )));
+    }
+
+    pub(super) fn open_palette(&mut self) {
+        self.invalidate_sessions();
+        self.palette_open = true;
+        self.palette_input.clear();
+        self.palette_selected = 0;
+    }
+
+    pub(super) fn open_search(&mut self, query: &str) {
+        self.search_open = true;
+        self.search_query = query.to_string();
+        self.search_hit = None;
+        self.cache_width = 0;
+    }
+
+    pub(super) fn close_search(&mut self) {
+        self.search_open = false;
+        self.search_query.clear();
+        self.search_hit = None;
+        self.cache_width = 0;
+    }
+
+    pub(super) fn open_help(&mut self) {
+        self.help = true;
+        self.help_scroll = 0;
+    }
+
+    /// True while a modal covers the transcript, so clicks must not reach it.
+    pub(super) fn modal_open(&self) -> bool {
+        self.help
+            || self.palette_open
+            || self.setup_open
+            || self.stats_open
+            || self.session_picker_open
+            || self.choice_menu.is_some()
+    }
+
     pub fn drain(&mut self) -> bool {
         let mut any = false;
         while let Ok(delta) = self.rx.try_recv() {
+            self.on_delta(delta);
+            any = true;
+        }
+        while let Some(delta) = self.chat_rx.as_mut().and_then(|rx| rx.try_recv().ok()) {
             self.on_delta(delta);
             any = true;
         }
@@ -1185,13 +1233,9 @@ impl App {
 }
 
 fn clip_note(text: &str) -> String {
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut chars = flat.chars();
-    let clipped: String = chars.by_ref().take(80).collect();
-    if chars.next().is_some() {
-        format!("{clipped}…")
-    } else if clipped.is_empty() {
-        "(vide)".to_string()
+    let clipped = one_line(text, 80);
+    if clipped.is_empty() {
+        "(empty)".to_string()
     } else {
         clipped
     }
@@ -1205,28 +1249,13 @@ impl Drop for App {
         if let Some(job) = self.models_job.take() {
             job.abort();
         }
-        if self
-            .conv
-            .messages
-            .iter()
-            .any(|entry| entry.role == history::Role::User)
-        {
-            self.persist_view();
-            let _ = history::save(&mut self.conv);
-        }
+        self.save_conv_if_started();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn encodes_base64_accurately() {
-        assert_eq!(base64_encode(b"hello world"), "aGVsbG8gd29ybGQ=");
-        assert_eq!(base64_encode(b"Tender"), "VGVuZGVy");
-        assert_eq!(base64_encode(b""), "");
-    }
 
     fn chat_app() -> App {
         let mut app = App::new().expect("app initialization failed");
@@ -1260,13 +1289,22 @@ mod tests {
     #[test]
     fn estimates_costs_accurately() {
         let cost = estimate_cost("qwen/qwen3.8-27b", 1_000_000, 1_000_000, 0);
-        assert!((cost - 2.975).abs() < 1e-9);
+        assert!((cost - 0.595).abs() < 1e-9);
 
         let cached = estimate_cost("qwen/qwen3.8-27b", 1_000_000, 0, 1_000_000);
-        assert!((cached - 0.085).abs() < 1e-9);
+        assert!((cached - 0.017).abs() < 1e-9);
 
         let partial = estimate_cost("qwen/qwen3.8-27b", 1_000_000, 0, 200_000);
-        assert!((partial - 0.357).abs() < 1e-9);
+        assert!((partial - 0.0714).abs() < 1e-9);
+
+        let nemotron = estimate_cost("nvidia/nemotron-3.5-super-vl", 1_000_000, 1_000_000, 0);
+        assert!((nemotron - 0.60).abs() < 1e-9);
+        let nemotron_cache = estimate_cost("nvidia/nemotron-3.5-super-vl", 1_000_000, 0, 1_000_000);
+        assert!((nemotron_cache - 0.015).abs() < 1e-9);
+        assert_eq!(
+            estimate_cost("nvidia/nemotron-3.5-super-vl:free", 1_000_000, 1_000_000, 0),
+            0.0
+        );
     }
 
     #[test]
@@ -1523,7 +1561,7 @@ mod tests {
     #[test]
     fn up_recalls_the_last_prompt_without_removing_messages() {
         let mut app = chat_app();
-        app.messages.push(Message::user("first question".into()));
+        app.messages.push(Message::user("first question"));
         app.messages.push(Message::assistant());
         app.messages.last_mut().unwrap().pending = false;
         app.messages.last_mut().unwrap().body = "an answer".into();
@@ -1547,7 +1585,7 @@ mod tests {
     #[test]
     fn regenerate_keeps_the_user_message() {
         let mut app = chat_app();
-        app.messages.push(Message::user("first question".into()));
+        app.messages.push(Message::user("first question"));
         app.messages.push(Message::assistant());
         app.messages.last_mut().unwrap().pending = false;
         app.messages.last_mut().unwrap().body = "an answer".into();
@@ -1981,10 +2019,7 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
         assert!(!app.streaming);
-        assert!(app
-            .toast_text()
-            .unwrap_or("")
-            .contains("stopped"));
+        assert!(app.toast_text().unwrap_or("").contains("stopped"));
     }
 
     #[test]
@@ -2085,10 +2120,7 @@ mod tests {
 
     #[test]
     fn completing_an_at_mention_keeps_the_surrounding_text() {
-        let folder = std::env::temp_dir().join(format!(
-            "tender-ws-{}-mention",
-            std::process::id()
-        ));
+        let folder = std::env::temp_dir().join(format!("tender-ws-{}-mention", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("unique_tender_note.txt"), "hello").unwrap();
@@ -2204,5 +2236,75 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
         assert!(!app.expanded_messages.contains(&0));
+    }
+
+    #[test]
+    fn records_the_answer_even_when_a_message_is_queued_after_it() {
+        let mut app = chat_app();
+        app.messages.push(Message::user("first"));
+        let mut answer = Message::assistant();
+        answer.body = "reply".to_string();
+        app.messages.push(answer);
+        app.messages.push(Message::queued("second"));
+        app.pending_user = Some("first".to_string());
+        app.record(false);
+        let last = app.conv.messages.last().expect("recorded entry");
+        assert_eq!(last.role, history::Role::Assistant);
+        assert_eq!(last.content, "reply");
+    }
+
+    #[test]
+    fn stopping_drops_the_stream_channel() {
+        let mut app = chat_app();
+        let (tx, rx) = unbounded_channel();
+        app.chat_rx = Some(rx);
+        app.streaming = true;
+        app.messages.push(Message::assistant());
+        app.stop();
+        assert!(tx.send(Delta::Content("late".to_string())).is_err());
+        app.drain();
+        assert!(app.messages.iter().all(|m| !m.body.contains("late")));
+    }
+
+    #[test]
+    fn deleting_the_open_session_clears_the_screen() {
+        let mut app = chat_app();
+        app.messages.push(Message::user("hello"));
+        app.conv.messages.push(history::Entry::user("hello"));
+        app.save_conv().expect("saved");
+        let item = app
+            .sessions()
+            .into_iter()
+            .find(|item| item.id == app.conv.id)
+            .expect("listed");
+        let old_id = app.conv.id.clone();
+        assert!(app.delete_session(&item));
+        assert!(app.messages.is_empty());
+        assert_ne!(app.conv.id, old_id);
+        assert!(app.sessions().iter().all(|item| item.id != old_id));
+    }
+
+    #[test]
+    fn paste_goes_to_the_focused_field() {
+        let mut app = chat_app();
+        app.open_palette();
+        app.handle(Event::Paste("theme\nnord".to_string()));
+        assert_eq!(app.palette_input, "theme nord");
+        assert!(app.input.is_empty());
+    }
+
+    #[test]
+    fn opening_a_session_from_a_blank_chat_leaves_no_empty_file() {
+        let mut app = chat_app();
+        let blank_id = app.conv.id.clone();
+        let mut other = app.new_conversation();
+        other.messages.push(history::Entry::user("kept"));
+        history::save(&mut other).expect("saved");
+        let item = history::list()
+            .into_iter()
+            .find(|item| item.id == other.id)
+            .expect("listed");
+        assert!(app.load_listed(&item));
+        assert!(history::list().iter().all(|item| item.id != blank_id));
     }
 }

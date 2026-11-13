@@ -16,29 +16,10 @@ impl App {
         let name = parts.next().unwrap_or("").to_lowercase();
         let arg = parts.next().unwrap_or("").trim();
         match name.as_str() {
-            "/help" | "/aide" => {
-                self.help = true;
-                self.help_scroll = 0;
-            }
+            "/help" | "/aide" => self.open_help(),
             "/quit" | "/q" | "/exit" => self.quit(),
             "/clear" | "/new" | "/nouveau" => {
-                self.stop();
-                self.persist_view();
-                if self
-                    .conv
-                    .messages
-                    .iter()
-                    .any(|entry| entry.role == history::Role::User)
-                {
-                    let _ = history::save(&mut self.conv);
-                }
-                self.messages.clear();
-                self.scroll = 0;
-                self.stick = true;
-                self.notify_ready = false;
-                self.expanded_messages.clear();
-                self.expanded_code.clear();
-                self.conv = self.new_conversation();
+                self.start_new_conversation();
                 self.push(Message::note(
                     "Started a new conversation. The previous one is still in history.",
                 ));
@@ -47,7 +28,7 @@ impl App {
                 self.open_session_picker();
             }
             "/open" | "/ouvrir" => {
-                let items = history::list();
+                let items = self.sessions();
                 let Some(index) = pick_index(arg, items.len()) else {
                     self.push(Message::error(
                         "Invalid number. Use /sessions to list conversations.",
@@ -69,22 +50,15 @@ impl App {
                 }
             }
             "/delete" | "/supprimer" | "/suppr" | "/del" => {
-                let items = history::list();
+                let items = self.sessions();
                 let Some(index) = pick_index(arg, items.len()) else {
                     self.push(Message::error(
                         "Invalid number. Use /sessions to list conversations.",
                     ));
                     return;
                 };
-                let current = items[index].id == self.conv.id;
-                if current && self.streaming {
-                    self.stop();
-                }
-                if history::remove(&items[index].path) {
+                if self.delete_session(&items[index]) {
                     self.push(Message::note(format!("Deleted: {}.", items[index].title)));
-                    if current {
-                        self.conv = self.new_conversation();
-                    }
                 } else {
                     self.push(Message::error("Could not delete the conversation."));
                 }
@@ -93,7 +67,7 @@ impl App {
                 let picked = if arg.is_empty() {
                     self.conv.clone()
                 } else {
-                    let items = history::list();
+                    let items = self.sessions();
                     let Some(index) = pick_index(arg, items.len()) else {
                         self.push(Message::error(
                             "Invalid number. Use /sessions to list conversations.",
@@ -119,43 +93,22 @@ impl App {
             "/system" => {
                 if arg.is_empty() {
                     let current = self.conv.system_prompt();
-                    self.push(Message::note(format!(
-                        "Current system prompt:
-{current}"
-                    )));
-                } else if arg == "reset" {
-                    self.conv.set_system_prompt(SYSTEM);
-                    self.default_system_prompt = SYSTEM.to_string();
-                    self.save_config();
-                    if let Err(err) = history::save(&mut self.conv) {
-                        self.push(Message::error(err));
-                    } else {
-                        self.push(Message::note("System prompt reset to the default."));
-                    }
-                } else {
-                    self.conv.set_system_prompt(arg);
-                    self.default_system_prompt = arg.to_string();
-                    self.save_config();
-                    if let Err(err) = history::save(&mut self.conv) {
-                        self.push(Message::error(err));
-                    } else {
-                        self.push(Message::note(format!(
-                            "System prompt updated:
-{arg}"
-                        )));
-                    }
+                    self.push(Message::note(format!("Current system prompt:\n{current}")));
+                    return;
                 }
-            }
-            "/reasoning" | "/think" | "/pensee" => {
-                self.show_reasoning = !self.show_reasoning;
+                let reset = arg == "reset";
+                let prompt = if reset { SYSTEM } else { arg };
+                self.conv.set_system_prompt(prompt);
+                self.default_system_prompt = prompt.to_string();
                 self.save_config();
-                let state = if self.show_reasoning {
-                    "visible"
+                self.save_conv_if_started();
+                self.push(Message::note(if reset {
+                    "System prompt reset to the default.".to_string()
                 } else {
-                    "hidden"
-                };
-                self.push(Message::note(format!("Reasoning is {state}.")));
+                    format!("System prompt updated:\n{arg}")
+                }));
             }
+            "/reasoning" | "/think" | "/pensee" => self.toggle_reasoning(),
             "/effort" => {
                 if arg.is_empty() {
                     self.open_choice_menu(ChoiceMenu::Effort);
@@ -189,9 +142,7 @@ impl App {
                     return;
                 }
                 if !self.models.is_empty() && !self.models.iter().any(|id| id == arg) {
-                    self.push(Message::error(
-                        "Unknown model. Use /model to choose one.",
-                    ));
+                    self.push(Message::error("Unknown model. Use /model to choose one."));
                     return;
                 }
                 self.model = arg.to_string();
@@ -220,78 +171,35 @@ impl App {
             "/setup" | "/config" | "/endpoint" => {
                 self.open_setup();
             }
-            "/palette" => {
-                self.palette_open = true;
-                self.palette_input.clear();
-                self.palette_selected = 0;
-            }
-            "/search" | "/recherche" | "/cherche" => {
-                self.search_open = true;
-                self.search_query = arg.to_string();
-                self.cache_width = 0;
-            }
-            "/regen" | "/retry" | "/regenerate" => {
-                self.regenerate();
-            }
+            "/palette" => self.open_palette(),
+            "/search" | "/recherche" | "/cherche" => self.open_search(arg),
+            "/regen" | "/retry" | "/regenerate" => self.regenerate(),
             "/undo" | "/rewind" => {
-                if self.streaming {
-                    self.stop();
-                }
-                let mut last_user_text = None;
-                while let Some(msg) = self.messages.pop() {
-                    if msg.kind == Kind::Assistant {
-                        continue;
-                    }
-                    if msg.kind == Kind::User {
-                        let clean = if let Some(idx) = msg.body.find(" [joint: ") {
-                            msg.body[..idx].to_string()
-                        } else {
-                            msg.body
-                        };
-                        last_user_text = Some(clean);
-                        break;
-                    }
-                }
-                if let Some(user_text) = last_user_text {
-                    while let Some(entry) = self.conv.messages.pop() {
-                        if entry.role == history::Role::User {
-                            break;
-                        }
-                    }
-                    let _ = history::save(&mut self.conv);
-                    self.input = user_text;
-                    self.cursor = self.input.chars().count();
-                    self.cache_width = 0;
-                    self.stick = true;
-                    self.push(Message::note(
-                        "Last turn undone. The prompt was restored to the input.",
-                    ));
-                } else {
+                self.stop();
+                let Some(pos) = self.messages.iter().rposition(|msg| msg.kind == Kind::User) else {
                     self.push(Message::error("There is no message to undo."));
-                }
-            }
-            "/copy" | "/copier" => {
-                let copy_code = arg == "code";
-                let last_assistant = self
+                    return;
+                };
+                let user_text = self.messages[pos].body.clone();
+                self.messages.truncate(pos);
+                if let Some(pos) = self
+                    .conv
                     .messages
                     .iter()
-                    .rev()
-                    .find(|m| m.kind == Kind::Assistant && !m.pending);
-                if let Some(msg) = last_assistant {
-                    let to_copy = if copy_code {
-                        extract_last_code_block(&msg.body).unwrap_or_else(|| msg.body.clone())
-                    } else {
-                        msg.body.clone()
-                    };
-                    copy_to_clipboard(&to_copy);
-                    let len = to_copy.chars().count();
-                    self.push(Message::note(format!(
-                        "Copied {len} characters to the clipboard."
-                    )));
-                } else {
-                    self.push(Message::error("No assistant response to copy."));
+                    .rposition(|entry| entry.role == history::Role::User)
+                {
+                    self.conv.messages.truncate(pos);
+                    let _ = self.save_conv();
                 }
+                self.input = user_text;
+                self.cursor = self.input.chars().count();
+                self.cache_width = 0;
+                self.stick = true;
+                self.push(Message::note(
+                    "Last turn undone. The prompt was restored to the input.",
+                ));
             }
+            "/copy" | "/copier" => self.copy_last_response(arg == "code"),
             "/cost" | "/stats" => {
                 self.stats_open = true;
             }
@@ -320,6 +228,7 @@ impl App {
                 };
                 forked.title = format!("{base} (branch)");
                 forked.title_custom = true;
+                self.invalidate_sessions();
                 if let Err(e) = history::save(&mut forked) {
                     self.push(Message::error(e));
                 } else {
@@ -339,7 +248,7 @@ impl App {
                 } else {
                     self.conv.title = arg.to_string();
                     self.conv.title_custom = true;
-                    let _ = history::save(&mut self.conv);
+                    let _ = self.save_conv();
                     self.push(Message::note(format!("Title updated to “{arg}”.")));
                 }
             }

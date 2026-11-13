@@ -11,6 +11,7 @@ use ratatui::backend::TestBackend;
 use ratatui::style::Color;
 use ratatui::style::Modifier;
 use ratatui::Terminal;
+use serde_json::{json, Value};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
@@ -20,6 +21,21 @@ use crate::ui;
 const COLS: u16 = 104;
 const ROWS: u16 = 36;
 
+type Scene = fn() -> Result<App, String>;
+
+const SCENES: [(&str, Scene); 10] = [
+    ("01-welcome", scene_welcome),
+    ("02-conversation", scene_chat),
+    ("03-generation", scene_streaming),
+    ("04-commands", scene_commands),
+    ("05-help", scene_help),
+    ("06-palette", scene_palette),
+    ("07-stats", scene_stats),
+    ("08-engine", scene_chat),
+    ("09-monad", scene_monad),
+    ("10-setup", scene_setup),
+];
+
 pub fn export() -> i32 {
     ui::freeze_anim(Some((true, 2)));
     let root = PathBuf::from("shots");
@@ -28,47 +44,22 @@ pub fn export() -> i32 {
         eprintln!("Could not create {}: {err}", json_dir.display());
         return 1;
     }
-    let scenes: [(&str, fn() -> Result<App, String>); 10] = [
-        ("01-welcome", scene_welcome),
-        ("02-conversation", scene_chat),
-        ("03-generation", scene_streaming),
-        ("04-commands", scene_commands),
-        ("05-help", scene_help),
-        ("06-palette", scene_palette),
-        ("07-stats", scene_stats),
-        ("08-engine", scene_engine),
-        ("09-monad", scene_monad),
-        ("10-setup", scene_setup),
-    ];
     let mut failed = false;
-    for (name, scene) in scenes {
-        let app = match scene() {
-            Ok(app) => app,
-            Err(err) => {
-                eprintln!("{name} : {err}");
-                failed = true;
-                continue;
-            }
-        };
+    for (name, scene) in SCENES {
         let json_path = json_dir.join(format!("{name}.json"));
         let png_path = root.join(format!("{name}.png"));
-        if let Err(err) = write_scene(app, &json_path) {
-            eprintln!("{name} : {err}");
-            failed = true;
-            continue;
+        let result = scene()
+            .and_then(|app| write_scene(app, &json_path))
+            .and_then(|()| render_png(&json_path, &png_path));
+        match result {
+            Ok(()) => println!("{}", png_path.display()),
+            Err(err) => {
+                eprintln!("{name}: {err}");
+                failed = true;
+            }
         }
-        if let Err(err) = render_png(&json_path, &png_path) {
-            eprintln!("{name} : {err}");
-            failed = true;
-            continue;
-        }
-        println!("{}", png_path.display());
     }
-    if failed {
-        1
-    } else {
-        0
-    }
+    i32::from(failed)
 }
 
 pub fn preview(scene: &str) -> i32 {
@@ -148,12 +139,6 @@ fn scene_chat() -> Result<App, String> {
     Ok(app)
 }
 
-fn scene_engine() -> Result<App, String> {
-    let mut app = scene_chat()?;
-    app.theme_id = ThemeId::Engine;
-    Ok(app)
-}
-
 fn scene_monad() -> Result<App, String> {
     let mut app = scene_chat()?;
     app.theme_id = ThemeId::Monad;
@@ -228,48 +213,33 @@ fn write_scene(mut app: App, path: &std::path::Path) -> Result<(), String> {
         .draw(|frame| ui::draw(frame, &mut app))
         .map_err(|err| format!("Could not render: {err}"))?;
     let buffer = terminal.backend().buffer();
-    let mut json = String::new();
-    json.push_str(&format!("{{\"w\":{COLS},\"h\":{ROWS},\"rows\":["));
-    for y in 0..ROWS {
-        if y > 0 {
-            json.push(',');
-        }
-        json.push('[');
-        let mut skip = 0usize;
-        for x in 0..COLS {
-            if x > 0 {
-                json.push(',');
-            }
-            let cell = &buffer[(x, y)];
-            let symbol = if skip > 0 {
-                skip -= 1;
-                ""
-            } else {
-                let symbol = cell.symbol();
-                let width = UnicodeWidthStr::width(symbol);
-                skip = width.saturating_sub(1);
-                symbol
-            };
-            let bold = cell.modifier.contains(Modifier::BOLD);
-            json.push_str(&format!(
-                "{{\"t\":\"{}\",\"f\":{},\"b\":{},\"bold\":{}}}",
-                json_escape(symbol),
-                rgb_json(cell.fg),
-                rgb_json(cell.bg),
-                if bold { "true" } else { "false" }
-            ));
-        }
-        json.push(']');
-    }
-    json.push_str("]}");
-    let mut bytes = vec![0xEF, 0xBB, 0xBF];
-    bytes.extend(json.into_bytes());
-    fs::write(path, bytes).map_err(|err| format!("Could not write: {err}"))
-}
-
-fn rgb_json(color: Color) -> String {
-    let [r, g, b] = to_rgb(color);
-    format!("[{r},{g},{b}]")
+    let rows: Vec<Value> = (0..ROWS)
+        .map(|y| {
+            let mut skip = 0usize;
+            let cells: Vec<Value> = (0..COLS)
+                .map(|x| {
+                    let cell = &buffer[(x, y)];
+                    let symbol = if skip > 0 {
+                        skip -= 1;
+                        String::new()
+                    } else {
+                        let symbol = cell.symbol();
+                        skip = UnicodeWidthStr::width(symbol).saturating_sub(1);
+                        symbol.replace(|c: char| c.is_control(), " ")
+                    };
+                    json!({
+                        "t": symbol,
+                        "f": to_rgb(cell.fg),
+                        "b": to_rgb(cell.bg),
+                        "bold": cell.modifier.contains(Modifier::BOLD),
+                    })
+                })
+                .collect();
+            Value::Array(cells)
+        })
+        .collect();
+    let json = json!({ "w": COLS, "h": ROWS, "rows": rows });
+    fs::write(path, json.to_string()).map_err(|err| format!("Could not write: {err}"))
 }
 
 fn to_rgb(color: Color) -> [u8; 3] {
@@ -327,20 +297,6 @@ fn ansi256(index: u8) -> [u8; 3] {
     }
     let gray = 8 + 10 * (index - 232);
     [gray, gray, gray]
-}
-
-fn json_escape(text: &str) -> String {
-    let mut out = String::new();
-    for ch in text.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            c if c.is_control() => out.push(' '),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 fn render_png(json: &std::path::Path, png: &std::path::Path) -> Result<(), String> {

@@ -14,12 +14,17 @@ use super::*;
 pub(super) const CODE_COPY_ICON: &str = "⧉";
 pub(super) const CODE_COPY_DONE: &str = "✓";
 
+/// Header line index and source of each rendered code block.
+pub(super) type CodeBlocks = Vec<(usize, String)>;
+/// Line index, start column, end column and target of each rendered link.
+pub(super) type LinkHits = Vec<(usize, u16, u16, String)>;
+
 fn push_inline_line(
     lines: &mut Vec<Line<'static>>,
     prefix: Vec<Span<'static>>,
     text: &str,
     color: Color,
-    links: &mut Vec<(usize, u16, u16, String)>,
+    links: &mut LinkHits,
 ) {
     let prefix_w = prefix
         .iter()
@@ -33,6 +38,39 @@ fn push_inline_line(
         links.push((idx, (prefix_w + start) as u16, (prefix_w + end) as u16, url));
     }
     lines.push(Line::from(spans));
+}
+
+fn push_math(lines: &mut Vec<Line<'static>>, formula: &str, width: usize) {
+    let style = Style::default()
+        .fg(paint().yellow)
+        .add_modifier(Modifier::BOLD);
+    let cleaned = clean_latex_math(formula.trim());
+    for row in text::wrap_words(&cleaned, width.saturating_sub(6).max(10)) {
+        lines.push(Line::from(vec![
+            Span::raw("    "),
+            Span::styled(row, style),
+        ]));
+    }
+}
+
+fn push_code_footer(lines: &mut Vec<Line<'static>>, width: usize) {
+    let bar_len = (width + 2).saturating_sub(4).max(4);
+    lines.push(Line::from(Span::styled(
+        format!("  └{}┘", "─".repeat(bar_len)),
+        Style::default().fg(paint().blue),
+    )));
+}
+
+fn parse_task(line: &str) -> Option<(bool, &str)> {
+    let rest = line
+        .strip_prefix("- ")
+        .or_else(|| line.strip_prefix("* "))?;
+    if let Some(rest) = rest.strip_prefix("[ ] ") {
+        return Some((false, rest));
+    }
+    rest.strip_prefix("[x] ")
+        .or_else(|| rest.strip_prefix("[X] "))
+        .map(|rest| (true, rest))
 }
 
 pub(super) const FOLD_CODE_LINES: usize = 12;
@@ -69,7 +107,7 @@ pub(super) fn push_markdown(
     body: &str,
     width: usize,
     color: Color,
-) -> (Vec<(usize, String)>, Vec<(usize, u16, u16, String)>) {
+) -> (CodeBlocks, LinkHits) {
     push_markdown_folded(lines, body, width, color, &[])
 }
 
@@ -79,7 +117,7 @@ pub(super) fn push_markdown_folded(
     width: usize,
     color: Color,
     folded_fences: &[usize],
-) -> (Vec<(usize, String)>, Vec<(usize, u16, u16, String)>) {
+) -> (CodeBlocks, LinkHits) {
     let mut in_code = false;
     let mut code_lang = String::new();
     let mut code_line_num = 1usize;
@@ -95,7 +133,7 @@ pub(super) fn push_markdown_folded(
         let raw = raw_lines[i];
         let trimmed = raw.trim_start();
 
-        // 1. Fenced code blocks (```)
+        // Fenced code blocks (```)
         if trimmed.starts_with("```") {
             if !in_code {
                 code_lang = trimmed
@@ -131,16 +169,9 @@ pub(super) fn push_markdown_folded(
                 }
                 in_code = true;
             } else {
-                let bar_len = (width + 2).saturating_sub(4).max(4);
-                lines.push(Line::from(Span::styled(
-                    format!("  └{}┘", "─".repeat(bar_len)),
-                    Style::default().fg(paint().blue),
-                )));
+                push_code_footer(lines, width);
                 code_blocks.push((code_header, code_body.join("\n")));
                 in_code = false;
-                code_lang.clear();
-                code_body.clear();
-                code_line_num = 1;
                 fence_idx += 1;
             }
             i += 1;
@@ -155,102 +186,39 @@ pub(super) fn push_markdown_folded(
             continue;
         }
 
-        // 2. Block math expressions ($$...$$ or \[...\])
-        if trimmed.starts_with("$$") || trimmed.starts_with("\\[") {
-            if trimmed.starts_with("$$") && trimmed.len() > 2 && trimmed[2..].contains("$$") {
-                let inside = trimmed[2..].trim_end();
-                let formula = if let Some(stripped) = inside.strip_suffix("$$") {
-                    stripped.trim()
-                } else {
-                    inside.trim()
-                };
-                let cleaned = clean_latex_math(formula);
-                for row in text::wrap_words(&cleaned, width.saturating_sub(6).max(10)) {
-                    lines.push(Line::from(vec![
-                        Span::styled("    ", Style::default()),
-                        Span::styled(
-                            row,
-                            Style::default()
-                                .fg(paint().yellow)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                    ]));
-                }
+        // Block math expressions ($$...$$ or \[...\])
+        let math_open = trimmed
+            .strip_prefix("$$")
+            .map(|rest| (rest, "$$"))
+            .or_else(|| trimmed.strip_prefix("\\[").map(|rest| (rest, "\\]")));
+        if let Some((rest, end_marker)) = math_open {
+            if let Some(end) = rest.find(end_marker) {
+                push_math(lines, &rest[..end], width);
                 i += 1;
-                continue;
-            } else if trimmed.starts_with("\\[") && trimmed.ends_with("\\]") && trimmed.len() >= 4 {
-                let inside = &trimmed[2..trimmed.len() - 2];
-                let cleaned = clean_latex_math(inside.trim());
-                for row in text::wrap_words(&cleaned, width.saturating_sub(6).max(10)) {
-                    lines.push(Line::from(vec![
-                        Span::styled("    ", Style::default()),
-                        Span::styled(
-                            row,
-                            Style::default()
-                                .fg(paint().yellow)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                    ]));
-                }
-                i += 1;
-                continue;
-            } else {
-                let end_marker = if trimmed.starts_with("$$") {
-                    "$$"
-                } else {
-                    "\\]"
-                };
-                let mut math_lines = Vec::new();
-                let first_content = if trimmed.starts_with("$$") {
-                    trimmed[2..].trim()
-                } else {
-                    trimmed.strip_prefix("\\[").unwrap_or("").trim()
-                };
-                if !first_content.is_empty() {
-                    math_lines.push(first_content.to_string());
-                }
-                i += 1;
-                while i < raw_lines.len() {
-                    let line_raw = raw_lines[i];
-                    let line_trim = line_raw.trim();
-                    if line_trim.ends_with(end_marker) || line_trim == end_marker {
-                        let end_content = if line_trim == end_marker {
-                            ""
-                        } else {
-                            line_trim.strip_suffix(end_marker).unwrap_or("").trim()
-                        };
-                        if !end_content.is_empty() {
-                            math_lines.push(end_content.to_string());
-                        }
-                        i += 1;
-                        break;
-                    } else {
-                        math_lines.push(line_raw.trim().to_string());
-                        i += 1;
-                    }
-                }
-                for m_line in math_lines {
-                    if m_line.is_empty() {
-                        continue;
-                    }
-                    let cleaned = clean_latex_math(&m_line);
-                    for row in text::wrap_words(&cleaned, width.saturating_sub(6).max(10)) {
-                        lines.push(Line::from(vec![
-                            Span::styled("    ", Style::default()),
-                            Span::styled(
-                                row,
-                                Style::default()
-                                    .fg(paint().yellow)
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                        ]));
-                    }
-                }
                 continue;
             }
+            if !rest.trim().is_empty() {
+                push_math(lines, rest, width);
+            }
+            i += 1;
+            while i < raw_lines.len() {
+                let line = raw_lines[i].trim();
+                i += 1;
+                let (formula, closed) = match line.strip_suffix(end_marker) {
+                    Some(formula) => (formula, true),
+                    None => (line, false),
+                };
+                if !formula.trim().is_empty() {
+                    push_math(lines, formula, width);
+                }
+                if closed {
+                    break;
+                }
+            }
+            continue;
         }
 
-        // 3. Markdown tables (| col 1 | col 2 |)
+        // Markdown tables (| col 1 | col 2 |)
         if is_table_row(raw) {
             let mut table_rows: Vec<Vec<String>> = Vec::new();
             while i < raw_lines.len() && is_table_row(raw_lines[i]) {
@@ -267,42 +235,18 @@ pub(super) fn push_markdown_folded(
             continue;
         }
 
-        // 3. Headings (# H1 through ###### H6)
+        // Headings (# H1 through ###### H6)
         let hashes = trimmed.chars().take_while(|ch| *ch == '#').count();
         if (1..=6).contains(&hashes) && trimmed.chars().nth(hashes) == Some(' ') {
             let heading_text = trimmed[hashes..].trim_start();
-            let (icon, style) = match hashes {
-                1 => (
-                    "  ◈ ",
-                    Style::default()
-                        .fg(paint().cyan)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                2 => (
-                    "  ◆ ",
-                    Style::default()
-                        .fg(paint().cyan)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                3 => (
-                    "  ▶ ",
-                    Style::default()
-                        .fg(paint().blue)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                4 => (
-                    "  ▷ ",
-                    Style::default()
-                        .fg(paint().yellow)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                _ => (
-                    "  · ",
-                    Style::default()
-                        .fg(paint().purple)
-                        .add_modifier(Modifier::BOLD),
-                ),
+            let (icon, color) = match hashes {
+                1 => ("  ◈ ", paint().cyan),
+                2 => ("  ◆ ", paint().cyan),
+                3 => ("  ▶ ", paint().blue),
+                4 => ("  ▷ ", paint().yellow),
+                _ => ("  · ", paint().purple),
             };
+            let style = Style::default().fg(color).add_modifier(Modifier::BOLD);
             for (idx, row) in text::wrap_words(heading_text, width.saturating_sub(4))
                 .iter()
                 .enumerate()
@@ -326,13 +270,12 @@ pub(super) fn push_markdown_folded(
             continue;
         }
 
-        // 4. Horizontal rules / separators (---, ***, ___)
+        // Horizontal rules / separators (---, ***, ___)
         let trim_full = raw.trim();
         if trim_full.len() >= 3
-            && (trim_full == "---"
-                || trim_full == "***"
-                || trim_full == "___"
-                || trim_full.chars().all(|c| c == '-'))
+            && ['-', '*', '_']
+                .iter()
+                .any(|&mark| trim_full.chars().all(|c| c == mark))
         {
             let hr_len = width.saturating_sub(4).max(8);
             lines.push(Line::from(Span::styled(
@@ -343,7 +286,7 @@ pub(super) fn push_markdown_folded(
             continue;
         }
 
-        // 5. Block quotes (> quote)
+        // Block quotes (> quote)
         if let Some(quote) = trimmed.strip_prefix("> ") {
             for row in text::wrap_words(quote, width.saturating_sub(4)) {
                 push_inline_line(
@@ -358,46 +301,26 @@ pub(super) fn push_markdown_folded(
             continue;
         }
 
-        // 6. Checkboxes / task lists (- [ ] or - [x])
-        if let Some(rest) = trimmed
-            .strip_prefix("- [ ] ")
-            .or_else(|| trimmed.strip_prefix("* [ ] "))
-        {
+        // Checkboxes / task lists (- [ ] or - [x])
+        if let Some((checked, rest)) = parse_task(trimmed) {
+            let (icon, style) = if checked {
+                (
+                    "  ☑ ",
+                    Style::default()
+                        .fg(paint().green)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                ("  ☐ ", Style::default().fg(paint().muted))
+            };
             for (idx, row) in text::wrap_words(rest, width.saturating_sub(4))
                 .iter()
                 .enumerate()
             {
-                let prefix = if idx == 0 { "  ☐ " } else { "    " };
+                let prefix = if idx == 0 { icon } else { "    " };
                 push_inline_line(
                     lines,
-                    vec![Span::styled(prefix, Style::default().fg(paint().muted))],
-                    row,
-                    color,
-                    &mut links,
-                );
-            }
-            i += 1;
-            continue;
-        }
-        if let Some(rest) = trimmed
-            .strip_prefix("- [x] ")
-            .or_else(|| trimmed.strip_prefix("- [X] "))
-            .or_else(|| trimmed.strip_prefix("* [x] "))
-            .or_else(|| trimmed.strip_prefix("* [X] "))
-        {
-            for (idx, row) in text::wrap_words(rest, width.saturating_sub(4))
-                .iter()
-                .enumerate()
-            {
-                let prefix = if idx == 0 { "  ☑ " } else { "    " };
-                push_inline_line(
-                    lines,
-                    vec![Span::styled(
-                        prefix,
-                        Style::default()
-                            .fg(paint().green)
-                            .add_modifier(Modifier::BOLD),
-                    )],
+                    vec![Span::styled(prefix, style)],
                     row,
                     color,
                     &mut links,
@@ -407,7 +330,7 @@ pub(super) fn push_markdown_folded(
             continue;
         }
 
-        // 7. Ordered lists (1. , 2. )
+        // Ordered lists (1. , 2. )
         if let Some((num_dot, rest)) = parse_ordered_list(trimmed) {
             let pfx_str = format!("  {num_dot} ");
             let pfx_w = display_width(&pfx_str);
@@ -431,7 +354,7 @@ pub(super) fn push_markdown_folded(
             continue;
         }
 
-        // 8. Unordered lists (- , * , + )
+        // Unordered lists (- , * , + )
         if let Some(rest) = trimmed
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
@@ -457,7 +380,7 @@ pub(super) fn push_markdown_folded(
             continue;
         }
 
-        // 9. Standard paragraph
+        // Standard paragraph
         if trimmed.is_empty() {
             lines.push(Line::from(""));
         } else {
@@ -475,11 +398,7 @@ pub(super) fn push_markdown_folded(
     }
 
     if in_code {
-        let bar_len = (width + 2).saturating_sub(4).max(4);
-        lines.push(Line::from(Span::styled(
-            format!("  └{}┘", "─".repeat(bar_len)),
-            Style::default().fg(paint().blue),
-        )));
+        push_code_footer(lines, width);
         code_blocks.push((code_header, code_body.join("\n")));
     }
     (code_blocks, links)
@@ -561,7 +480,15 @@ pub(super) fn parse_ordered_list(s: &str) -> Option<(&str, &str)> {
 
 pub(super) fn is_table_row(line: &str) -> bool {
     let t = line.trim();
-    t.starts_with('|') && t.ends_with('|') && t.contains('|') && t.len() >= 3
+    t.len() >= 3 && t.starts_with('|') && t.ends_with('|')
+}
+
+fn table_border(widths: &[usize], left: char, join: char, right: char) -> Line<'static> {
+    let segments: Vec<String> = widths.iter().map(|w| "─".repeat(w + 2)).collect();
+    Line::from(Span::styled(
+        format!("  {left}{}{right}", segments.join(&join.to_string())),
+        Style::default().fg(paint().blue),
+    ))
 }
 
 pub(super) fn is_table_separator(row: &[String]) -> bool {
@@ -603,33 +530,11 @@ fn render_table(lines: &mut Vec<Line<'static>>, table_rows: &[Vec<String>], widt
         }
     }
 
-    let mut top = "  ┌".to_string();
-    for (i, w) in col_widths.iter().enumerate() {
-        top.push_str(&"─".repeat(*w + 2));
-        if i + 1 < col_count {
-            top.push('┬');
-        }
-    }
-    top.push('┐');
-    lines.push(Line::from(Span::styled(
-        top,
-        Style::default().fg(paint().blue),
-    )));
+    lines.push(table_border(&col_widths, '┌', '┬', '┐'));
 
     for (row_idx, row) in table_rows.iter().enumerate() {
         if has_sep && row_idx == 1 {
-            let mut mid = "  ├".to_string();
-            for (i, w) in col_widths.iter().enumerate() {
-                mid.push_str(&"─".repeat(*w + 2));
-                if i + 1 < col_count {
-                    mid.push('┼');
-                }
-            }
-            mid.push('┤');
-            lines.push(Line::from(Span::styled(
-                mid,
-                Style::default().fg(paint().blue),
-            )));
+            lines.push(table_border(&col_widths, '├', '┼', '┤'));
             continue;
         }
 
@@ -662,18 +567,7 @@ fn render_table(lines: &mut Vec<Line<'static>>, table_rows: &[Vec<String>], widt
         lines.push(Line::from(row_spans));
     }
 
-    let mut bot = "  └".to_string();
-    for (i, w) in col_widths.iter().enumerate() {
-        bot.push_str(&"─".repeat(*w + 2));
-        if i + 1 < col_count {
-            bot.push('┴');
-        }
-    }
-    bot.push('┘');
-    lines.push(Line::from(Span::styled(
-        bot,
-        Style::default().fg(paint().blue),
-    )));
+    lines.push(table_border(&col_widths, '└', '┴', '┘'));
 }
 
 pub(super) fn apply_search_highlight(spans: Vec<Span<'static>>, query: &str) -> Vec<Span<'static>> {

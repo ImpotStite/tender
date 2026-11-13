@@ -62,9 +62,7 @@ impl ThemeId {
 }
 
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
 pub struct Theme {
-    pub id: ThemeId,
     pub bg: Color,
     pub surface: Color,
     pub surface_hi: Color,
@@ -83,7 +81,6 @@ impl Theme {
     pub fn get(id: ThemeId) -> Self {
         match id {
             ThemeId::TokyoNight => Self {
-                id,
                 bg: Color::Rgb(26, 27, 38),
                 surface: Color::Rgb(36, 40, 59),
                 surface_hi: Color::Rgb(47, 53, 78),
@@ -98,7 +95,6 @@ impl Theme {
                 line: Color::Rgb(41, 46, 66),
             },
             ThemeId::CatppuccinMocha => Self {
-                id,
                 bg: Color::Rgb(30, 30, 46),
                 surface: Color::Rgb(49, 50, 68),
                 surface_hi: Color::Rgb(69, 71, 90),
@@ -113,7 +109,6 @@ impl Theme {
                 line: Color::Rgb(58, 60, 80),
             },
             ThemeId::Nord => Self {
-                id,
                 bg: Color::Rgb(46, 52, 64),
                 surface: Color::Rgb(59, 66, 82),
                 surface_hi: Color::Rgb(67, 76, 94),
@@ -128,7 +123,6 @@ impl Theme {
                 line: Color::Rgb(76, 86, 106),
             },
             ThemeId::GruvboxDark => Self {
-                id,
                 bg: Color::Rgb(40, 40, 40),
                 surface: Color::Rgb(60, 56, 54),
                 surface_hi: Color::Rgb(80, 73, 69),
@@ -146,7 +140,6 @@ impl Theme {
             // accent from engine.fortytwo.network. Rust tones #E04E00 and #BA3C05
             // come from the launch direction.
             ThemeId::Engine => Self {
-                id,
                 bg: Color::Rgb(12, 10, 9),
                 surface: Color::Rgb(28, 20, 16),
                 surface_hi: Color::Rgb(46, 30, 22),
@@ -160,11 +153,9 @@ impl Theme {
                 green: Color::Rgb(232, 160, 122),
                 line: Color::Rgb(58, 42, 34),
             },
-            // Monad, même construction qu'Engine : fond presque noir, un seul
-            // accent. Ici le violet du logo #836EF9 tient le rôle du #FF5900.
-            // #6E54FF, #DDD7FE et #FF8EE4 viennent du kit Monad.
+            // Monad: same construction as Engine, with the logo's #836EF9 violet
+            // as the single accent. #DDD7FE and #FF8EE4 come from the Monad kit.
             ThemeId::Monad => Self {
-                id,
                 bg: Color::Rgb(14, 12, 20),
                 surface: Color::Rgb(30, 26, 42),
                 surface_hi: Color::Rgb(46, 40, 64),

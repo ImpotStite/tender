@@ -1,5 +1,5 @@
-use super::answer::clip_preview;
 use super::*;
+use crate::text::one_line;
 
 fn one_based_index(arg: &str, len: usize) -> Option<usize> {
     let index = arg.parse::<usize>().ok()?.checked_sub(1)?;
@@ -7,6 +7,13 @@ fn one_based_index(arg: &str, len: usize) -> Option<usize> {
 }
 
 impl Repl {
+    fn fresh_conversation(&self) -> Conversation {
+        let mut conv =
+            Conversation::new_with_system_prompt(&self.model, &self.default_system_prompt);
+        conv.effort = self.effort.clone();
+        conv
+    }
+
     pub(super) fn command(&mut self, text: &str) -> bool {
         let mut parts = text.splitn(2, char::is_whitespace);
         let command = parts.next().unwrap_or("").to_lowercase();
@@ -15,11 +22,7 @@ impl Repl {
             "/quit" | "/q" | "/exit" => return false,
             "/help" | "/aide" => print_help(),
             "/clear" | "/new" | "/nouveau" => {
-                self.conv = Conversation::new_with_system_prompt(
-                    &self.model,
-                    &self.default_system_prompt,
-                );
-                self.conv.effort = self.effort.clone();
+                self.conv = self.fresh_conversation();
                 println!(
                     "{DIM}Started a new conversation. The previous one is still in history.{RESET}\n"
                 );
@@ -159,7 +162,7 @@ impl Repl {
             "{DIM}Resumed “{}” ({} messages).{RESET}\n",
             items[index].title, count
         );
-        if crate::app::EFFORTS.contains(&conv.effort.as_str()) {
+        if EFFORTS.contains(&conv.effort.as_str()) {
             self.effort = conv.effort.clone();
         }
         self.conv = conv;
@@ -175,7 +178,7 @@ impl Repl {
                     if self.show_reasoning && !entry.reasoning.trim().is_empty() {
                         println!("{DIM}{}{RESET}\n", entry.reasoning.trim());
                     }
-                    println!("{CYAN}{} >{RESET} {}\n", crate::APP_SHORT, entry.content);
+                    println!("{CYAN}{} >{RESET} {}\n", crate::APP_NAME, entry.content);
                 }
             }
         }
@@ -333,21 +336,26 @@ impl Repl {
             self.session_out,
             self.session_cached,
         );
+        let rates = api::rates_for(&self.model);
+        let promo = api::rates_note(&self.model)
+            .map(|note| format!("  {note}"))
+            .unwrap_or_default();
         println!(
             "{DIM}Model: {}
 Context window: {} tokens
 Input: {} (cache : {})
 Output: {}
-Estimated cost: ${:.4}  (published qwen/qwen3.8-27b rates: ${}/M input, ${}/M cached input, ${}/M output){RESET}\n",
+Estimated cost: ${:.4}  ({} /M input, {} /M cached input, {} /M output){}{RESET}\n",
             self.model,
             api::CONTEXT_TOKENS,
             self.session_in,
             self.session_cached,
             self.session_out,
             cost,
-            api::PRICE_INPUT_PER_M,
-            api::PRICE_CACHED_PER_M,
-            api::PRICE_OUTPUT_PER_M
+            api::format_per_million(rates.input),
+            api::format_per_million(rates.cached),
+            api::format_per_million(rates.output),
+            promo
         );
     }
 
@@ -371,14 +379,14 @@ Estimated cost: ${:.4}  (published qwen/qwen3.8-27b rates: ${}/M input, ${}/M ca
             let who = if entry.role == history::Role::User {
                 "you"
             } else {
-                crate::APP_SHORT
+                crate::APP_NAME
             };
             let source = if in_body {
                 &entry.content
             } else {
                 &entry.reasoning
             };
-            println!("  {who} : {}", clip_preview(source));
+            println!("  {who} : {}", one_line(source, 90));
         }
         if hits == 0 {
             println!("{DIM}No results.{RESET}\n");
@@ -387,13 +395,16 @@ Estimated cost: ${:.4}  (published qwen/qwen3.8-27b rates: ${}/M input, ${}/M ca
         }
     }
 
-    pub(super) fn delete_conversation(&self, arg: &str) {
+    pub(super) fn delete_conversation(&mut self, arg: &str) {
         let items = history::list();
         let Some(index) = one_based_index(arg, items.len()) else {
             println!("{YELLOW}Invalid number. Use /sessions to list conversations.{RESET}\n");
             return;
         };
         if history::remove(&items[index].path) {
+            if items[index].id == self.conv.id {
+                self.conv = self.fresh_conversation();
+            }
             println!("{DIM}Deleted: {}.{RESET}\n", items[index].title);
         } else {
             println!(

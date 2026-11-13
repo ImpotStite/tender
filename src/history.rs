@@ -4,11 +4,52 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use time::macros::format_description;
 
+use crate::api::{self, EFFORTS, SYSTEM};
+use crate::theme::ThemeId;
+
 static ID_SEQ: AtomicU32 = AtomicU32::new(1);
 
-use crate::api::SYSTEM;
-
 pub const TITLE_LIMIT: usize = 48;
+
+pub struct Prefs {
+    pub model: Option<String>,
+    pub effort: String,
+    pub max_tokens: u32,
+    pub show_reasoning: bool,
+    pub theme: ThemeId,
+    pub system_prompt: String,
+}
+
+impl Prefs {
+    pub fn from_settings(settings: &Value) -> Prefs {
+        let text = |key: &str| settings.get(key).and_then(Value::as_str);
+        Prefs {
+            model: text("model")
+                .filter(|model| !model.is_empty())
+                .map(str::to_string),
+            effort: text("effort")
+                .filter(|effort| EFFORTS.contains(effort))
+                .unwrap_or("low")
+                .to_string(),
+            max_tokens: settings
+                .get("max_tokens")
+                .and_then(Value::as_u64)
+                .filter(|value| (1..=u64::from(api::MAX_OUTPUT_TOKENS)).contains(value))
+                .map_or(2048, |value| value as u32),
+            show_reasoning: settings
+                .get("show_reasoning")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            theme: text("theme")
+                .and_then(ThemeId::parse)
+                .unwrap_or(ThemeId::DEFAULT),
+            system_prompt: text("system_prompt")
+                .filter(|prompt| !prompt.trim().is_empty())
+                .unwrap_or(SYSTEM)
+                .to_string(),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -98,6 +139,9 @@ pub struct Listed {
 }
 
 pub fn base_dir() -> PathBuf {
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("tender-test-{}", std::process::id()));
+    }
     if let Ok(root) = std::env::var("TENDER_DIR") {
         if !root.trim().is_empty() {
             return PathBuf::from(root);
@@ -286,7 +330,7 @@ fn file_component(raw: &str) -> String {
 }
 
 impl Conversation {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn new(model: &str) -> Conversation {
         Self::new_with_system_prompt(model, SYSTEM)
     }
@@ -302,12 +346,7 @@ impl Conversation {
             model: model.to_string(),
             title: "(untitled)".to_string(),
             title_custom: false,
-            messages: vec![Entry {
-                role: Role::System,
-                content: system_prompt.to_string(),
-                partial: false,
-                reasoning: String::new(),
-            }],
+            messages: vec![Entry::system(system_prompt)],
             scroll: 0,
             stick: true,
             effort: String::new(),
@@ -375,7 +414,18 @@ fn write_conversation(conv: &mut Conversation, folder: &Path) -> Result<(), Stri
     let bytes = serde_json::to_vec_pretty(&data)
         .map_err(|err| format!("Could not prepare the save: {err}"))?;
     let path = folder.join(format!("{}.json", conv.id));
-    fs::write(&path, bytes).map_err(|err| format!("Could not save {}: {err}", path.display()))
+    write_atomic(&path, &bytes)
+}
+
+/// Writes through a temporary file so a crash mid-write never leaves a truncated file behind.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, bytes)
+        .and_then(|()| fs::rename(&tmp, path))
+        .map_err(|err| {
+            let _ = fs::remove_file(&tmp);
+            format!("Could not save {}: {err}", path.display())
+        })
 }
 
 pub fn list() -> Vec<Listed> {
@@ -494,15 +544,7 @@ pub fn load(path: &Path) -> Option<Conversation> {
         return None;
     }
     if messages[0].role != Role::System {
-        messages.insert(
-            0,
-            Entry {
-                role: Role::System,
-                content: SYSTEM.to_string(),
-                partial: false,
-                reasoning: String::new(),
-            },
-        );
+        messages.insert(0, Entry::system(SYSTEM));
     }
     let created = value
         .get("created")
@@ -520,7 +562,7 @@ pub fn load(path: &Path) -> Option<Conversation> {
         .and_then(Value::as_str)
         .filter(|text| !text.is_empty())
         .map(file_component)
-        .unwrap_or_else(|| time_fallback_id());
+        .unwrap_or_else(stamp);
     let model = value
         .get("model")
         .and_then(Value::as_str)
@@ -541,10 +583,7 @@ pub fn load(path: &Path) -> Option<Conversation> {
             .and_then(Value::as_bool)
             .unwrap_or(false),
         messages,
-        scroll: value
-            .get("scroll")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as usize,
+        scroll: value.get("scroll").and_then(Value::as_u64).unwrap_or(0) as usize,
         stick: value.get("stick").and_then(Value::as_bool).unwrap_or(true),
         effort: value
             .get("effort")
@@ -562,10 +601,6 @@ pub fn load(path: &Path) -> Option<Conversation> {
         conv.title_custom = true;
     }
     Some(conv)
-}
-
-fn time_fallback_id() -> String {
-    stamp()
 }
 
 fn now_display() -> String {
@@ -673,7 +708,7 @@ pub fn save_settings(value: &Value) -> Result<(), String> {
         .map_err(|err| format!("Could not encode settings: {err}"))?;
     fs::create_dir_all(base_dir())
         .map_err(|err| format!("Could not create {}: {err}", base_dir().display()))?;
-    fs::write(&path, bytes).map_err(|err| format!("Could not save {}: {err}", path.display()))
+    write_atomic(&path, &bytes)
 }
 
 #[cfg(test)]
@@ -711,10 +746,8 @@ mod tests {
 
     #[test]
     fn auto_title_from_first_user_message_and_keeps_scroll() {
-        let folder = std::env::temp_dir().join(format!(
-            "tender-hist-{}-scroll",
-            std::process::id()
-        ));
+        let folder =
+            std::env::temp_dir().join(format!("tender-hist-{}-scroll", std::process::id()));
         let _ = fs::remove_dir_all(&folder);
         fs::create_dir_all(&folder).unwrap();
         let mut conv = Conversation::new("model-x");
@@ -752,7 +785,7 @@ mod tests {
             count: 1,
             path: PathBuf::from("b.json"),
         };
-        let mut items = vec![older, newer];
+        let mut items = [older, newer];
         items.sort_by(cmp_activity);
         assert_eq!(items[0].id, "a");
         assert_eq!(recency(&items[0].updated), Recency::Today);

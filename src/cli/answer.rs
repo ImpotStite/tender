@@ -1,4 +1,3 @@
-use serde_json::Value;
 use std::io::{self, Write};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::unbounded_channel;
@@ -21,7 +20,7 @@ struct AnswerDisplay {
 
 impl AnswerDisplay {
     fn new() -> AnswerDisplay {
-        print!("{DIM}{} is thinking...{RESET}", crate::APP_SHORT);
+        print!("{DIM}{} is thinking...{RESET}", crate::APP_NAME);
         let _ = io::stdout().flush();
         AnswerDisplay {
             status: true,
@@ -46,7 +45,7 @@ impl AnswerDisplay {
     fn begin(&mut self) {
         if !self.started {
             self.clear_status();
-            println!("{CYAN}{} >{RESET}", crate::APP_SHORT);
+            println!("{CYAN}{} >{RESET}", crate::APP_NAME);
             self.started = true;
         }
     }
@@ -56,7 +55,7 @@ impl AnswerDisplay {
             return;
         }
         if self.reasoning_open {
-            print!("{RESET}\n");
+            println!("{RESET}");
             self.reasoning_open = false;
         }
         self.begin();
@@ -138,7 +137,7 @@ impl AnswerDisplay {
         self.push_visible(&tail);
         self.clear_status();
         if self.reasoning_open {
-            print!("{RESET}\n");
+            println!("{RESET}");
             self.reasoning_open = false;
         }
         self.visible.trim().to_string()
@@ -147,7 +146,7 @@ impl AnswerDisplay {
     fn reset_after_error(&mut self) {
         self.clear_status();
         if self.reasoning_open {
-            print!("{RESET}\n");
+            println!("{RESET}");
             self.reasoning_open = false;
         }
         let _ = io::stdout().flush();
@@ -173,43 +172,16 @@ fn stored_reasoning(output: &AnswerDisplay, answer: &str) -> String {
     parts.join("\n\n")
 }
 
-pub(super) fn clip_preview(text: &str) -> String {
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut chars = flat.chars();
-    let clipped: String = chars.by_ref().take(90).collect();
-    if chars.next().is_some() {
-        format!("{clipped}…")
-    } else {
-        clipped
-    }
-}
-
 pub(super) fn ask(
     rt: &Runtime,
     client: &reqwest::Client,
-    key: &str,
-    model: &str,
-    effort: &str,
-    max_tokens: u32,
+    request: api::ChatRequest,
     show_reasoning: bool,
-    messages: Vec<Value>,
 ) -> Result<Turn, String> {
     let mut output = AnswerDisplay::new();
-    let key = key.to_string();
-    let model = model.to_string();
-    let effort = effort.to_string();
     let result = rt.block_on(async {
         let (tx, mut rx) = unbounded_channel();
-        let task = tokio::spawn(api::stream_chat(
-            client.clone(),
-            key,
-            model,
-            effort,
-            max_tokens,
-            messages,
-            api::endpoint(),
-            tx,
-        ));
+        let task = tokio::spawn(api::stream_chat(client.clone(), request, tx));
         let interrupt = tokio::signal::ctrl_c();
         tokio::pin!(interrupt);
         loop {

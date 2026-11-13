@@ -1,5 +1,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use crate::text::base64;
+
+/// Suggestions are recomputed on every frame, so the workspace walk is reused briefly.
+const INDEX_TTL: Duration = Duration::from_secs(2);
+static INDEX: Mutex<Option<(PathBuf, Instant, Vec<PathBuf>)>> = Mutex::new(None);
 
 const MAX_FILES: usize = 500;
 const MAX_BYTES: u64 = 256 * 1024;
@@ -70,7 +78,7 @@ pub fn user_content(text: &str, root: &Path) -> serde_json::Value {
     }
     let mut parts = vec![serde_json::json!({ "type": "text", "text": body })];
     for (mime, bytes) in images {
-        let url = format!("data:{mime};base64,{}", encode_base64(&bytes));
+        let url = format!("data:{mime};base64,{}", base64(&bytes));
         parts.push(serde_json::json!({
             "type": "image_url",
             "image_url": { "url": url }
@@ -105,10 +113,7 @@ fn expand_parts(text: &str, root: &Path) -> (String, Vec<(&'static str, Vec<u8>)
 
 enum Attachment {
     Text { label: String, contents: String },
-    Image {
-        mime: &'static str,
-        bytes: Vec<u8>,
-    },
+    Image { mime: &'static str, bytes: Vec<u8> },
 }
 
 pub fn current_mention(text: &str, cursor: usize) -> Option<String> {
@@ -225,29 +230,6 @@ fn image_mime(path: &Path) -> Option<&'static str> {
     }
 }
 
-fn encode_base64(data: &[u8]) -> String {
-    const CHARSET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
-        out.push(CHARSET[(b0 >> 2) as usize] as char);
-        out.push(CHARSET[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(CHARSET[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(CHARSET[(b2 & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
 fn find_unique(root: &Path, name: &str) -> Option<PathBuf> {
     let needle = name.to_lowercase();
     let mut found = None;
@@ -266,13 +248,22 @@ fn find_unique(root: &Path, name: &str) -> Option<PathBuf> {
 }
 
 fn list_files(root: &Path) -> Vec<PathBuf> {
+    let mut index = INDEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((cached_root, at, files)) = index.as_ref() {
+        if cached_root == root && at.elapsed() < INDEX_TTL {
+            return files.clone();
+        }
+    }
     let mut out = Vec::new();
-    visit(root, root, 0, &mut out);
+    visit(root, 0, &mut out);
     out.sort();
+    *index = Some((root.to_path_buf(), Instant::now(), out.clone()));
     out
 }
 
-fn visit(root: &Path, dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+fn visit(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     if out.len() >= MAX_FILES || depth > 6 {
         return;
     }
@@ -303,7 +294,7 @@ fn visit(root: &Path, dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         }
     }
     for child in dirs {
-        visit(root, &child, depth + 1, out);
+        visit(&child, depth + 1, out);
     }
 }
 
@@ -348,7 +339,7 @@ mod tests {
         assert_eq!(parts[0]["text"], "look at @photo.png");
         let url = parts[1]["image_url"]["url"].as_str().unwrap();
         assert!(url.starts_with("data:image/png;base64,"));
-        assert!(url.contains(&encode_base64(png)));
+        assert!(url.contains(&base64(png)));
         let _ = fs::remove_dir_all(&folder);
     }
 }

@@ -1,5 +1,36 @@
+use ratatui::layout::Margin;
+
 use super::*;
 use crate::app::ChoiceMenu;
+
+fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    )
+}
+
+/// Clears `rect`, draws a bordered modal over it and returns the area inside the border.
+fn modal(frame: &mut Frame, rect: Rect, accent: Color, title: String, hint: &str) -> Rect {
+    let accent_style = Style::default().fg(accent).add_modifier(Modifier::BOLD);
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(accent_style)
+        .title(Span::styled(title, accent_style))
+        .style(Style::default().bg(paint().surface).fg(paint().fg));
+    if !hint.is_empty() {
+        block = block.title_bottom(Span::styled(
+            hint.to_string(),
+            Style::default().fg(paint().muted),
+        ));
+    }
+    let inner = block.inner(rect);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(block, rect);
+    inner
+}
 
 pub(super) fn draw_welcome(frame: &mut Frame, area: Rect, app: &App) {
     let theme = app.theme();
@@ -45,7 +76,10 @@ pub(super) fn draw_welcome(frame: &mut Frame, area: Rect, app: &App) {
         Line::from(Span::styled(
             format!(
                 "  {status} · {}",
-                clip(&app.workspace.display().to_string(), inner.width as usize - 4)
+                clip(
+                    &app.workspace.display().to_string(),
+                    inner.width as usize - 4
+                )
             ),
             Style::default().fg(theme.muted).bg(theme.surface),
         )),
@@ -112,7 +146,7 @@ pub(super) fn draw_command_list(
             Style::default().fg(theme.cyan).add_modifier(Modifier::BOLD),
         )),
         Line::from(Span::styled(
-            format!("  {}", "─".repeat(width.min(28).max(8))),
+            format!("  {}", "─".repeat(width.clamp(8, 28))),
             Style::default().fg(theme.line),
         )),
         Line::from(""),
@@ -165,17 +199,28 @@ pub(super) fn draw_command_list(
     frame.render_widget(Paragraph::new(lines), area);
 }
 
+pub(super) struct DockState<'a> {
+    pub suggestions: &'a [(String, String)],
+    pub sug_n: usize,
+    pub more: bool,
+    pub input_rows: usize,
+    pub input_scroll: usize,
+}
+
 pub(super) fn draw_dock(
     frame: &mut Frame,
     area: Rect,
     app: &mut App,
     input: &text::InputLayout,
-    suggestions: &[(String, String)],
-    sug_n: usize,
-    more: bool,
-    input_rows: usize,
-    input_scroll: usize,
+    dock: DockState<'_>,
 ) {
+    let DockState {
+        suggestions,
+        sug_n,
+        more,
+        input_rows,
+        input_scroll,
+    } = dock;
     fill(frame, area, paint().surface);
     let mut y = area.y;
     let sug_start = if suggestions.len() > sug_n && app.sug_i + 1 > sug_n {
@@ -447,7 +492,8 @@ fn draw_footer_stop(frame: &mut Frame, area: Rect, app: &mut App, dots: &str) {
     } else {
         format!(" {} → {} ", app.session_in, app.session_out)
     };
-    let used = display_width(&left) + display_width(stop) + display_width(hint) + display_width(&right);
+    let used =
+        display_width(&left) + display_width(stop) + display_width(hint) + display_width(&right);
     let gap = (area.width as usize).saturating_sub(used);
     let mut x = area.x;
     let mut spans = Vec::new();
@@ -570,17 +616,9 @@ pub(super) fn draw_footer_chips(frame: &mut Frame, area: Rect, app: &mut App) {
         String::new()
     };
     let chips = [
-        (
-            "ctrl+p",
-            "palette",
-            crate::app::ClickKind::FooterPalette,
-        ),
+        ("ctrl+p", "palette", crate::app::ClickKind::FooterPalette),
         ("f2", "costs", crate::app::ClickKind::FooterStats),
-        (
-            "ctrl+o",
-            "sessions",
-            crate::app::ClickKind::FooterSessions,
-        ),
+        ("ctrl+o", "sessions", crate::app::ClickKind::FooterSessions),
         ("ctrl+f", "search", crate::app::ClickKind::FooterSearch),
         ("?", "help", crate::app::ClickKind::FooterHelp),
     ];
@@ -641,26 +679,19 @@ pub(super) fn draw_help(frame: &mut Frame, area: Rect, app: &mut App) {
         .max(3);
     let x = area.x + (area.width - width) / 2;
     let y = area.y + 2;
-    let modal = Rect::new(x, y, width, height);
-    frame.render_widget(Clear, modal);
-
     let inner_rows = height.saturating_sub(2) as usize;
     let hint = if lines.len() > inner_rows {
         " ↑↓ scroll   esc close "
     } else {
         " esc close "
     };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.cyan))
-        .title(Span::styled(
-            " Help ",
-            Style::default().fg(theme.cyan).add_modifier(Modifier::BOLD),
-        ))
-        .title_bottom(Span::styled(hint, Style::default().fg(theme.muted)))
-        .style(Style::default().bg(theme.surface).fg(theme.fg));
-    let inner = block.inner(modal);
-    frame.render_widget(block, modal);
+    let inner = modal(
+        frame,
+        Rect::new(x, y, width, height),
+        theme.cyan,
+        " Help ".into(),
+        hint,
+    );
 
     let visible = inner.height as usize;
     let max_scroll = lines.len().saturating_sub(visible);
@@ -681,26 +712,14 @@ pub(super) fn draw_palette(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = app.theme();
     let p_width = (area.width * 9 / 10).clamp(48, 100).min(area.width);
     let p_height = (area.height * 6 / 10).clamp(12, 24).min(area.height);
-    let px = area.x + (area.width.saturating_sub(p_width)) / 2;
-    let py = area.y + (area.height.saturating_sub(p_height)) / 2;
-    let modal_rect = Rect::new(px, py, p_width, p_height);
-
-    frame.render_widget(Clear, modal_rect);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.cyan).add_modifier(Modifier::BOLD))
-        .title(" Action Palette (Ctrl+P) ")
-        .title_style(Style::default().fg(theme.cyan).add_modifier(Modifier::BOLD))
-        .style(Style::default().bg(theme.surface));
-    frame.render_widget(block, modal_rect);
-
-    let inner = Rect::new(
-        modal_rect.x + 2,
-        modal_rect.y + 1,
-        modal_rect.width.saturating_sub(4),
-        modal_rect.height.saturating_sub(2),
-    );
+    let inner = modal(
+        frame,
+        centered(area, p_width, p_height),
+        theme.cyan,
+        " Action Palette (Ctrl+P) ".into(),
+        "",
+    )
+    .inner(Margin::new(1, 0));
     if inner.width < 10 || inner.height < 4 {
         return;
     }
@@ -743,16 +762,22 @@ pub(super) fn draw_palette(frame: &mut Frame, area: Rect, app: &mut App) {
         0
     };
     let mut lines = Vec::new();
-    let mut vis = 0u16;
-    for (i, item) in items.iter().enumerate().skip(start_idx).take(max_items) {
+    let row_w = chunks[2].width as usize;
+    let longest = items
+        .iter()
+        .map(|item| display_width(&item.label))
+        .max()
+        .unwrap_or(12);
+    for (vis, (i, item)) in items
+        .iter()
+        .enumerate()
+        .skip(start_idx)
+        .take(max_items)
+        .enumerate()
+    {
+        let vis = vis as u16;
         let is_sel = i == selected;
-        let row_w = chunks[2].width as usize;
         let pfx = if is_sel { "❯ " } else { "  " };
-        let longest = items
-            .iter()
-            .map(|item| display_width(&item.label))
-            .max()
-            .unwrap_or(12);
         let label_col = (display_width(pfx) + longest + 2).min(row_w.saturating_sub(18).max(12));
         let shown_label = clip(&item.label, label_col.saturating_sub(display_width(pfx)));
         let pad = label_col.saturating_sub(display_width(pfx) + display_width(&shown_label));
@@ -795,7 +820,6 @@ pub(super) fn draw_palette(frame: &mut Frame, area: Rect, app: &mut App) {
             kind: crate::app::ClickKind::Palette,
             index: i,
         });
-        vis += 1;
     }
     if lines.is_empty() {
         lines.push(Line::from(Span::styled(
@@ -816,30 +840,15 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
     let theme = app.theme();
     let p_width = (area.width * 85 / 100).clamp(50, 110).min(area.width);
     let p_height = (area.height * 75 / 100).clamp(14, 32).min(area.height);
-    let px = area.x + (area.width.saturating_sub(p_width)) / 2;
-    let py = area.y + (area.height.saturating_sub(p_height)) / 2;
-    let modal_rect = Rect::new(px, py, p_width, p_height);
-
-    frame.render_widget(Clear, modal_rect);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.cyan).add_modifier(Modifier::BOLD))
-        .title(" Recent Conversations (Left Arrow / Ctrl+O) ")
-        .title_style(Style::default().fg(theme.cyan).add_modifier(Modifier::BOLD))
-        .title_bottom(Span::styled(
-            " ↑/↓ · Enter Load · n New · r Rename · e Export · d Delete · Esc ",
-            Style::default().fg(theme.muted),
-        ))
-        .style(Style::default().bg(theme.surface));
-    frame.render_widget(block, modal_rect);
-
-    let inner = Rect::new(
-        modal_rect.x + 2,
-        modal_rect.y + 1,
-        modal_rect.width.saturating_sub(4),
-        modal_rect.height.saturating_sub(2),
-    );
+    let modal_rect = centered(area, p_width, p_height);
+    let inner = modal(
+        frame,
+        modal_rect,
+        theme.cyan,
+        " Recent Conversations (Left Arrow / Ctrl+O) ".into(),
+        " ↑/↓ · Enter Load · n New · r Rename · e Export · d Delete · Esc ",
+    )
+    .inner(Margin::new(1, 0));
     if inner.width < 20 || inner.height < 4 {
         return;
     }
@@ -851,7 +860,7 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
     ])
     .split(inner);
 
-    let sessions = crate::history::list();
+    let sessions = app.sessions();
     let count = sessions.len() + 1;
     let selected = app.session_picker_selected.min(count.saturating_sub(1));
     enum PickerRow {
@@ -950,51 +959,54 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
                 };
                 let mut spans = vec![cursor_span];
                 let item = &sessions[index];
-        let is_active = item.id == app.conv.id;
+                let is_active = item.id == app.conv.id;
 
-        if is_active {
-            spans.push(Span::styled(
-                "[actif] ",
-                Style::default()
-                    .fg(theme.green)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
+                if is_active {
+                    spans.push(Span::styled(
+                        "[actif] ",
+                        Style::default()
+                            .fg(theme.green)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
 
-        let max_title_w = (cols[0].width as usize).saturating_sub(if is_active { 16 } else { 8 });
-        let title_clipped = clip(&item.title, max_title_w);
+                let max_title_w =
+                    (cols[0].width as usize).saturating_sub(if is_active { 16 } else { 8 });
+                let title_clipped = clip(&item.title, max_title_w);
 
-        if is_selected {
-            spans.push(Span::styled(
-                title_clipped,
-                Style::default()
-                    .fg(theme.cyan)
-                    .bg(theme.surface_hi)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        } else {
-            spans.push(Span::styled(title_clipped, Style::default().fg(theme.fg)));
-        }
+                if is_selected {
+                    spans.push(Span::styled(
+                        title_clipped,
+                        Style::default()
+                            .fg(theme.cyan)
+                            .bg(theme.surface_hi)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                } else {
+                    spans.push(Span::styled(title_clipped, Style::default().fg(theme.fg)));
+                }
 
-        let remaining = (cols[0].width as usize).saturating_sub(
-            display_width(&item.title).min(max_title_w) + if is_active { 10 } else { 2 } + 6,
-        );
-        if remaining > 2 {
-            spans.push(Span::raw(" ".repeat(remaining)));
-            spans.push(Span::styled(
-                format!("{} msg", item.count),
-                Style::default().fg(theme.muted),
-            ));
-        }
+                let remaining = (cols[0].width as usize).saturating_sub(
+                    display_width(&item.title).min(max_title_w)
+                        + if is_active { 10 } else { 2 }
+                        + 6,
+                );
+                if remaining > 2 {
+                    spans.push(Span::raw(" ".repeat(remaining)));
+                    spans.push(Span::styled(
+                        format!("{} msg", item.count),
+                        Style::default().fg(theme.muted),
+                    ));
+                }
 
-        list_lines.push(Line::from(spans));
-        app.list_hits.push(crate::app::ClickHit {
-            row: cols[0].y + vis as u16,
-            x: cols[0].x,
-            width: cols[0].width,
-            kind: crate::app::ClickKind::Session,
-            index: i,
-        });
+                list_lines.push(Line::from(spans));
+                app.list_hits.push(crate::app::ClickHit {
+                    row: cols[0].y + vis as u16,
+                    x: cols[0].x,
+                    width: cols[0].width,
+                    kind: crate::app::ClickKind::Session,
+                    index: i,
+                });
             }
         }
     }
@@ -1079,21 +1091,20 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
 
     if let Some(ref title) = app.session_rename {
         let prompt = format!(" Rename: {title}▏ ");
-        let box_w = (inner.width.min(60)).max(20);
+        let box_w = inner.width.clamp(20, 60);
         let rect = Rect::new(
             modal_rect.x + (modal_rect.width.saturating_sub(box_w)) / 2,
             modal_rect.y + modal_rect.height.saturating_sub(3),
             box_w,
             3,
         );
-        frame.render_widget(Clear, rect);
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(theme.yellow))
-            .title(" Rename conversation ")
-            .style(Style::default().bg(theme.surface));
-        let inner_rename = block.inner(rect);
-        frame.render_widget(block, rect);
+        let inner_rename = modal(
+            frame,
+            rect,
+            theme.yellow,
+            " Rename conversation ".into(),
+            "",
+        );
         frame.render_widget(
             Paragraph::new(clip(&prompt, inner_rename.width as usize))
                 .style(Style::default().fg(theme.cyan)),
@@ -1108,36 +1119,14 @@ pub(super) fn draw_stats(frame: &mut Frame, area: Rect, app: &App) {
     let s_height = area.height.saturating_sub(7).clamp(12, 28);
     let sx = area.x + (area.width.saturating_sub(s_width)) / 2;
     let sy = 2u16;
-    let modal_rect = Rect::new(sx, sy, s_width, s_height);
-
-    frame.render_widget(Clear, modal_rect);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(
-            Style::default()
-                .fg(theme.purple)
-                .add_modifier(Modifier::BOLD),
-        )
-        .title(" API Usage & Costs (F2 / /cost) ")
-        .title_style(
-            Style::default()
-                .fg(theme.purple)
-                .add_modifier(Modifier::BOLD),
-        )
-        .title_bottom(Span::styled(
-            " Esc or Enter to close ",
-            Style::default().fg(theme.muted),
-        ))
-        .style(Style::default().bg(theme.surface));
-    frame.render_widget(block, modal_rect);
-
-    let inner = Rect::new(
-        modal_rect.x + 3,
-        modal_rect.y + 1,
-        modal_rect.width.saturating_sub(6),
-        modal_rect.height.saturating_sub(2),
-    );
+    let inner = modal(
+        frame,
+        Rect::new(sx, sy, s_width, s_height),
+        theme.purple,
+        " API Usage & Costs (F2 / /cost) ".into(),
+        " Esc or Enter to close ",
+    )
+    .inner(Margin::new(2, 0));
     if inner.width < 20 || inner.height < 4 {
         return;
     }
@@ -1239,26 +1228,30 @@ pub(super) fn draw_stats(frame: &mut Frame, area: Rect, app: &App) {
         theme.yellow,
     );
 
+    let rates = crate::api::rates_for(&app.model);
     let cost_str = format!("${cost:.4} USD");
     stat_row(&mut lines, "Estimated total cost", cost_str, theme.yellow);
     stat_row(
         &mut lines,
         "Input / million",
-        "$0.425".to_string(),
+        crate::api::format_per_million(rates.input),
         theme.yellow,
     );
     stat_row(
         &mut lines,
         "Cached / million",
-        "$0.085".to_string(),
+        crate::api::format_per_million(rates.cached),
         theme.yellow,
     );
     stat_row(
         &mut lines,
         "Output / million",
-        "$2.55".to_string(),
+        crate::api::format_per_million(rates.output),
         theme.yellow,
     );
+    if let Some(note) = crate::api::rates_note(&app.model) {
+        stat_row(&mut lines, "Pricing", note, theme.muted);
+    }
 
     frame.render_widget(Paragraph::new(lines), inner);
 }
@@ -1325,7 +1318,9 @@ pub(super) fn draw_choice_menu(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = app.theme();
     let items = app.choice_options(menu);
     let title = match menu {
-        ChoiceMenu::Model if app.choice_filter.is_empty() => " Choose Model · type to filter ".to_string(),
+        ChoiceMenu::Model if app.choice_filter.is_empty() => {
+            " Choose Model · type to filter ".to_string()
+        }
         ChoiceMenu::Model => format!(" Choose Model · {} ", app.choice_filter),
         ChoiceMenu::Effort => " Choose Reasoning Effort ".to_string(),
         ChoiceMenu::Theme => " Choose Theme ".to_string(),
@@ -1333,36 +1328,22 @@ pub(super) fn draw_choice_menu(frame: &mut Frame, area: Rect, app: &mut App) {
     let max_height = area.height.saturating_sub(2).max(1);
     let p_height = ((items.len().min(12) as u16) + 4).min(max_height);
     let p_width = (area.width * 7 / 10).clamp(40, 90).min(area.width);
-    let rect = Rect::new(
-        area.x + area.width.saturating_sub(p_width) / 2,
-        area.y + area.height.saturating_sub(p_height) / 2,
-        p_width,
-        p_height,
+    let hint = if menu == ChoiceMenu::Model {
+        " Type to filter · ↑/↓ · Enter Select · Esc Close "
+    } else {
+        " ↑/↓ Navigate · Enter Select · Esc Close "
+    };
+    let inner = modal(
+        frame,
+        centered(area, p_width, p_height),
+        theme.cyan,
+        title,
+        hint,
     );
-    frame.render_widget(Clear, rect);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.cyan).add_modifier(Modifier::BOLD))
-        .title(title)
-        .title_style(Style::default().fg(theme.cyan).add_modifier(Modifier::BOLD))
-        .title_bottom(Span::styled(
-            if menu == ChoiceMenu::Model {
-                " Type to filter · ↑/↓ · Enter Select · Esc Close "
-            } else {
-                " ↑/↓ Navigate · Enter Select · Esc Close "
-            },
-            Style::default().fg(theme.muted),
-        ))
-        .style(Style::default().bg(theme.surface));
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
 
     if items.is_empty() {
         let message = match menu {
-            ChoiceMenu::Model if !app.choice_filter.is_empty() => {
-                "No models match that filter."
-            }
+            ChoiceMenu::Model if !app.choice_filter.is_empty() => "No models match that filter.",
             ChoiceMenu::Model => "No models are available yet.",
             ChoiceMenu::Effort => "No effort levels are available.",
             ChoiceMenu::Theme => "No themes are available.",
@@ -1421,27 +1402,18 @@ pub(super) fn draw_setup(frame: &mut Frame, area: Rect, app: &App) {
     let theme = app.theme();
     let width = 68.min(area.width).max(24);
     let height = 15.min(area.height).max(8);
-    let rect = Rect::new(
-        area.x + area.width.saturating_sub(width) / 2,
-        area.y + area.height.saturating_sub(height) / 2,
-        width,
-        height,
-    );
-    frame.render_widget(Clear, rect);
     let footer = if app.setup_can_cancel {
         " Tab switch · Enter save · Esc cancel "
     } else {
         " Tab switch · Enter save · Ctrl+C quit "
     };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.cyan).add_modifier(Modifier::BOLD))
-        .title(" API ")
-        .title_style(Style::default().fg(theme.cyan).add_modifier(Modifier::BOLD))
-        .title_bottom(Span::styled(footer, Style::default().fg(theme.muted)))
-        .style(Style::default().bg(theme.surface).fg(theme.fg));
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
+    let inner = modal(
+        frame,
+        centered(area, width, height),
+        theme.cyan,
+        " API ".into(),
+        footer,
+    );
     if inner.width < 8 || inner.height < 6 {
         return;
     }

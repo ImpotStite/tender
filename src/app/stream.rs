@@ -23,18 +23,24 @@ impl App {
         }
         self.conv.effort = self.effort.clone();
         self.persist_view();
-        let _ = history::save(&mut self.conv);
+        let _ = self.save_conv();
         self.begin_stream(text);
+    }
+
+    fn abort_chat(&mut self) {
+        if let Some(job) = self.chat_job.take() {
+            job.abort();
+        }
+        self.chat_rx = None;
+        self.streaming = false;
+        self.interrupt_pending = false;
+        self.think.reset();
     }
 
     pub(super) fn regenerate(&mut self) {
         if self.streaming {
-            if let Some(job) = self.chat_job.take() {
-                job.abort();
-            }
-            self.streaming = false;
-            self.interrupt_pending = false;
-            self.think.reset();
+            self.abort_chat();
+            self.pending_user = None;
         }
         if self
             .messages
@@ -50,19 +56,15 @@ impl App {
         {
             self.messages.pop();
         }
-        let Some(user) = self
+        let Some(text) = self
             .messages
             .iter()
             .rev()
             .find(|message| message.kind == Kind::User)
+            .map(|message| message.body.clone())
         else {
             self.push(Message::error("There is no response to regenerate."));
             return;
-        };
-        let text = if let Some(idx) = user.body.find(" [joint: ") {
-            user.body[..idx].to_string()
-        } else {
-            user.body.clone()
         };
         if self
             .conv
@@ -71,7 +73,7 @@ impl App {
             .is_some_and(|entry| entry.role == history::Role::Assistant)
         {
             self.conv.messages.pop();
-            let _ = history::save(&mut self.conv);
+            let _ = self.save_conv();
         }
         self.cache_width = 0;
         self.begin_stream(text);
@@ -88,9 +90,9 @@ impl App {
         };
 
         let mut payload = self.transcript();
-        let last_is_user = payload.last().is_some_and(|item| {
-            item.get("role").and_then(|role| role.as_str()) == Some("user")
-        });
+        let last_is_user = payload
+            .last()
+            .is_some_and(|item| item.get("role").and_then(|role| role.as_str()) == Some("user"));
         if !last_is_user {
             payload.push(serde_json::json!({
                 "role": "user",
@@ -118,18 +120,17 @@ impl App {
         self.reasoning_start = None;
         self.reasoning_elapsed_secs = None;
         self.think.reset();
-        let client = self.client.clone();
-        let model = self.model.clone();
-        let effort = self.effort.clone();
-        let max_tokens = self.max_tokens;
-        let tx = self.tx.clone();
-        let endpoint = api::endpoint();
-        self.spawn_chat(async move {
-            api::stream_chat(
-                client, key, model, effort, max_tokens, payload, endpoint, tx,
-            )
-            .await;
-        });
+        let request = api::ChatRequest {
+            key,
+            endpoint: api::endpoint(),
+            model: self.model.clone(),
+            effort: self.effort.clone(),
+            max_tokens: self.max_tokens,
+            messages: payload,
+        };
+        let (tx, rx) = unbounded_channel();
+        self.chat_rx = Some(rx);
+        self.spawn_chat(api::stream_chat(self.client.clone(), request, tx));
     }
 
     pub(super) fn transcript(&self) -> Vec<serde_json::Value> {
@@ -388,12 +389,7 @@ impl App {
         if !self.streaming {
             return;
         }
-        if let Some(job) = self.chat_job.take() {
-            job.abort();
-        }
-        self.streaming = false;
-        self.interrupt_pending = false;
-        self.think.reset();
+        self.abort_chat();
         if let Some(message) = self.pending_assistant() {
             message.pending = false;
             if message.body.trim().is_empty() {

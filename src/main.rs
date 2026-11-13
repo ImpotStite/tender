@@ -10,7 +10,6 @@ mod theme;
 mod ui;
 
 pub const APP_NAME: &str = "Tender";
-pub const APP_SHORT: &str = "Tender";
 pub const APP_BIN: &str = "tender";
 
 use std::io::{self, stdout};
@@ -38,7 +37,7 @@ fn run() -> io::Result<()> {
     let mut terminal = ratatui::init();
     let _restore = Restore;
     let _ = execute!(stdout(), EnableBracketedPaste, EnableMouseCapture);
-    let mut app = app::App::new().map_err(|err| io::Error::new(io::ErrorKind::Other, err))?;
+    let mut app = app::App::new().map_err(io::Error::other)?;
     let mut dirty = true;
     let mut last_anim = ui::anim_phase();
     while !app.should_quit {
@@ -69,8 +68,7 @@ fn run() -> io::Result<()> {
             dirty = true;
         }
     }
-    app.flush_settings()
-        .map_err(|err| io::Error::new(io::ErrorKind::Other, err))?;
+    app.flush_settings().map_err(io::Error::other)?;
     Ok(())
 }
 

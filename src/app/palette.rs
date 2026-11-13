@@ -20,7 +20,6 @@ impl App {
             action: PaletteAction::OpenThemeMenu,
         });
 
-        // Common actions
         items.push(PaletteItem {
             label: "Session manager (Ctrl+O / Left Arrow)".to_string(),
             description: "Browse, preview, and load conversations".to_string(),
@@ -56,8 +55,7 @@ impl App {
             action: PaletteAction::ToggleReasoning,
         });
 
-        // Recent conversations
-        for (idx, hist_item) in history::list().iter().take(8).enumerate() {
+        for (idx, hist_item) in self.sessions().iter().take(8).enumerate() {
             items.push(PaletteItem {
                 label: format!("Open conversation: {}", hist_item.title),
                 description: format!(
@@ -219,8 +217,7 @@ impl App {
                 self.push(Message::note(format!("Theme: {}.", theme.display_name())));
             }
             PaletteAction::OpenConversation(idx) => {
-                let items = history::list();
-                if let Some(item) = items.get(idx).cloned() {
+                if let Some(item) = self.sessions().get(idx).cloned() {
                     if self.load_listed(&item) {
                         self.push(Message::note(format!(
                             "Loaded conversation: {}.",
@@ -239,36 +236,10 @@ impl App {
                 self.command("/fork");
             }
             PaletteAction::NewConversation => {
-                self.stop();
-                self.expanded_messages.clear();
-                self.expanded_code.clear();
-                self.persist_view();
-                if self
-                    .conv
-                    .messages
-                    .iter()
-                    .any(|entry| entry.role == history::Role::User)
-                {
-                    let _ = history::save(&mut self.conv);
-                }
-                self.messages.clear();
-                self.scroll = 0;
-                self.stick = true;
-                self.notify_ready = false;
-                self.conv = self.new_conversation();
-                self.cache_width = 0;
+                self.start_new_conversation();
                 self.push(Message::note("New conversation started."));
             }
-            PaletteAction::ToggleReasoning => {
-                self.show_reasoning = !self.show_reasoning;
-                self.save_config();
-                let state = if self.show_reasoning {
-                    "visible"
-                } else {
-                    "hidden"
-                };
-                self.push(Message::note(format!("Reasoning is {state}.")));
-            }
+            PaletteAction::ToggleReasoning => self.toggle_reasoning(),
             PaletteAction::SetEffort(eff) => {
                 self.effort = eff.clone();
                 self.persist_effort();
@@ -278,53 +249,12 @@ impl App {
                 Ok(path) => self.push(Message::note(format!("Exported to: {}", path.display()))),
                 Err(err) => self.push(Message::error(err)),
             },
-            PaletteAction::CopyLastResponse => {
-                if let Some(msg) = self
-                    .messages
-                    .iter()
-                    .rev()
-                    .find(|m| m.kind == Kind::Assistant && !m.pending)
-                {
-                    copy_to_clipboard(&msg.body);
-                    let len = msg.body.chars().count();
-                    self.push(Message::note(format!(
-                        "Copied {len} characters to the clipboard."
-                    )));
-                } else {
-                    self.push(Message::error("No response to copy."));
-                }
-            }
-            PaletteAction::CopyLastCode => {
-                if let Some(msg) = self
-                    .messages
-                    .iter()
-                    .rev()
-                    .find(|m| m.kind == Kind::Assistant && !m.pending)
-                {
-                    let to_copy =
-                        extract_last_code_block(&msg.body).unwrap_or_else(|| msg.body.clone());
-                    copy_to_clipboard(&to_copy);
-                    let len = to_copy.chars().count();
-                    self.push(Message::note(format!(
-                        "Copied code block ({len} characters)."
-                    )));
-                } else {
-                    self.push(Message::error("No response to copy."));
-                }
-            }
-            PaletteAction::UndoLastTurn => {
-                self.command("/undo");
-            }
-            PaletteAction::RegenerateLast => {
-                self.regenerate();
-            }
-            PaletteAction::OpenHelp => {
-                self.help = true;
-                self.help_scroll = 0;
-            }
-            PaletteAction::Quit => {
-                self.quit();
-            }
+            PaletteAction::CopyLastResponse => self.copy_last_response(false),
+            PaletteAction::CopyLastCode => self.copy_last_response(true),
+            PaletteAction::UndoLastTurn => self.command("/undo"),
+            PaletteAction::RegenerateLast => self.regenerate(),
+            PaletteAction::OpenHelp => self.open_help(),
+            PaletteAction::Quit => self.quit(),
         }
     }
 

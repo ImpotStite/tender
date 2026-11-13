@@ -15,14 +15,7 @@ impl App {
     pub fn handle(&mut self, event: Event) {
         let previous_input = self.input.clone();
         match event {
-            Event::Paste(text) => {
-                let text = text.replace('\r', "");
-                if self.setup_open {
-                    self.setup_insert(&text.replace('\n', ""));
-                } else {
-                    self.insert(&text);
-                }
-            }
+            Event::Paste(text) => self.paste_text(&text),
             Event::Key(key)
                 if key.kind == KeyEventKind::Press || key.kind == KeyEventKind::Repeat =>
             {
@@ -170,13 +163,7 @@ impl App {
     }
 
     fn try_copy_code_at(&mut self, pos: (u16, u16)) -> bool {
-        if self.help
-            || self.palette_open
-            || self.setup_open
-            || self.stats_open
-            || self.session_picker_open
-            || self.choice_menu.is_some()
-        {
+        if self.modal_open() {
             return false;
         }
         let Some(content) = self
@@ -195,13 +182,7 @@ impl App {
     }
 
     fn try_fold_click(&mut self, pos: (u16, u16)) -> bool {
-        if self.help
-            || self.palette_open
-            || self.setup_open
-            || self.stats_open
-            || self.session_picker_open
-            || self.choice_menu.is_some()
-        {
+        if self.modal_open() {
             return false;
         }
         let Some(index) = self
@@ -251,13 +232,7 @@ impl App {
     }
 
     fn try_chrome_click(&mut self, pos: (u16, u16)) -> bool {
-        if self.help
-            || self.palette_open
-            || self.setup_open
-            || self.stats_open
-            || self.session_picker_open
-            || self.choice_menu.is_some()
-        {
+        if self.modal_open() {
             return false;
         }
         let Some(hit) = self
@@ -278,23 +253,11 @@ impl App {
                     self.toast("Generation stopped.");
                 }
             }
-            ClickKind::FooterPalette => {
-                self.palette_open = true;
-                self.palette_input.clear();
-                self.palette_selected = 0;
-            }
+            ClickKind::FooterPalette => self.open_palette(),
             ClickKind::FooterStats => self.stats_open = true,
             ClickKind::FooterSessions => self.open_session_picker(),
-            ClickKind::FooterSearch => {
-                self.search_open = true;
-                self.search_query.clear();
-                self.search_hit = None;
-                self.cache_width = 0;
-            }
-            ClickKind::FooterHelp => {
-                self.help = true;
-                self.help_scroll = 0;
-            }
+            ClickKind::FooterSearch => self.open_search(""),
+            ClickKind::FooterHelp => self.open_help(),
             ClickKind::Toast => {
                 if hit.index < self.toasts.len() {
                     self.toasts.remove(hit.index);
@@ -306,13 +269,7 @@ impl App {
     }
 
     fn try_queue_click(&mut self, pos: (u16, u16)) -> bool {
-        if self.help
-            || self.palette_open
-            || self.setup_open
-            || self.stats_open
-            || self.session_picker_open
-            || self.choice_menu.is_some()
-        {
+        if self.modal_open() {
             return false;
         }
         let Some(index) = self
@@ -386,13 +343,7 @@ impl App {
     }
 
     fn try_open_link_at(&mut self, pos: (u16, u16)) -> bool {
-        if self.help
-            || self.palette_open
-            || self.setup_open
-            || self.stats_open
-            || self.session_picker_open
-            || self.choice_menu.is_some()
-        {
+        if self.modal_open() {
             return false;
         }
         let Some(url) = self
@@ -455,7 +406,7 @@ impl App {
             self.execute_palette_action(PaletteAction::NewConversation);
         } else {
             let idx = self.session_picker_selected - 1;
-            if idx < history::list().len() {
+            if idx < self.sessions().len() {
                 self.execute_palette_action(PaletteAction::OpenConversation(idx));
             }
         }
@@ -517,13 +468,7 @@ impl App {
     }
 
     fn try_scroll_bar(&mut self, pos: (u16, u16)) -> bool {
-        if self.help
-            || self.palette_open
-            || self.setup_open
-            || self.stats_open
-            || self.session_picker_open
-            || self.choice_menu.is_some()
-        {
+        if self.modal_open() {
             return false;
         }
         if !self.in_scroll_bar(pos) {
@@ -559,13 +504,7 @@ impl App {
     }
 
     fn try_input_scroll_bar(&mut self, pos: (u16, u16)) -> bool {
-        if self.help
-            || self.palette_open
-            || self.setup_open
-            || self.stats_open
-            || self.session_picker_open
-            || self.choice_menu.is_some()
-        {
+        if self.modal_open() {
             return false;
         }
         if !self.in_input_scroll_bar(pos) {
@@ -752,14 +691,32 @@ impl App {
     }
 
     fn paste_clipboard(&mut self) {
-        let Some(text) = paste_from_clipboard() else {
-            return;
-        };
+        if let Some(text) = paste_from_clipboard() {
+            self.paste_text(&text);
+        }
+    }
+
+    /// Routes pasted text to whichever field has focus instead of always the chat input.
+    fn paste_text(&mut self, text: &str) {
+        let text = text.replace('\r', "");
+        let line = text.replace('\n', " ");
         if self.setup_open {
             self.setup_insert(&text.replace('\n', ""));
-            return;
+        } else if let Some(title) = self.session_rename.as_mut() {
+            title.push_str(&line);
+        } else if self.palette_open {
+            self.palette_input.push_str(&line);
+            self.palette_selected = 0;
+        } else if self.choice_menu == Some(ChoiceMenu::Model) {
+            self.choice_filter.push_str(&line);
+            self.choice_selected = 0;
+        } else if self.search_open {
+            self.search_query.push_str(&line);
+            self.search_hit = None;
+            self.cache_width = 0;
+        } else if !self.modal_open() {
+            self.insert(&text);
         }
-        self.insert(&text);
     }
 
     fn push_input_undo(&mut self) {
@@ -901,7 +858,7 @@ impl App {
                 }
                 return;
             }
-            let items = history::list();
+            let items = self.sessions();
             let count = items.len() + 1;
             match key.code {
                 KeyCode::Esc | KeyCode::Right => {
@@ -942,15 +899,12 @@ impl App {
                         return;
                     }
                     if let Some(item) = items.get(self.session_picker_selected - 1) {
-                        let is_current = item.id == self.conv.id;
-                        let title = item.title.clone();
-                        let _ = history::remove(&item.path);
-                        if is_current {
-                            self.conv = self.new_conversation();
-                            self.messages.clear();
+                        if self.delete_session(item) {
+                            self.push(Message::note(format!("Session deleted: {}.", item.title)));
+                        } else {
+                            self.push(Message::error("Could not delete the conversation."));
                         }
-                        self.push(Message::note(format!("Session deleted: {title}.")));
-                        let new_count = history::list().len() + 1;
+                        let new_count = self.sessions().len() + 1;
                         if self.session_picker_selected >= new_count {
                             self.session_picker_selected = new_count.saturating_sub(1);
                         }
@@ -1010,12 +964,7 @@ impl App {
 
         if self.search_open {
             match key.code {
-                KeyCode::Esc => {
-                    self.search_open = false;
-                    self.search_query.clear();
-                    self.search_hit = None;
-                    self.cache_width = 0;
-                }
+                KeyCode::Esc => self.close_search(),
                 KeyCode::Enter if shift => self.scroll_to_search_match(-1),
                 KeyCode::Enter => self.scroll_to_search_match(1),
                 KeyCode::F(3) if shift => self.scroll_to_search_match(-1),
@@ -1025,12 +974,7 @@ impl App {
                     self.search_hit = None;
                     self.cache_width = 0;
                 }
-                KeyCode::Char('c') if ctrl => {
-                    self.search_open = false;
-                    self.search_query.clear();
-                    self.search_hit = None;
-                    self.cache_width = 0;
-                }
+                KeyCode::Char('c') if ctrl => self.close_search(),
                 KeyCode::Char(ch) if !ctrl => {
                     self.search_query.push(ch);
                     self.search_hit = None;
@@ -1060,54 +1004,15 @@ impl App {
         match key.code {
             KeyCode::Char('c') if ctrl && !shift => self.request_quit(),
             KeyCode::Char('r') if ctrl && !shift => self.regenerate(),
-            KeyCode::Char('z') if ctrl && !shift => self.undo_input(),
             KeyCode::Char('o') if ctrl => self.open_session_picker(),
             KeyCode::F(3) if shift => self.scroll_to_search_match(-1),
             KeyCode::F(3) => self.scroll_to_search_match(1),
-            KeyCode::F(2) => {
-                self.stats_open = true;
-            }
-            KeyCode::Char('g') if ctrl => {
-                self.stats_open = true;
-            }
-            KeyCode::Char('p') if ctrl => {
-                self.palette_open = true;
-                self.palette_input.clear();
-                self.palette_selected = 0;
-            }
-            KeyCode::Char('f') if ctrl => {
-                self.search_open = true;
-                self.search_query.clear();
-                self.search_hit = None;
-                self.cache_width = 0;
-            }
-            KeyCode::Char('y') if ctrl => {
-                let last_assistant = self
-                    .messages
-                    .iter()
-                    .rev()
-                    .find(|m| m.kind == Kind::Assistant && !m.pending);
-                if let Some(msg) = last_assistant {
-                    copy_to_clipboard(&msg.body);
-                    let len = msg.body.chars().count();
-                    self.push(Message::note(format!(
-                        "Copied the last response to the clipboard ({len} characters)."
-                    )));
-                } else {
-                    self.push(Message::error("No response to copy."));
-                }
-            }
-            KeyCode::Char('t') if ctrl => {
-                self.show_reasoning = !self.show_reasoning;
-                self.cache_width = 0;
-                self.save_config();
-                let state = if self.show_reasoning {
-                    "visible"
-                } else {
-                    "hidden"
-                };
-                self.push(Message::note(format!("Reasoning is {state}.")));
-            }
+            KeyCode::F(2) => self.stats_open = true,
+            KeyCode::Char('g') if ctrl => self.stats_open = true,
+            KeyCode::Char('p') if ctrl => self.open_palette(),
+            KeyCode::Char('f') if ctrl => self.open_search(""),
+            KeyCode::Char('y') if ctrl => self.copy_last_response(false),
+            KeyCode::Char('t') if ctrl => self.toggle_reasoning(),
             KeyCode::Esc => {
                 if self.streaming {
                     self.stop();
@@ -1180,14 +1085,8 @@ impl App {
                 self.cursor = self.input.chars().count();
                 self.ensure_input_cursor_visible();
             }
-            KeyCode::F(1) => {
-                self.help = true;
-                self.help_scroll = 0;
-            }
-            KeyCode::Char('?') if self.input.is_empty() => {
-                self.help = true;
-                self.help_scroll = 0;
-            }
+            KeyCode::F(1) => self.open_help(),
+            KeyCode::Char('?') if self.input.is_empty() => self.open_help(),
             KeyCode::Char(ch) if !ctrl => {
                 self.interrupt_pending = false;
                 self.insert(&ch.to_string());
@@ -1290,11 +1189,11 @@ impl App {
         if self.delete_input_selection() {
             return;
         }
-        self.push_input_undo();
         let mut chars: Vec<char> = self.input.chars().collect();
         if self.cursor >= chars.len() {
             return;
         }
+        self.push_input_undo();
         chars.remove(self.cursor);
         self.input = chars.into_iter().collect();
         self.history_pos = None;
@@ -1414,17 +1313,8 @@ impl App {
         let from_conv: Vec<String> = self
             .messages
             .iter()
-            .filter_map(|message| {
-                if message.kind == Kind::User {
-                    Some(if let Some(idx) = message.body.find(" [joint: ") {
-                        message.body[..idx].to_string()
-                    } else {
-                        message.body.clone()
-                    })
-                } else {
-                    None
-                }
-            })
+            .filter(|message| message.kind == Kind::User)
+            .map(|message| message.body.clone())
             .collect();
         if from_conv.is_empty() {
             self.history.clone()
@@ -1505,17 +1395,18 @@ impl App {
         if title.is_empty() || self.session_picker_selected == 0 {
             return;
         }
-        let items = history::list();
+        let items = self.sessions();
         let Some(item) = items.get(self.session_picker_selected - 1) else {
             return;
         };
         if item.id == self.conv.id {
             self.conv.title = title.clone();
             self.conv.title_custom = true;
-            let _ = history::save(&mut self.conv);
+            let _ = self.save_conv();
         } else if let Some(mut conv) = history::load(&item.path) {
             conv.title = title.clone();
             conv.title_custom = true;
+            self.invalidate_sessions();
             let _ = history::save(&mut conv);
         }
         self.update_session_preview();
@@ -1530,7 +1421,7 @@ impl App {
             }
             return;
         }
-        let items = history::list();
+        let items = self.sessions();
         let Some(item) = items.get(self.session_picker_selected - 1) else {
             return;
         };
@@ -1633,42 +1524,20 @@ impl App {
     }
 
     fn setup_move(&mut self, delta: isize) {
-        let count = if self.setup_field == 0 {
-            self.setup_key.chars().count()
-        } else {
-            self.setup_endpoint.chars().count()
-        };
-        let cursor = if self.setup_field == 0 {
-            self.setup_key_cursor
-        } else {
-            self.setup_endpoint_cursor
-        } as isize;
-        self.setup_set_cursor((cursor + delta).clamp(0, count as isize) as usize);
+        let (value, cursor) = self.setup_parts();
+        let count = value.chars().count() as isize;
+        *cursor = (*cursor as isize + delta).clamp(0, count) as usize;
     }
 
-    fn setup_set_cursor(&mut self, cursor: usize) {
-        let count = if self.setup_field == 0 {
-            self.setup_key.chars().count()
-        } else {
-            self.setup_endpoint.chars().count()
-        };
-        let cursor = cursor.min(count);
-        if self.setup_field == 0 {
-            self.setup_key_cursor = cursor;
-        } else {
-            self.setup_endpoint_cursor = cursor;
-        }
+    fn setup_set_cursor(&mut self, at: usize) {
+        let (value, cursor) = self.setup_parts();
+        *cursor = at.min(value.chars().count());
     }
 
-    fn setup_replace(&mut self, value: String) {
-        let cursor = value.chars().count();
-        if self.setup_field == 0 {
-            self.setup_key = value;
-            self.setup_key_cursor = cursor;
-        } else {
-            self.setup_endpoint = value;
-            self.setup_endpoint_cursor = cursor;
-        }
+    fn setup_replace(&mut self, text: String) {
+        let (value, cursor) = self.setup_parts();
+        *cursor = text.chars().count();
+        *value = text;
         self.setup_error.clear();
     }
 }

@@ -5,15 +5,17 @@ pub(in crate::ui) fn inline_spans(text: &str, base_color: Color) -> Vec<Span<'st
     inline_with_links(text, base_color).0
 }
 
-pub(in crate::ui) fn inline_with_links(
-    text: &str,
-    base_color: Color,
-) -> (Vec<Span<'static>>, Vec<(usize, usize, String)>) {
-    let (spans, links) = inline_spans_inner(text, base_color);
-    (spans, links)
+fn math_span(raw: &[char]) -> Span<'static> {
+    let raw: String = raw.iter().collect();
+    Span::styled(
+        clean_latex_math(raw.trim()),
+        Style::default()
+            .fg(paint().yellow)
+            .add_modifier(Modifier::BOLD),
+    )
 }
 
-fn inline_spans_inner(
+pub(in crate::ui) fn inline_with_links(
     text: &str,
     base_color: Color,
 ) -> (Vec<Span<'static>>, Vec<(usize, usize, String)>) {
@@ -50,7 +52,7 @@ fn inline_spans_inner(
     }
 
     while i < len {
-        // 1. Inline code: `...`
+        // Inline code: `...`
         if chars[i] == '`' {
             flush!();
             if let Some(close) = chars[i + 1..].iter().position(|&c| c == '`') {
@@ -68,7 +70,7 @@ fn inline_spans_inner(
             }
         }
 
-        // 2. Links: [label](url)
+        // Links: [label](url)
         if chars[i] == '[' {
             if let Some(close_bracket) = chars[i + 1..].iter().position(|&c| c == ']') {
                 let label_end = i + 1 + close_bracket;
@@ -104,83 +106,52 @@ fn inline_spans_inner(
             }
         }
 
-        // 3. Escaped dollar: \$
+        // Escaped dollar: \$
         if chars[i] == '\\' && i + 1 < len && chars[i + 1] == '$' {
             buf.push('$');
             i += 2;
             continue;
         }
 
-        // 4. Inline math expressions with \( ... \)
+        // Inline math: \( ... \)
         if chars[i] == '\\' && i + 1 < len && chars[i + 1] == '(' {
             let rest = &chars[i + 2..];
             if let Some(close_rel) = rest.windows(2).position(|w| w[0] == '\\' && w[1] == ')') {
                 flush!();
-                let math_raw: String = rest[..close_rel].iter().collect();
-                let cleaned = clean_latex_math(math_raw.trim());
-                spans.push(Span::styled(
-                    cleaned,
-                    Style::default()
-                        .fg(paint().yellow)
-                        .add_modifier(Modifier::BOLD),
-                ));
+                spans.push(math_span(&rest[..close_rel]));
                 i += 2 + close_rel + 2;
                 continue;
             }
         }
 
-        // 5. Inline math expressions with $$ ... $$
+        // Inline math: $$ ... $$
         if chars[i] == '$' && i + 1 < len && chars[i + 1] == '$' {
             let rest = &chars[i + 2..];
             if let Some(close_rel) = rest.windows(2).position(|w| w[0] == '$' && w[1] == '$') {
                 flush!();
-                let math_raw: String = rest[..close_rel].iter().collect();
-                let cleaned = clean_latex_math(math_raw.trim());
-                spans.push(Span::styled(
-                    cleaned,
-                    Style::default()
-                        .fg(paint().yellow)
-                        .add_modifier(Modifier::BOLD),
-                ));
+                spans.push(math_span(&rest[..close_rel]));
                 i += 2 + close_rel + 2;
                 continue;
             }
         }
 
-        // 6. Inline math expressions with $ ... $
-        if chars[i] == '$' {
-            if i + 1 < len && chars[i + 1] != '$' && !chars[i + 1].is_whitespace() {
-                let mut close_idx = None;
-                let mut j = i + 1;
-                while j < len {
-                    if chars[j] == '$' && chars[j - 1] != '\\' {
-                        if !chars[j - 1].is_whitespace() {
-                            if j + 1 == len || !chars[j + 1].is_ascii_digit() {
-                                close_idx = Some(j);
-                                break;
-                            }
-                        }
-                    }
-                    j += 1;
-                }
-
-                if let Some(end) = close_idx {
-                    flush!();
-                    let math_raw: String = chars[i + 1..end].iter().collect();
-                    let cleaned = clean_latex_math(math_raw.trim());
-                    spans.push(Span::styled(
-                        cleaned,
-                        Style::default()
-                            .fg(paint().yellow)
-                            .add_modifier(Modifier::BOLD),
-                    ));
-                    i = end + 1;
-                    continue;
-                }
+        // Inline math: $ ... $, but not prices such as "$5 and $10".
+        if chars[i] == '$' && i + 1 < len && chars[i + 1] != '$' && !chars[i + 1].is_whitespace() {
+            let close = (i + 1..len).find(|&j| {
+                chars[j] == '$'
+                    && chars[j - 1] != '\\'
+                    && !chars[j - 1].is_whitespace()
+                    && (j + 1 == len || !chars[j + 1].is_ascii_digit())
+            });
+            if let Some(end) = close {
+                flush!();
+                spans.push(math_span(&chars[i + 1..end]));
+                i = end + 1;
+                continue;
             }
         }
 
-        // 7. Strikethrough: ~~
+        // Strikethrough: ~~
         if i + 1 < len && chars[i] == '~' && chars[i + 1] == '~' {
             flush!();
             strike = !strike;
@@ -188,7 +159,7 @@ fn inline_spans_inner(
             continue;
         }
 
-        // 4. Bold + italic: ***
+        // Bold + italic: ***
         if i + 2 < len && chars[i] == '*' && chars[i + 1] == '*' && chars[i + 2] == '*' {
             flush!();
             bold = !bold;
@@ -197,7 +168,7 @@ fn inline_spans_inner(
             continue;
         }
 
-        // 5. Bold: ** or __
+        // Bold: ** or __
         if i + 1 < len
             && ((chars[i] == '*' && chars[i + 1] == '*')
                 || (chars[i] == '_' && chars[i + 1] == '_'))
@@ -208,7 +179,7 @@ fn inline_spans_inner(
             continue;
         }
 
-        // 6. Italic: * or _
+        // Italic: * or _
         if chars[i] == '*'
             || (chars[i] == '_'
                 && (i == 0 || chars[i - 1] == ' ' || i + 1 == len || chars[i + 1] == ' '))

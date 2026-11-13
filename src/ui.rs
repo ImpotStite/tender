@@ -13,12 +13,12 @@ use crate::theme::{Theme, ThemeId};
 mod markdown;
 mod overlays;
 
-use markdown::{
-    apply_search_highlight, fence_sizes, push_markdown_folded, CODE_COPY_DONE, CODE_COPY_ICON,
-    FOLD_CODE_LINES,
-};
 #[cfg(test)]
 use markdown::push_markdown;
+use markdown::{
+    apply_search_highlight, fence_sizes, push_markdown_folded, CodeBlocks, LinkHits,
+    CODE_COPY_DONE, CODE_COPY_ICON, FOLD_CODE_LINES,
+};
 #[cfg(test)]
 use markdown::{
     clean_latex_math, highlight_code_line, inline_spans, is_table_row, is_table_separator,
@@ -36,6 +36,13 @@ fn bind_theme(theme: Theme) {
 
 fn paint() -> Theme {
     PAINT.with(|cell| cell.get())
+}
+
+#[derive(Default)]
+struct Rendered {
+    lines: Vec<Line<'static>>,
+    code_blocks: CodeBlocks,
+    links: LinkHits,
 }
 
 const HELP_KEYS: [(&str, &str); 27] = [
@@ -83,7 +90,10 @@ const HELP_KEYS: [(&str, &str); 27] = [
         "choose a palette, session, menu, or command suggestion",
     ),
     ("click a link", "open the URL in the browser"),
-    ("scrollbar", "click or drag the bar to scroll the conversation"),
+    (
+        "scrollbar",
+        "click or drag the bar to scroll the conversation",
+    ),
 ];
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -104,7 +114,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         app.sug_i = 0;
     }
     let extra = (area.height as usize).saturating_sub(9);
-    let max_input_rows = extra.saturating_add(1).min(12).max(1);
+    let max_input_rows = extra.saturating_add(1).clamp(1, 12);
     let mut input_rows = input.lines.len().clamp(1, max_input_rows);
     input_rows = input_rows.min(extra + 1).max(1);
     let avail = extra.saturating_sub(input_rows - 1);
@@ -117,8 +127,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if !app.help && suggestions.len() > sug_n && sug_n > 1 && sug_n + 1 > avail {
         sug_n -= 1;
     }
-    let more =
-        usize::from(!app.help && suggestions.len() > sug_n && sug_n > 0 && sug_n + 1 <= avail);
+    let more = usize::from(!app.help && suggestions.len() > sug_n && sug_n > 0 && sug_n < avail);
     let max_input_scroll = input.lines.len().saturating_sub(input_rows);
     if app.input_view_scroll > max_input_scroll {
         app.input_view_scroll = max_input_scroll;
@@ -147,11 +156,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         rows[2],
         app,
         &input,
-        &suggestions,
-        sug_n,
-        more == 1,
-        input_rows,
-        input_scroll,
+        DockState {
+            suggestions: &suggestions,
+            sug_n,
+            more: more == 1,
+            input_rows,
+            input_scroll,
+        },
     );
     if app.help {
         draw_help(frame, area, app);
@@ -425,11 +436,7 @@ fn draw_header_brand(frame: &mut Frame, area: Rect, app: &mut App) {
         clip(&app.model, (width / 2).max(8))
     };
     let effort = format!(" {} ", app.effort);
-    let stop = if app.streaming {
-        Some(" Stop ")
-    } else {
-        None
-    };
+    let stop = if app.streaming { Some(" Stop ") } else { None };
     let right_w = display_width(&effort) + 1;
     let mut x = area.x;
     let mut spans = Vec::new();
@@ -567,8 +574,7 @@ fn draw_header_meta(frame: &mut Frame, area: Rect, app: &mut App) {
     );
     let right = format!(" {theme_name} ");
     let right_w = display_width(&right);
-    let used =
-        display_width("  context ") + bar_w + display_width(&left_tail) + right_w;
+    let used = display_width("  context ") + bar_w + display_width(&left_tail) + right_w;
     let mut spans = vec![
         Span::styled(
             "  context ",
@@ -583,7 +589,9 @@ fn draw_header_meta(frame: &mut Frame, area: Rect, app: &mut App) {
         " ".repeat(gap),
         Style::default().bg(theme.surface),
     ));
-    let theme_x = area.x.saturating_add((width.saturating_sub(right_w)) as u16);
+    let theme_x = area
+        .x
+        .saturating_add((width.saturating_sub(right_w)) as u16);
     push_chrome(
         app,
         area.y,
@@ -627,7 +635,11 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     let text_width = (area.width as usize).saturating_sub(4).max(8);
     refresh_cache(app, text_width);
-    let (dynamic, pending_blocks, pending_links) = pending_lines(app, text_width);
+    let Rendered {
+        lines: dynamic,
+        code_blocks: pending_blocks,
+        links: pending_links,
+    } = pending_lines(app, text_width);
     let static_len = app.cache_lines.len();
     let total = static_len + dynamic.len();
     let view = area.height as usize;
@@ -716,7 +728,12 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
         Paragraph::new(visible).style(Style::default().bg(theme.bg).fg(theme.fg)),
         text_area,
     );
-    app.scroll_bar = Rect::new(area.x + area.width.saturating_sub(1), area.y, 1, area.height);
+    app.scroll_bar = Rect::new(
+        area.x + area.width.saturating_sub(1),
+        area.y,
+        1,
+        area.height,
+    );
     app.scroll_total = total;
     draw_bar(frame, area, app.scroll, total, view, true, paint().bg);
 
@@ -803,9 +820,10 @@ fn refresh_cache(app: &mut App, width: usize) {
     {
         return;
     }
-    let mut lines = vec![Line::from("")];
-    let mut code_blocks = Vec::new();
-    let mut links = Vec::new();
+    let mut out = Rendered {
+        lines: vec![Line::from("")],
+        ..Rendered::default()
+    };
     let mut queue = Vec::new();
     let mut folds = Vec::new();
     const FOLD_MESSAGE_LINES: usize = 24;
@@ -819,19 +837,11 @@ fn refresh_cache(app: &mut App, width: usize) {
             })
             .map(|(index, _)| index)
             .collect();
-        let start = lines.len();
-        let code_at = code_blocks.len();
-        push_message(
-            &mut lines,
-            message,
-            width,
-            app.show_reasoning,
-            false,
-            &mut code_blocks,
-            &mut links,
-            &folded,
-        );
-        for (fence, (line_idx, _)) in code_blocks[code_at..].iter().enumerate() {
+        let start = out.lines.len();
+        let code_at = out.code_blocks.len();
+        push_message(&mut out, message, width, app.show_reasoning, false, &folded);
+        let lines = &mut out.lines;
+        for (fence, (line_idx, _)) in out.code_blocks[code_at..].iter().enumerate() {
             if sizes.get(fence).copied().unwrap_or(0) > FOLD_CODE_LINES {
                 folds.push((*line_idx, FoldKey::Code(msg_index, fence)));
             }
@@ -868,9 +878,9 @@ fn refresh_cache(app: &mut App, width: usize) {
             }
         }
     }
-    app.cache_lines = lines;
-    app.cache_code_blocks = code_blocks;
-    app.cache_links = links;
+    app.cache_lines = out.lines;
+    app.cache_code_blocks = out.code_blocks;
+    app.cache_links = out.links;
     app.cache_queue = queue;
     app.cache_folds = folds;
     app.cache_width = width;
@@ -879,47 +889,32 @@ fn refresh_cache(app: &mut App, width: usize) {
     app.cache_stable = stable;
 }
 
-fn pending_lines(
-    app: &App,
-    width: usize,
-) -> (
-    Vec<Line<'static>>,
-    Vec<(usize, String)>,
-    Vec<(usize, u16, u16, String)>,
-) {
-    let mut lines = Vec::new();
-    let mut code_blocks = Vec::new();
-    let mut links = Vec::new();
+fn pending_lines(app: &App, width: usize) -> Rendered {
+    let mut out = Rendered::default();
     if let Some(message) = app.messages.last() {
         if message.kind == Kind::Assistant && message.pending {
-            push_message(
-                &mut lines,
-                message,
-                width,
-                app.show_reasoning,
-                true,
-                &mut code_blocks,
-                &mut links,
-                &[],
-            );
+            push_message(&mut out, message, width, app.show_reasoning, true, &[]);
         }
     }
-    (lines, code_blocks, links)
+    out
 }
 
 fn push_message(
-    lines: &mut Vec<Line<'static>>,
+    out: &mut Rendered,
     message: &Message,
     width: usize,
     show_reasoning: bool,
     animate: bool,
-    code_blocks: &mut Vec<(usize, String)>,
-    links: &mut Vec<(usize, u16, u16, String)>,
     folded_fences: &[usize],
 ) {
+    let Rendered {
+        lines,
+        code_blocks,
+        links,
+    } = out;
     let (label, color) = match message.kind {
         Kind::User => ("You", paint().purple),
-        Kind::Assistant => (crate::APP_SHORT, paint().cyan),
+        Kind::Assistant => (crate::APP_NAME, paint().cyan),
         Kind::Queued => ("Queued", paint().yellow),
         Kind::Note => ("Note", paint().muted),
         Kind::Error => ("Error", paint().red),
@@ -927,18 +922,11 @@ fn push_message(
     let meta = if message.kind == Kind::Queued {
         "click to cancel".to_string()
     } else {
-        match (message.tokens_in, message.tokens_out) {
-            (Some(inn), Some(out)) => {
-                if let Some(cached) = message.tokens_cached {
-                    if cached > 0 {
-                        format!("{inn} (cache: {cached}) → {out}")
-                    } else {
-                        format!("{inn} → {out}")
-                    }
-                } else {
-                    format!("{inn} → {out}")
-                }
+        match (message.tokens_in, message.tokens_out, message.tokens_cached) {
+            (Some(inn), Some(out), Some(cached)) if cached > 0 => {
+                format!("{inn} (cache: {cached}) → {out}")
             }
+            (Some(inn), Some(out), _) => format!("{inn} → {out}"),
             _ => String::new(),
         }
     };
@@ -1058,7 +1046,10 @@ fn draw_toast_stack(frame: &mut Frame, area: Rect, app: &mut App) {
     let n = app.toasts.len().min(max_n);
     let start = app.toasts.len() - n;
     let y0 = area.y + area.height.saturating_sub(n as u16 + reserve);
-    let bar_w = area.width.saturating_sub(if app.stick { 1 } else { 32 }).max(20);
+    let bar_w = area
+        .width
+        .saturating_sub(if app.stick { 1 } else { 32 })
+        .max(20);
     for (i, (text, _)) in app.toasts.iter().enumerate().skip(start) {
         let vis = i - start;
         let y = y0 + vis as u16;
@@ -1162,7 +1153,7 @@ pub fn anim_phase() -> (bool, u64) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    ((ms / 520) % 2 == 0, ((ms / 280) % 4) as u64)
+    ((ms / 520).is_multiple_of(2), ((ms / 280) % 4) as u64)
 }
 
 fn blink() -> bool {
@@ -1329,6 +1320,11 @@ fn main() {
             "α + β ≤ γ"
         );
         assert_eq!(clean_latex_math("\\sqrt{16}"), "√(16)");
+        assert_eq!(clean_latex_math("\\sqrt[3]{8}"), "³√(8)");
+        assert_eq!(clean_latex_math("x^{-1}"), "x⁻¹");
+        assert_eq!(clean_latex_math("e^{\\pi}"), "e^(π)");
+        assert_eq!(clean_latex_math("\\left\\{ x \\right\\}"), "{ x }");
+        assert_eq!(clean_latex_math("\\left( x \\right."), "( x ");
     }
 
     #[test]
@@ -1437,25 +1433,17 @@ Check: $5437 \times 1 + 453 \times (-12) = 5437 - 5436 = 1$ ✓
             tokens_out: None,
             tokens_cached: None,
         };
-        let mut lines = Vec::new();
-        let mut code_blocks = Vec::new();
-        let mut links = Vec::new();
-        push_message(
-            &mut lines,
-            &message,
-            60,
-            false,
-            false,
-            &mut code_blocks,
-            &mut links,
-            &[],
-        );
-        assert!(lines.iter().any(|line| {
+        let mut out = Rendered::default();
+        push_message(&mut out, &message, 60, false, false, &[]);
+        assert!(out.lines.iter().any(|line| {
             line.spans
                 .iter()
                 .any(|span| span.content.as_ref() == CODE_COPY_ICON)
         }));
-        assert!(code_blocks.iter().any(|(_, body)| body == "Hello from Tender."));
+        assert!(out
+            .code_blocks
+            .iter()
+            .any(|(_, body)| body == "Hello from Tender."));
     }
 
     #[test]
@@ -1500,11 +1488,9 @@ Check: $5437 \times 1 + 453 \times (-12) = 5437 - 5436 = 1$ ✓
             "folded fence should keep the header only, got {}",
             lines.len()
         );
-        assert!(lines.iter().any(|line| {
-            line.spans
-                .iter()
-                .any(|span| span.content.contains('+'))
-        }));
+        assert!(lines
+            .iter()
+            .any(|line| { line.spans.iter().any(|span| span.content.contains('+')) }));
     }
 
     #[test]
@@ -1512,7 +1498,7 @@ Check: $5437 \times 1 + 453 \times (-12) = 5437 - 5436 = 1$ ✓
         use crate::theme::{Theme, ThemeId};
         for &id in ThemeId::all() {
             let theme = Theme::get(id);
-            assert_eq!(theme.id, id);
+            assert_ne!(theme.bg, theme.fg);
             assert_eq!(ThemeId::parse(id.as_str()), Some(id));
         }
     }
