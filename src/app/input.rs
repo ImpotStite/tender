@@ -63,13 +63,22 @@ impl App {
                 if self.try_list_click(pos) {
                     return;
                 }
+                if self.try_chrome_click(pos) {
+                    return;
+                }
                 if self.try_jump_bottom(pos) {
+                    return;
+                }
+                if self.try_queue_click(pos) {
                     return;
                 }
                 if !self.in_input(pos) && self.try_open_link_at(pos) {
                     return;
                 }
                 if self.try_copy_code_at(pos) {
+                    return;
+                }
+                if self.try_fold_click(pos) {
                     return;
                 }
                 if self.try_scroll_bar(pos) {
@@ -185,6 +194,44 @@ impl App {
         true
     }
 
+    fn try_fold_click(&mut self, pos: (u16, u16)) -> bool {
+        if self.help
+            || self.palette_open
+            || self.setup_open
+            || self.stats_open
+            || self.session_picker_open
+            || self.choice_menu.is_some()
+        {
+            return false;
+        }
+        let Some(index) = self
+            .fold_hits
+            .iter()
+            .find(|hit| hit.contains(pos))
+            .map(|hit| hit.index)
+        else {
+            return false;
+        };
+        let Some(key) = self.fold_keys.get(index).copied() else {
+            return false;
+        };
+        match key {
+            crate::app::FoldKey::Message(msg) => {
+                if !self.expanded_messages.remove(&msg) {
+                    self.expanded_messages.insert(msg);
+                }
+            }
+            crate::app::FoldKey::Code(msg, fence) => {
+                let pair = (msg, fence);
+                if !self.expanded_code.remove(&pair) {
+                    self.expanded_code.insert(pair);
+                }
+            }
+        }
+        self.cache_width = 0;
+        true
+    }
+
     fn try_jump_bottom(&mut self, pos: (u16, u16)) -> bool {
         let hit = self.jump_bottom;
         if hit.width == 0
@@ -197,9 +244,98 @@ impl App {
             return false;
         }
         self.stick = true;
+        self.notify_ready = false;
         self.clear_selection();
         self.clear_input_selection();
         true
+    }
+
+    fn try_chrome_click(&mut self, pos: (u16, u16)) -> bool {
+        if self.help
+            || self.palette_open
+            || self.setup_open
+            || self.stats_open
+            || self.session_picker_open
+            || self.choice_menu.is_some()
+        {
+            return false;
+        }
+        let Some(hit) = self
+            .chrome_hits
+            .iter()
+            .copied()
+            .find(|hit| hit.contains(pos))
+        else {
+            return false;
+        };
+        match hit.kind {
+            ClickKind::HeaderModel => self.open_model_menu(),
+            ClickKind::HeaderEffort => self.open_choice_menu(ChoiceMenu::Effort),
+            ClickKind::HeaderTheme => self.open_choice_menu(ChoiceMenu::Theme),
+            ClickKind::Stop => {
+                if self.streaming {
+                    self.stop();
+                    self.toast("Generation stopped.");
+                }
+            }
+            ClickKind::FooterPalette => {
+                self.palette_open = true;
+                self.palette_input.clear();
+                self.palette_selected = 0;
+            }
+            ClickKind::FooterStats => self.stats_open = true,
+            ClickKind::FooterSessions => self.open_session_picker(),
+            ClickKind::FooterSearch => {
+                self.search_open = true;
+                self.search_query.clear();
+                self.search_hit = None;
+                self.cache_width = 0;
+            }
+            ClickKind::FooterHelp => {
+                self.help = true;
+                self.help_scroll = 0;
+            }
+            ClickKind::Toast => self.toast = None,
+            _ => return false,
+        }
+        true
+    }
+
+    fn try_queue_click(&mut self, pos: (u16, u16)) -> bool {
+        if self.help
+            || self.palette_open
+            || self.setup_open
+            || self.stats_open
+            || self.session_picker_open
+            || self.choice_menu.is_some()
+        {
+            return false;
+        }
+        let Some(index) = self
+            .queue_hits
+            .iter()
+            .find(|hit| hit.contains(pos))
+            .map(|hit| hit.index)
+        else {
+            return false;
+        };
+        self.dismiss_queued(index);
+        true
+    }
+
+    fn dismiss_queued(&mut self, index: usize) {
+        if index >= self.messages.len() || self.messages[index].kind != Kind::Queued {
+            return;
+        }
+        let body = self.messages.remove(index).body;
+        if let Some(pos) = self.message_queue.iter().position(|text| text == &body) {
+            self.message_queue.remove(pos);
+        }
+        self.cache_width = 0;
+        self.push(Message::note(format!(
+            "Queued message cancelled: {}",
+            clip_note(&body)
+        )));
     }
 
     fn try_list_click(&mut self, pos: (u16, u16)) -> bool {
@@ -240,6 +376,7 @@ impl App {
                 self.sug_i = hit.index;
                 self.complete();
             }
+            _ => {}
         }
         true
     }
@@ -331,6 +468,7 @@ impl App {
             .get(self.choice_selected)
             .map(|(_, action)| action.clone());
         self.choice_menu = None;
+        self.choice_filter.clear();
         if let Some(action) = action {
             self.execute_palette_action(action);
         }
@@ -701,8 +839,14 @@ impl App {
         if let Some(menu) = self.choice_menu {
             let count = self.choice_options(menu).len();
             match key.code {
-                KeyCode::Esc => self.choice_menu = None,
-                KeyCode::Char('c') if ctrl => self.choice_menu = None,
+                KeyCode::Esc => {
+                    self.choice_menu = None;
+                    self.choice_filter.clear();
+                }
+                KeyCode::Char('c') if ctrl => {
+                    self.choice_menu = None;
+                    self.choice_filter.clear();
+                }
                 KeyCode::Up => {
                     if count > 0 {
                         self.choice_selected = if self.choice_selected == 0 {
@@ -718,18 +862,39 @@ impl App {
                     }
                 }
                 KeyCode::Enter => self.confirm_choice(),
+                KeyCode::Backspace if menu == ChoiceMenu::Model => {
+                    self.choice_filter.pop();
+                    self.choice_selected = 0;
+                }
+                KeyCode::Char(ch) if menu == ChoiceMenu::Model && !ctrl => {
+                    self.choice_filter.push(ch);
+                    self.choice_selected = 0;
+                }
                 _ => {}
             }
             return;
         }
 
         if self.session_picker_open {
+            if let Some(title) = self.session_rename.as_mut() {
+                match key.code {
+                    KeyCode::Esc => self.session_rename = None,
+                    KeyCode::Enter => self.apply_session_rename(),
+                    KeyCode::Backspace => {
+                        title.pop();
+                    }
+                    KeyCode::Char(ch) if !ctrl => title.push(ch),
+                    _ => {}
+                }
+                return;
+            }
             let items = history::list();
             let count = items.len() + 1;
             match key.code {
                 KeyCode::Esc | KeyCode::Right => {
                     self.session_picker_open = false;
                     self.session_picker_preview = None;
+                    self.session_rename = None;
                 }
                 KeyCode::Up => {
                     if self.session_picker_selected > 0 {
@@ -747,6 +912,17 @@ impl App {
                 KeyCode::Char('n') | KeyCode::Char('N') => {
                     self.session_picker_selected = 0;
                     self.confirm_session();
+                }
+                KeyCode::Char('r') | KeyCode::Char('R') => {
+                    if self.session_picker_selected == 0 {
+                        return;
+                    }
+                    if let Some(item) = items.get(self.session_picker_selected - 1) {
+                        self.session_rename = Some(item.title.clone());
+                    }
+                }
+                KeyCode::Char('e') | KeyCode::Char('E') => {
+                    self.export_selected_session();
                 }
                 KeyCode::Char('d') | KeyCode::Delete => {
                     if self.session_picker_selected == 0 {
@@ -824,22 +1000,27 @@ impl App {
                 KeyCode::Esc => {
                     self.search_open = false;
                     self.search_query.clear();
+                    self.search_hit = None;
                     self.cache_width = 0;
                 }
-                KeyCode::Enter => {
-                    self.scroll_to_next_search_match();
-                }
+                KeyCode::Enter if shift => self.scroll_to_search_match(-1),
+                KeyCode::Enter => self.scroll_to_search_match(1),
+                KeyCode::F(3) if shift => self.scroll_to_search_match(-1),
+                KeyCode::F(3) => self.scroll_to_search_match(1),
                 KeyCode::Backspace => {
                     self.search_query.pop();
+                    self.search_hit = None;
                     self.cache_width = 0;
                 }
                 KeyCode::Char('c') if ctrl => {
                     self.search_open = false;
                     self.search_query.clear();
+                    self.search_hit = None;
                     self.cache_width = 0;
                 }
                 KeyCode::Char(ch) if !ctrl => {
                     self.search_query.push(ch);
+                    self.search_hit = None;
                     self.cache_width = 0;
                 }
                 _ => {}
@@ -868,6 +1049,8 @@ impl App {
             KeyCode::Char('r') if ctrl && !shift => self.regenerate(),
             KeyCode::Char('z') if ctrl && !shift => self.undo_input(),
             KeyCode::Char('o') if ctrl => self.open_session_picker(),
+            KeyCode::F(3) if shift => self.scroll_to_search_match(-1),
+            KeyCode::F(3) => self.scroll_to_search_match(1),
             KeyCode::F(2) => {
                 self.stats_open = true;
             }
@@ -882,6 +1065,7 @@ impl App {
             KeyCode::Char('f') if ctrl => {
                 self.search_open = true;
                 self.search_query.clear();
+                self.search_hit = None;
                 self.cache_width = 0;
             }
             KeyCode::Char('y') if ctrl => {
@@ -1271,11 +1455,75 @@ impl App {
         }
         self.push_input_undo();
         let index = self.sug_i.min(suggestions.len() - 1);
-        let selected = &suggestions[index].0;
-        self.input = format!("{} ", selected);
-        self.cursor = self.input.chars().count();
+        let selected = suggestions[index].0.clone();
+        if let Some(mention) = crate::files::current_mention(&self.input, self.cursor) {
+            let chars: Vec<char> = self.input.chars().collect();
+            let end = self.cursor.min(chars.len());
+            let start = end.saturating_sub(mention.chars().count());
+            let mut next: String = chars[..start].iter().collect();
+            next.push_str(&selected);
+            next.push(' ');
+            next.extend(chars[end..].iter());
+            self.cursor = start + selected.chars().count() + 1;
+            self.input = next;
+        } else {
+            self.input = format!("{selected} ");
+            self.cursor = self.input.chars().count();
+        }
         self.sug_i = 0;
         self.ensure_input_cursor_visible();
+    }
+
+    fn apply_session_rename(&mut self) {
+        let Some(title) = self.session_rename.take() else {
+            return;
+        };
+        let title = title.trim().to_string();
+        if title.is_empty() || self.session_picker_selected == 0 {
+            return;
+        }
+        let items = history::list();
+        let Some(item) = items.get(self.session_picker_selected - 1) else {
+            return;
+        };
+        if item.id == self.conv.id {
+            self.conv.title = title.clone();
+            self.conv.title_custom = true;
+            let _ = history::save(&mut self.conv);
+        } else if let Some(mut conv) = history::load(&item.path) {
+            conv.title = title.clone();
+            conv.title_custom = true;
+            let _ = history::save(&mut conv);
+        }
+        self.update_session_preview();
+        self.push(Message::note(format!("Title updated: {title}.")));
+    }
+
+    fn export_selected_session(&mut self) {
+        if self.session_picker_selected == 0 {
+            match history::export(&self.conv) {
+                Ok(path) => self.push(Message::note(format!("Exported: {}.", path.display()))),
+                Err(err) => self.push(Message::error(err)),
+            }
+            return;
+        }
+        let items = history::list();
+        let Some(item) = items.get(self.session_picker_selected - 1) else {
+            return;
+        };
+        let conv = if item.id == self.conv.id {
+            self.conv.clone()
+        } else {
+            let Some(conv) = history::load(&item.path) else {
+                self.push(Message::error("Could not read the conversation."));
+                return;
+            };
+            conv
+        };
+        match history::export(&conv) {
+            Ok(path) => self.push(Message::note(format!("Exported: {}.", path.display()))),
+            Err(err) => self.push(Message::error(err)),
+        }
     }
 
     fn on_setup_key(&mut self, key: KeyEvent) {

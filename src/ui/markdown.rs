@@ -35,11 +35,50 @@ fn push_inline_line(
     lines.push(Line::from(spans));
 }
 
+pub(super) const FOLD_CODE_LINES: usize = 12;
+
+pub(super) fn fence_sizes(body: &str) -> Vec<usize> {
+    let mut sizes = Vec::new();
+    let mut in_code = false;
+    let mut n = 0usize;
+    for raw in body.split('\n') {
+        if raw.trim_start().starts_with("```") {
+            if in_code {
+                sizes.push(n);
+                in_code = false;
+                n = 0;
+            } else {
+                in_code = true;
+                n = 0;
+            }
+            continue;
+        }
+        if in_code {
+            n += 1;
+        }
+    }
+    if in_code {
+        sizes.push(n);
+    }
+    sizes
+}
+
+#[cfg(test)]
 pub(super) fn push_markdown(
     lines: &mut Vec<Line<'static>>,
     body: &str,
     width: usize,
     color: Color,
+) -> (Vec<(usize, String)>, Vec<(usize, u16, u16, String)>) {
+    push_markdown_folded(lines, body, width, color, &[])
+}
+
+pub(super) fn push_markdown_folded(
+    lines: &mut Vec<Line<'static>>,
+    body: &str,
+    width: usize,
+    color: Color,
+    folded_fences: &[usize],
 ) -> (Vec<(usize, String)>, Vec<(usize, u16, u16, String)>) {
     let mut in_code = false;
     let mut code_lang = String::new();
@@ -50,6 +89,7 @@ pub(super) fn push_markdown(
     let mut links = Vec::new();
     let raw_lines: Vec<&str> = body.split('\n').collect();
     let mut i = 0;
+    let mut fence_idx = 0usize;
 
     while i < raw_lines.len() {
         let raw = raw_lines[i];
@@ -63,10 +103,32 @@ pub(super) fn push_markdown(
                     .unwrap_or("")
                     .trim()
                     .to_lowercase();
+                let mut n = 0usize;
+                let mut j = i + 1;
+                while j < raw_lines.len() && !raw_lines[j].trim_start().starts_with("```") {
+                    n += 1;
+                    j += 1;
+                }
+                let collapse = n > FOLD_CODE_LINES && folded_fences.contains(&fence_idx);
                 code_line_num = 1;
                 code_header = lines.len();
                 code_body.clear();
-                lines.push(code_header_line(width, &code_lang, false));
+                lines.push(code_header_line(
+                    width,
+                    &code_lang,
+                    false,
+                    collapse.then_some(n),
+                ));
+                if collapse {
+                    let inner: Vec<String> = raw_lines[i + 1..j]
+                        .iter()
+                        .map(|line| (*line).to_string())
+                        .collect();
+                    code_blocks.push((code_header, inner.join("\n")));
+                    fence_idx += 1;
+                    i = if j < raw_lines.len() { j + 1 } else { j };
+                    continue;
+                }
                 in_code = true;
             } else {
                 let bar_len = (width + 2).saturating_sub(4).max(4);
@@ -79,6 +141,7 @@ pub(super) fn push_markdown(
                 code_lang.clear();
                 code_body.clear();
                 code_line_num = 1;
+                fence_idx += 1;
             }
             i += 1;
             continue;
@@ -422,13 +485,20 @@ pub(super) fn push_markdown(
     (code_blocks, links)
 }
 
-fn code_header_line(width: usize, lang: &str, copied: bool) -> Line<'static> {
+fn code_header_line(
+    width: usize,
+    lang: &str,
+    copied: bool,
+    folded: Option<usize>,
+) -> Line<'static> {
     let badge = if lang.is_empty() {
         " code ".to_string()
     } else {
         format!(" {lang} ")
     };
+    let fold = folded.map(|n| format!(" +{n} "));
     let badge_w = display_width(&badge);
+    let fold_w = fold.as_ref().map(|text| display_width(text)).unwrap_or(0);
     let icon = if copied {
         CODE_COPY_DONE
     } else {
@@ -436,9 +506,9 @@ fn code_header_line(width: usize, lang: &str, copied: bool) -> Line<'static> {
     };
     let icon_w = display_width(icon);
     let bar_len = (width + 2)
-        .saturating_sub(4 + badge_w + 1 + icon_w + 2)
+        .saturating_sub(4 + badge_w + fold_w + 1 + icon_w + 2)
         .max(2);
-    Line::from(vec![
+    let mut spans = vec![
         Span::styled("  ┌─", Style::default().fg(paint().blue)),
         Span::styled(
             badge,
@@ -446,16 +516,28 @@ fn code_header_line(width: usize, lang: &str, copied: bool) -> Line<'static> {
                 .fg(paint().cyan)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled("─".repeat(bar_len), Style::default().fg(paint().blue)),
-        Span::styled(" ", Style::default().fg(paint().blue)),
-        Span::styled(
-            icon.to_string(),
+    ];
+    if let Some(fold) = fold {
+        spans.push(Span::styled(
+            fold,
             Style::default()
-                .fg(if copied { paint().green } else { paint().cyan })
+                .fg(paint().yellow)
                 .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" ┐", Style::default().fg(paint().blue)),
-    ])
+        ));
+    }
+    spans.push(Span::styled(
+        "─".repeat(bar_len),
+        Style::default().fg(paint().blue),
+    ));
+    spans.push(Span::styled(" ", Style::default().fg(paint().blue)));
+    spans.push(Span::styled(
+        icon.to_string(),
+        Style::default()
+            .fg(if copied { paint().green } else { paint().cyan })
+            .add_modifier(Modifier::BOLD),
+    ));
+    spans.push(Span::styled(" ┐", Style::default().fg(paint().blue)));
+    Line::from(spans)
 }
 
 pub(super) fn parse_ordered_list(s: &str) -> Option<(&str, &str)> {

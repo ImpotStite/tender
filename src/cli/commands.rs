@@ -19,11 +19,12 @@ impl Repl {
                     &self.model,
                     &self.default_system_prompt,
                 );
+                self.conv.effort = self.effort.clone();
                 println!(
                     "{DIM}Started a new conversation. The previous one is still in history.{RESET}\n"
                 );
             }
-            "/history" | "/hist" | "/historique" => self.list_conversations(),
+            "/history" | "/hist" | "/historique" | "/sessions" => self.list_conversations(),
             "/open" | "/ouvrir" | "/o" => self.open_conversation(arg),
             "/delete" | "/supprimer" | "/suppr" | "/del" => self.delete_conversation(arg),
             "/export" | "/exp" => self.export_conversation(arg),
@@ -66,6 +67,7 @@ impl Repl {
                     println!("{YELLOW}Available levels: {}{RESET}\n", EFFORTS.join(", "));
                 } else {
                     self.effort = arg.to_string();
+                    self.conv.effort = self.effort.clone();
                     self.save_settings();
                     println!("{DIM}Effort: {}.{RESET}\n", self.effort);
                 }
@@ -83,8 +85,13 @@ impl Repl {
                     println!("{DIM}Max output: {} tokens.{RESET}\n", self.max_tokens);
                 }
             }
-            "/models" | "/modeles" => self.show_models(),
-            "/model" | "/modele" => self.change_model(arg),
+            "/model" | "/models" | "/modele" | "/modeles" | "/modèle" | "/modèles" => {
+                if arg.is_empty() {
+                    self.show_models();
+                } else {
+                    self.change_model(arg);
+                }
+            }
             "/theme" | "/themes" => self.change_theme(arg),
             "/undo" | "/rewind" => self.undo(),
             "/regen" | "/retry" | "/regenerate" => self.regen(),
@@ -93,13 +100,18 @@ impl Repl {
             "/title" | "/titre" | "/rename" => self.rename(arg),
             "/cost" | "/stats" => self.print_stats(),
             "/search" | "/recherche" | "/cherche" => self.search(arg),
+            "/workspace" | "/ws" | "/cwd" => {
+                let path = std::env::current_dir()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| ".".to_string());
+                println!("{DIM}Workspace: {path}{RESET}\n");
+            }
             "/palette" => println!(
                 "{DIM}The action palette is available in the full-screen interface with Ctrl+P.{RESET}\n"
             ),
             "/setup" | "/config" | "/endpoint" => println!(
                 "{DIM}The API key and endpoint are set in the full-screen interface, on the first launch or with /setup. FORTYTWO_API_KEY and FORTYTWO_BASE_URL override the saved values.{RESET}\n"
             ),
-            "/sessions" => self.list_conversations(),
             _ => println!("{YELLOW}Unknown command. Use /help for the list.{RESET}\n"),
         }
         true
@@ -132,7 +144,7 @@ impl Repl {
     pub(super) fn open_conversation(&mut self, arg: &str) {
         let items = history::list();
         let Some(index) = one_based_index(arg, items.len()) else {
-            println!("{YELLOW}Invalid number. Use /history to list conversations.{RESET}\n");
+            println!("{YELLOW}Invalid number. Use /sessions to list conversations.{RESET}\n");
             return;
         };
         let Some(conv) = history::load(&items[index].path) else {
@@ -147,6 +159,9 @@ impl Repl {
             "{DIM}Resumed “{}” ({} messages).{RESET}\n",
             items[index].title, count
         );
+        if crate::app::EFFORTS.contains(&conv.effort.as_str()) {
+            self.effort = conv.effort.clone();
+        }
         self.conv = conv;
         self.print_transcript();
     }
@@ -278,6 +293,7 @@ impl Repl {
         let mut forked =
             Conversation::new_with_system_prompt(&self.model, self.conv.system_prompt());
         forked.messages = self.conv.messages.clone();
+        forked.effort = self.effort.clone();
         let base = if self.conv.title_custom {
             self.conv.title.clone()
         } else {
@@ -374,7 +390,7 @@ Estimated cost: ${:.4}  (published qwen/qwen3.8-27b rates: ${}/M input, ${}/M ca
     pub(super) fn delete_conversation(&self, arg: &str) {
         let items = history::list();
         let Some(index) = one_based_index(arg, items.len()) else {
-            println!("{YELLOW}Invalid number. Use /history to list conversations.{RESET}\n");
+            println!("{YELLOW}Invalid number. Use /sessions to list conversations.{RESET}\n");
             return;
         };
         if history::remove(&items[index].path) {
@@ -391,7 +407,7 @@ Estimated cost: ${:.4}  (published qwen/qwen3.8-27b rates: ${}/M input, ${}/M ca
         let selected = if !arg.is_empty() && arg.chars().all(|ch| ch.is_ascii_digit()) {
             let items = history::list();
             let Some(index) = one_based_index(arg, items.len()) else {
-                println!("{YELLOW}Invalid number. Use /history to list conversations.{RESET}\n");
+                println!("{YELLOW}Invalid number. Use /sessions to list conversations.{RESET}\n");
                 return;
             };
             match history::load(&items[index].path) {
@@ -451,7 +467,7 @@ Estimated cost: ${:.4}  (published qwen/qwen3.8-27b rates: ${}/M input, ${}/M ca
                 }
             };
         if !models.iter().any(|model| model == arg) {
-            println!("{YELLOW}Unknown model. Use /models to list available models.{RESET}\n");
+            println!("{YELLOW}Unknown model. Use /model to list available models.{RESET}\n");
             return;
         }
         self.model = arg.to_string();

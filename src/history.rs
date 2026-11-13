@@ -1,7 +1,10 @@
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use time::macros::format_description;
+
+static ID_SEQ: AtomicU32 = AtomicU32::new(1);
 
 use crate::api::SYSTEM;
 
@@ -78,6 +81,9 @@ pub struct Conversation {
     pub title: String,
     pub title_custom: bool,
     pub messages: Vec<Entry>,
+    pub scroll: usize,
+    pub stick: bool,
+    pub effort: String,
 }
 
 #[derive(Clone, Debug)]
@@ -188,6 +194,51 @@ pub fn title_of(conv: &Conversation) -> String {
         .unwrap_or_else(|| "(untitled)".to_string())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recency {
+    Today,
+    Yesterday,
+    Older,
+}
+
+impl Recency {
+    pub fn label(self) -> &'static str {
+        match self {
+            Recency::Today => "Today",
+            Recency::Yesterday => "Yesterday",
+            Recency::Older => "Older",
+        }
+    }
+}
+
+pub fn recency(created: &str) -> Recency {
+    let date = created.get(..10).unwrap_or("");
+    if date == today_ymd() {
+        Recency::Today
+    } else if date == yesterday_ymd() {
+        Recency::Yesterday
+    } else {
+        Recency::Older
+    }
+}
+
+fn today_ymd() -> String {
+    ymd_of(time::OffsetDateTime::now_local().ok())
+}
+
+fn yesterday_ymd() -> String {
+    let Some(now) = time::OffsetDateTime::now_local().ok() else {
+        return String::new();
+    };
+    ymd_of(Some(now.saturating_sub(time::Duration::DAY)))
+}
+
+fn ymd_of(when: Option<time::OffsetDateTime>) -> String {
+    let desc = format_description!("[year]-[month]-[day]");
+    when.and_then(|now| now.format(&desc).ok())
+        .unwrap_or_default()
+}
+
 pub fn stamp() -> String {
     let desc = format_description!("[year]-[month]-[day]_[hour]-[minute]-[second]");
     let text = match time::OffsetDateTime::now_local() {
@@ -240,7 +291,8 @@ impl Conversation {
 
     pub fn new_with_system_prompt(model: &str, system_prompt: &str) -> Conversation {
         let stamp = stamp();
-        let id = free_id(stamp.clone());
+        let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
+        let id = free_id(format!("{stamp}-{seq:02}"));
         let created = stamp.replace('_', " ");
         Conversation {
             id,
@@ -254,6 +306,9 @@ impl Conversation {
                 partial: false,
                 reasoning: String::new(),
             }],
+            scroll: 0,
+            stick: true,
+            effort: String::new(),
         }
     }
 
@@ -304,6 +359,9 @@ fn write_conversation(conv: &mut Conversation, folder: &Path) -> Result<(), Stri
         "model": conv.model,
         "title": conv.title,
         "title_custom": conv.title_custom,
+        "scroll": conv.scroll,
+        "stick": conv.stick,
+        "effort": conv.effort,
         "messages": items,
     });
     let bytes = serde_json::to_vec_pretty(&data)
@@ -454,6 +512,16 @@ pub fn load(path: &Path) -> Option<Conversation> {
             .and_then(Value::as_bool)
             .unwrap_or(false),
         messages,
+        scroll: value
+            .get("scroll")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize,
+        stick: value.get("stick").and_then(Value::as_bool).unwrap_or(true),
+        effort: value
+            .get("effort")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
     };
     let auto = title_of(&conv);
     if !conv.title_custom
@@ -576,6 +644,45 @@ mod tests {
     fn cleans_file_component() {
         assert_eq!(file_component("conv 2026-11-04!"), "conv2026-11-04");
         assert_eq!(file_component("@#$%^"), "conversation");
+    }
+
+    #[test]
+    fn recency_groups_today_and_older() {
+        let today = today_ymd();
+        assert_eq!(recency(&format!("{today} 12:00:00")), Recency::Today);
+        assert_eq!(recency("1999-01-01 00:00:00"), Recency::Older);
+    }
+
+    #[test]
+    fn unique_ids_even_in_the_same_second() {
+        let a = Conversation::new("model-x");
+        let b = Conversation::new("model-x");
+        assert_ne!(a.id, b.id);
+        assert!(a.id.contains('-'));
+        assert!(b.id.contains('-'));
+    }
+
+    #[test]
+    fn auto_title_from_first_user_message_and_keeps_scroll() {
+        let folder = std::env::temp_dir().join(format!(
+            "tender-hist-{}-scroll",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        let mut conv = Conversation::new("model-x");
+        conv.messages.push(Entry::user("Explain iterators in rust"));
+        conv.scroll = 9;
+        conv.stick = false;
+        conv.effort = "high".to_string();
+        write_conversation(&mut conv, &folder).unwrap();
+        assert_eq!(conv.title, "Explain iterators in rust");
+        let loaded = load(&folder.join(format!("{}.json", conv.id))).unwrap();
+        assert_eq!(loaded.title, "Explain iterators in rust");
+        assert_eq!(loaded.scroll, 9);
+        assert!(!loaded.stick);
+        assert_eq!(loaded.effort, "high");
+        let _ = fs::remove_dir_all(&folder);
     }
 
     #[test]

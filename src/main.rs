@@ -1,6 +1,7 @@
 mod api;
 mod app;
 mod cli;
+mod files;
 mod history;
 mod runtime;
 mod snapshot;

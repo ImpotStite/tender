@@ -23,84 +23,56 @@ impl App {
             "/quit" | "/q" | "/exit" => self.quit(),
             "/clear" | "/new" | "/nouveau" => {
                 self.stop();
+                self.persist_view();
+                if self
+                    .conv
+                    .messages
+                    .iter()
+                    .any(|entry| entry.role == history::Role::User)
+                {
+                    let _ = history::save(&mut self.conv);
+                }
                 self.messages.clear();
                 self.scroll = 0;
                 self.stick = true;
+                self.notify_ready = false;
+                self.expanded_messages.clear();
+                self.expanded_code.clear();
                 self.conv = self.new_conversation();
                 self.push(Message::note(
                     "Started a new conversation. The previous one is still in history.",
                 ));
             }
-            "/history" | "/hist" | "/historique" => {
-                let items = history::list();
-                if items.is_empty() {
-                    self.push(Message::note(format!(
-                        "No saved conversations. Folder: {}",
-                        history::dir().display()
-                    )));
-                    return;
-                }
-                let mut text = format!("History — {}", history::dir().display());
-                for (index, item) in items.iter().enumerate() {
-                    text.push_str(&format!(
-                        "\n{} {}  {} msg  {}",
-                        format!("{:>3}", index + 1),
-                        item.created,
-                        format!("{:>3}", item.count),
-                        item.title
-                    ));
-                }
-                self.push(Message::note(text));
+            "/history" | "/hist" | "/historique" | "/sessions" => {
+                self.open_session_picker();
             }
             "/open" | "/ouvrir" => {
                 let items = history::list();
                 let Some(index) = pick_index(arg, items.len()) else {
                     self.push(Message::error(
-                        "Invalid number. Use /history to list conversations.",
+                        "Invalid number. Use /sessions to list conversations.",
                     ));
                     return;
                 };
-                if self.streaming {
-                    self.stop();
-                }
-                let Some(conv) = history::load(&items[index].path) else {
+                let item = items[index].clone();
+                let count = item.count;
+                if self.load_listed(&item) {
+                    self.push(Message::note(format!(
+                        "Resumed “{}” ({} messages).",
+                        self.conv.title, count
+                    )));
+                } else {
                     self.push(Message::error(format!(
                         "Could not read: {}",
-                        items[index].path.display()
+                        item.path.display()
                     )));
-                    return;
-                };
-                let count = conv.messages.len().saturating_sub(1);
-                self.pending_user = None;
-                self.messages.clear();
-                for entry in &conv.messages {
-                    match entry.role {
-                        history::Role::System => {}
-                        history::Role::User => {
-                            self.messages.push(Message::user(entry.content.clone()));
-                        }
-                        history::Role::Assistant => {
-                            let mut assistant = Message::assistant();
-                            assistant.body = entry.content.clone();
-                            assistant.reasoning = entry.reasoning.clone();
-                            assistant.pending = false;
-                            self.messages.push(assistant);
-                        }
-                    }
                 }
-                self.conv = conv;
-                self.scroll = 0;
-                self.stick = true;
-                self.push(Message::note(format!(
-                    "Resumed “{}” ({} messages).",
-                    self.conv.title, count
-                )));
             }
             "/delete" | "/supprimer" | "/suppr" | "/del" => {
                 let items = history::list();
                 let Some(index) = pick_index(arg, items.len()) else {
                     self.push(Message::error(
-                        "Invalid number. Use /history to list conversations.",
+                        "Invalid number. Use /sessions to list conversations.",
                     ));
                     return;
                 };
@@ -124,7 +96,7 @@ impl App {
                     let items = history::list();
                     let Some(index) = pick_index(arg, items.len()) else {
                         self.push(Message::error(
-                            "Invalid number. Use /history to list conversations.",
+                            "Invalid number. Use /sessions to list conversations.",
                         ));
                         return;
                     };
@@ -197,7 +169,7 @@ impl App {
                     return;
                 }
                 self.effort = arg.to_string();
-                self.save_config();
+                self.persist_effort();
                 self.push(Message::note(format!("Effort: {}.", self.effort)));
             }
             "/max-tokens" | "/taille" => match arg.parse::<u32>() {
@@ -211,24 +183,14 @@ impl App {
                     api::MAX_OUTPUT_TOKENS
                 ))),
             },
-            "/models" | "/modeles" => {
-                if self.streaming {
-                    self.push(Message::note(
-                        "A response is already in progress. Press Esc to stop it.",
-                    ));
-                    return;
-                }
-                self.announce_models = true;
-                self.spawn_models(true);
-            }
-            "/model" | "/modele" => {
+            "/model" | "/models" | "/modele" | "/modeles" | "/modèle" | "/modèles" => {
                 if arg.is_empty() {
-                    self.open_choice_menu(ChoiceMenu::Model);
+                    self.open_model_menu();
                     return;
                 }
                 if !self.models.is_empty() && !self.models.iter().any(|id| id == arg) {
                     self.push(Message::error(
-                        "Unknown model. Use /models to list available models.",
+                        "Unknown model. Use /model to choose one.",
                     ));
                     return;
                 }
@@ -330,16 +292,27 @@ impl App {
                     self.push(Message::error("No assistant response to copy."));
                 }
             }
-            "/sessions" => {
-                self.open_session_picker();
-            }
             "/cost" | "/stats" => {
                 self.stats_open = true;
+            }
+            "/workspace" | "/ws" | "/cwd" => {
+                if arg.is_empty() {
+                    self.push(Message::note(format!(
+                        "Workspace: {}.",
+                        self.workspace.display()
+                    )));
+                    return;
+                }
+                match self.set_workspace_path(arg) {
+                    Ok(path) => self.push(Message::note(format!("Workspace: {}.", path.display()))),
+                    Err(err) => self.push(Message::error(err)),
+                }
             }
             "/fork" => {
                 let mut forked =
                     Conversation::new_with_system_prompt(&self.model, self.conv.system_prompt());
                 forked.messages = self.conv.messages.clone();
+                forked.effort = self.effort.clone();
                 let base = if self.conv.title_custom {
                     self.conv.title.clone()
                 } else {

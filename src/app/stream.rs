@@ -13,6 +13,17 @@ impl App {
             self.history.push(text.clone());
         }
         self.messages.push(Message::user(text.clone()));
+        if !self
+            .conv
+            .messages
+            .iter()
+            .any(|entry| entry.role == history::Role::User && entry.content == text)
+        {
+            self.conv.messages.push(history::Entry::user(text.clone()));
+        }
+        self.conv.effort = self.effort.clone();
+        self.persist_view();
+        let _ = history::save(&mut self.conv);
         self.begin_stream(text);
     }
 
@@ -77,12 +88,14 @@ impl App {
         };
 
         let mut payload = self.transcript();
-        let already_has_user = payload.last().is_some_and(|item| {
+        let last_is_user = payload.last().is_some_and(|item| {
             item.get("role").and_then(|role| role.as_str()) == Some("user")
-                && item.get("content").and_then(|content| content.as_str()) == Some(text.as_str())
         });
-        if !already_has_user {
-            payload.push(serde_json::json!({"role": "user", "content": text}));
+        if !last_is_user {
+            payload.push(serde_json::json!({
+                "role": "user",
+                "content": crate::files::expand_user(&text, &self.workspace)
+            }));
         }
         let removed = api::trim_chat_messages(&mut payload, api::prompt_budget(self.max_tokens));
         if removed > 0 {
@@ -124,9 +137,10 @@ impl App {
         let mut out = vec![serde_json::json!({ "role": "system", "content": system_text })];
         for message in &self.messages {
             match message.kind {
-                Kind::User => {
-                    out.push(serde_json::json!({ "role": "user", "content": message.body }))
-                }
+                Kind::User => out.push(serde_json::json!({
+                    "role": "user",
+                    "content": crate::files::expand_user(&message.body, &self.workspace)
+                })),
                 Kind::Assistant if !message.body.is_empty() && !message.pending => {
                     out.push(serde_json::json!({ "role": "assistant", "content": message.body }));
                 }
@@ -185,14 +199,9 @@ impl App {
                     self.save_config();
                 }
                 self.booting = false;
-                if self.announce_models {
-                    self.announce_models = false;
-                    if self.models.is_empty() {
-                        self.push(Message::note("No models returned."));
-                    } else {
-                        let list = self.models.join("\n");
-                        self.push(Message::note(format!("Models\n{list}")));
-                    }
+                self.announce_models = false;
+                if self.choice_menu == Some(ChoiceMenu::Model) {
+                    self.open_choice_menu(ChoiceMenu::Model);
                 }
             }
             Delta::ModelsFailed(message) => {
@@ -317,6 +326,9 @@ impl App {
             }
         }
         self.record(false);
+        if !self.stick {
+            self.notify_ready = true;
+        }
 
         if let Some(next_text) = self.message_queue.pop_front() {
             if let Some(pos) = self
@@ -435,10 +447,22 @@ impl App {
             self.copied_code = None;
             changed = true;
         }
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() >= super::TOAST_TTL)
+        {
+            self.toast = None;
+            changed = true;
+        }
         changed
     }
 
     pub(super) fn push(&mut self, message: Message) {
+        if message.kind == Kind::Note {
+            self.toast(message.body);
+            return;
+        }
         let at = match self.messages.last() {
             Some(last) if last.kind == Kind::Assistant && last.pending => {
                 self.messages.len().saturating_sub(1)

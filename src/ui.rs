@@ -6,14 +6,19 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
-use crate::app::{App, Kind, Message, COMMANDS};
+use crate::app::{App, FoldKey, Kind, Message, COMMANDS};
 use crate::text::{self, clip, display_width};
 use crate::theme::{Theme, ThemeId};
 
 mod markdown;
 mod overlays;
 
-use markdown::{apply_search_highlight, push_markdown, CODE_COPY_DONE, CODE_COPY_ICON};
+use markdown::{
+    apply_search_highlight, fence_sizes, push_markdown_folded, CODE_COPY_DONE, CODE_COPY_ICON,
+    FOLD_CODE_LINES,
+};
+#[cfg(test)]
+use markdown::push_markdown;
 #[cfg(test)]
 use markdown::{
     clean_latex_math, highlight_code_line, inline_spans, is_table_row, is_table_separator,
@@ -130,6 +135,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     .split(area);
 
     app.list_hits.clear();
+    app.chrome_hits.clear();
+    app.queue_hits.clear();
+    app.fold_hits.clear();
+    app.fold_keys.clear();
     app.url_hits.clear();
     draw_header(frame, rows[0], app);
     draw_transcript(frame, rows[1], app);
@@ -353,7 +362,37 @@ fn draw_guard(frame: &mut Frame, area: Rect) {
     }
 }
 
-fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
+fn push_chrome(app: &mut App, row: u16, x: u16, width: usize, kind: crate::app::ClickKind) {
+    if width == 0 {
+        return;
+    }
+    app.chrome_hits.push(crate::app::ClickHit {
+        row,
+        x,
+        width: width as u16,
+        kind,
+        index: 0,
+    });
+}
+
+fn add_chrome_span(
+    app: &mut App,
+    spans: &mut Vec<Span<'static>>,
+    x: &mut u16,
+    row: u16,
+    text: String,
+    style: Style,
+    kind: Option<crate::app::ClickKind>,
+) {
+    let w = display_width(&text);
+    if let Some(kind) = kind {
+        push_chrome(app, row, *x, w, kind);
+    }
+    spans.push(Span::styled(text, style));
+    *x = x.saturating_add(w as u16);
+}
+
+fn draw_header(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = app.theme();
     fill(frame, area, theme.surface);
     let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(area);
@@ -363,7 +402,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     }
 }
 
-fn draw_header_brand(frame: &mut Frame, area: Rect, app: &App) {
+fn draw_header_brand(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = app.theme();
     let width = area.width as usize;
     let dot_color = if app.streaming {
@@ -386,51 +425,115 @@ fn draw_header_brand(frame: &mut Frame, area: Rect, app: &App) {
         clip(&app.model, (width / 2).max(8))
     };
     let effort = format!(" {} ", app.effort);
+    let stop = if app.streaming {
+        Some(" Stop ")
+    } else {
+        None
+    };
     let right_w = display_width(&effort) + 1;
-    let mut spans = vec![
-        Span::styled(" ", Style::default().bg(theme.surface)),
-        Span::styled("●", Style::default().fg(dot_color).bg(theme.surface)),
-        Span::styled(
-            " Tender ",
+    let mut x = area.x;
+    let mut spans = Vec::new();
+    add_chrome_span(
+        app,
+        &mut spans,
+        &mut x,
+        area.y,
+        " ".to_string(),
+        Style::default().bg(theme.surface),
+        None,
+    );
+    add_chrome_span(
+        app,
+        &mut spans,
+        &mut x,
+        area.y,
+        "●".to_string(),
+        Style::default().fg(dot_color).bg(theme.surface),
+        None,
+    );
+    add_chrome_span(
+        app,
+        &mut spans,
+        &mut x,
+        area.y,
+        " Tender ".to_string(),
+        Style::default()
+            .fg(theme.fg)
+            .bg(theme.surface)
+            .add_modifier(Modifier::BOLD),
+        None,
+    );
+    add_chrome_span(
+        app,
+        &mut spans,
+        &mut x,
+        area.y,
+        format!(" {model} "),
+        Style::default()
+            .fg(theme.cyan)
+            .bg(theme.surface_hi)
+            .add_modifier(Modifier::BOLD),
+        Some(crate::app::ClickKind::HeaderModel),
+    );
+    add_chrome_span(
+        app,
+        &mut spans,
+        &mut x,
+        area.y,
+        format!(" {status}"),
+        Style::default().fg(theme.muted).bg(theme.surface),
+        None,
+    );
+    if let Some(stop) = stop {
+        add_chrome_span(
+            app,
+            &mut spans,
+            &mut x,
+            area.y,
+            stop.to_string(),
             Style::default()
-                .fg(theme.fg)
-                .bg(theme.surface)
+                .fg(theme.bg)
+                .bg(theme.red)
                 .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!(" {model} "),
-            Style::default()
-                .fg(theme.cyan)
-                .bg(theme.surface_hi)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!(" {status}"),
-            Style::default().fg(theme.muted).bg(theme.surface),
-        ),
-    ];
-    let used = spans
-        .iter()
-        .map(|span| display_width(&span.content))
-        .sum::<usize>()
-        + right_w;
+            Some(crate::app::ClickKind::Stop),
+        );
+    }
+    let used = (x.saturating_sub(area.x) as usize) + right_w;
     let gap = width.saturating_sub(used);
-    spans.push(Span::styled(
+    add_chrome_span(
+        app,
+        &mut spans,
+        &mut x,
+        area.y,
         " ".repeat(gap),
         Style::default().bg(theme.surface),
-    ));
-    spans.push(Span::styled(
+        None,
+    );
+    add_chrome_span(
+        app,
+        &mut spans,
+        &mut x,
+        area.y,
         effort,
         Style::default()
             .fg(theme.bg)
             .bg(theme.yellow)
             .add_modifier(Modifier::BOLD),
-    ));
-    spans.push(Span::styled(" ", Style::default().bg(theme.surface)));
+        Some(crate::app::ClickKind::HeaderEffort),
+    );
+    add_chrome_span(
+        app,
+        &mut spans,
+        &mut x,
+        area.y,
+        " ".to_string(),
+        Style::default().bg(theme.surface),
+        None,
+    );
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn draw_header_meta(frame: &mut Frame, area: Rect, app: &App) {
+fn draw_header_meta(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = app.theme();
     let width = area.width as usize;
     if app.booting {
@@ -462,9 +565,10 @@ fn draw_header_meta(frame: &mut Frame, area: Rect, app: &App) {
         crate::app::format_tokens(last_tokens),
         crate::app::format_tokens(limit)
     );
-    let right = format!("{theme_name} ");
+    let right = format!(" {theme_name} ");
+    let right_w = display_width(&right);
     let used =
-        display_width("  context ") + bar_w + display_width(&left_tail) + display_width(&right);
+        display_width("  context ") + bar_w + display_width(&left_tail) + right_w;
     let mut spans = vec![
         Span::styled(
             "  context ",
@@ -479,9 +583,20 @@ fn draw_header_meta(frame: &mut Frame, area: Rect, app: &App) {
         " ".repeat(gap),
         Style::default().bg(theme.surface),
     ));
+    let theme_x = area.x.saturating_add((width.saturating_sub(right_w)) as u16);
+    push_chrome(
+        app,
+        area.y,
+        theme_x,
+        right_w,
+        crate::app::ClickKind::HeaderTheme,
+    );
     spans.push(Span::styled(
         right,
-        Style::default().fg(theme.muted).bg(theme.surface),
+        Style::default()
+            .fg(theme.cyan)
+            .bg(theme.surface_hi)
+            .add_modifier(Modifier::BOLD),
     ));
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.surface)),
@@ -498,6 +613,9 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
         app.scroll_bar = Rect::default();
         app.scroll_total = 0;
         app.jump_bottom = Rect::default();
+        app.queue_hits.clear();
+        app.fold_hits.clear();
+        app.fold_keys.clear();
         let suggestions = app.suggestions();
         if suggestions.is_empty() {
             draw_welcome(frame, area, app);
@@ -522,6 +640,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     if app.scroll >= max_scroll {
         app.stick = true;
+        app.notify_ready = false;
     }
     app.view_rows = view;
     let end = (app.scroll + view).min(total);
@@ -588,6 +707,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
             });
         }
     }
+    let visible_end = app.scroll + visible.len();
     let text_area = Rect {
         width: area.width.saturating_sub(1),
         ..area
@@ -600,11 +720,48 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
     app.scroll_total = total;
     draw_bar(frame, area, app.scroll, total, view, true, paint().bg);
 
+    app.fold_hits.clear();
+    app.fold_keys.clear();
+    for (line_idx, key) in &app.cache_folds {
+        if *line_idx >= app.scroll && *line_idx < visible_end {
+            let vis = line_idx - app.scroll;
+            let index = app.fold_keys.len();
+            app.fold_keys.push(*key);
+            app.fold_hits.push(crate::app::ClickHit {
+                row: area.y + vis as u16,
+                x: area.x,
+                width: area.width.saturating_sub(1),
+                kind: crate::app::ClickKind::Fold,
+                index,
+            });
+        }
+    }
+
+    app.queue_hits.clear();
+    for (q_start, q_end, msg_index) in &app.cache_queue {
+        for line_idx in *q_start..*q_end {
+            if line_idx >= app.scroll && line_idx < visible_end {
+                let vis = line_idx - app.scroll;
+                app.queue_hits.push(crate::app::ClickHit {
+                    row: area.y + vis as u16,
+                    x: area.x,
+                    width: area.width.saturating_sub(1),
+                    kind: crate::app::ClickKind::Queue,
+                    index: *msg_index,
+                });
+            }
+        }
+    }
+
     app.jump_bottom = Rect::default();
     if !app.stick && total > view {
         let lines_below = total.saturating_sub(app.scroll + view);
         if lines_below > 0 {
-            let pill_text = format!(" ▼ {lines_below} · click to jump ");
+            let pill_text = if app.notify_ready {
+                format!(" ▼ {lines_below} · response ready ")
+            } else {
+                format!(" ▼ {lines_below} · click to jump ")
+            };
             let pill_w = display_width(&pill_text) as u16 + 2;
             let pill_x = area.x + area.width.saturating_sub(pill_w + 3);
             let pill_y = area.y + area.height.saturating_sub(2);
@@ -647,7 +804,21 @@ fn refresh_cache(app: &mut App, width: usize) {
     let mut lines = vec![Line::from("")];
     let mut code_blocks = Vec::new();
     let mut links = Vec::new();
-    for message in &app.messages[..stable] {
+    let mut queue = Vec::new();
+    let mut folds = Vec::new();
+    const FOLD_MESSAGE_LINES: usize = 24;
+    for (msg_index, message) in app.messages[..stable].iter().enumerate() {
+        let sizes = fence_sizes(&message.body);
+        let folded: Vec<usize> = sizes
+            .iter()
+            .enumerate()
+            .filter(|(index, n)| {
+                **n > FOLD_CODE_LINES && !app.expanded_code.contains(&(msg_index, *index))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let start = lines.len();
+        let code_at = code_blocks.len();
         push_message(
             &mut lines,
             message,
@@ -656,11 +827,50 @@ fn refresh_cache(app: &mut App, width: usize) {
             false,
             &mut code_blocks,
             &mut links,
+            &folded,
         );
+        for (fence, (line_idx, _)) in code_blocks[code_at..].iter().enumerate() {
+            if sizes.get(fence).copied().unwrap_or(0) > FOLD_CODE_LINES {
+                folds.push((*line_idx, FoldKey::Code(msg_index, fence)));
+            }
+        }
+        if message.kind == Kind::Queued {
+            queue.push((start, lines.len(), msg_index));
+        }
+        let produced = lines.len().saturating_sub(start);
+        let foldable =
+            matches!(message.kind, Kind::User | Kind::Assistant) && produced > FOLD_MESSAGE_LINES;
+        if foldable {
+            folds.push((start, FoldKey::Message(msg_index)));
+            if !app.expanded_messages.contains(&msg_index) {
+                let keep = start + 4;
+                if lines.len() > keep + 1 {
+                    let hidden = lines.len().saturating_sub(keep + 1);
+                    lines.truncate(keep);
+                    lines.push(with_rail(
+                        Line::from(Span::styled(
+                            format!("▸ +{hidden} lines"),
+                            Style::default()
+                                .fg(paint().yellow)
+                                .add_modifier(Modifier::BOLD),
+                        )),
+                        match message.kind {
+                            Kind::User => paint().purple,
+                            _ => paint().cyan,
+                        },
+                    ));
+                    lines.push(Line::from(""));
+                    folds.push((keep, FoldKey::Message(msg_index)));
+                    folds.retain(|(line, _)| *line < lines.len());
+                }
+            }
+        }
     }
     app.cache_lines = lines;
     app.cache_code_blocks = code_blocks;
     app.cache_links = links;
+    app.cache_queue = queue;
+    app.cache_folds = folds;
     app.cache_width = width;
     app.cache_reasoning = app.show_reasoning;
     app.cache_theme = app.theme_id;
@@ -688,6 +898,7 @@ fn pending_lines(
                 true,
                 &mut code_blocks,
                 &mut links,
+                &[],
             );
         }
     }
@@ -702,6 +913,7 @@ fn push_message(
     animate: bool,
     code_blocks: &mut Vec<(usize, String)>,
     links: &mut Vec<(usize, u16, u16, String)>,
+    folded_fences: &[usize],
 ) {
     let (label, color) = match message.kind {
         Kind::User => ("You", paint().purple),
@@ -710,19 +922,23 @@ fn push_message(
         Kind::Note => ("Note", paint().muted),
         Kind::Error => ("Error", paint().red),
     };
-    let meta = match (message.tokens_in, message.tokens_out) {
-        (Some(inn), Some(out)) => {
-            if let Some(cached) = message.tokens_cached {
-                if cached > 0 {
-                    format!("{inn} (cache: {cached}) → {out}")
+    let meta = if message.kind == Kind::Queued {
+        "click to cancel".to_string()
+    } else {
+        match (message.tokens_in, message.tokens_out) {
+            (Some(inn), Some(out)) => {
+                if let Some(cached) = message.tokens_cached {
+                    if cached > 0 {
+                        format!("{inn} (cache: {cached}) → {out}")
+                    } else {
+                        format!("{inn} → {out}")
+                    }
                 } else {
                     format!("{inn} → {out}")
                 }
-            } else {
-                format!("{inn} → {out}")
             }
+            _ => String::new(),
         }
-        _ => String::new(),
     };
     let chip_fg = if matches!(message.kind, Kind::Note) {
         paint().fg
@@ -767,7 +983,8 @@ fn push_message(
         lines.push(with_rail(Line::from(""), color));
     } else if matches!(message.kind, Kind::User | Kind::Assistant) {
         let mut body_lines = Vec::new();
-        let (blocks, md_links) = push_markdown(&mut body_lines, &body, inner, body_color);
+        let (blocks, md_links) =
+            push_markdown_folded(&mut body_lines, &body, inner, body_color, folded_fences);
         let start = lines.len();
         for line in body_lines {
             lines.push(with_rail(line, color));
@@ -1185,6 +1402,25 @@ Check: $5437 \times 1 + 453 \times (-12) = 5437 - 5436 = 1$ ✓
         assert!(lines
             .iter()
             .any(|l| l.spans.iter().any(|s| s.content.contains("  1 │ "))));
+    }
+
+    #[test]
+    fn folds_long_code_fences() {
+        let body = format!("```rs\n{}```", "fn x() {}\n".repeat(20));
+        assert!(fence_sizes(&body)[0] > FOLD_CODE_LINES);
+        let mut lines = Vec::new();
+        let (blocks, _) = push_markdown_folded(&mut lines, &body, 40, paint().fg, &[0]);
+        assert_eq!(blocks.len(), 1);
+        assert!(
+            lines.len() < 6,
+            "folded fence should keep the header only, got {}",
+            lines.len()
+        );
+        assert!(lines.iter().any(|line| {
+            line.spans
+                .iter()
+                .any(|span| span.content.contains('+'))
+        }));
     }
 
     #[test]

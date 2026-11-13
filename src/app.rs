@@ -1,5 +1,7 @@
+use std::collections::HashSet;
 use std::future::Future;
-use std::time::Instant;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -22,9 +24,12 @@ mod stream;
 
 pub const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-pub const COMMANDS: [(&str, &str); 23] = [
+const TOAST_TTL: Duration = Duration::from_secs(3);
+
+pub const COMMANDS: [(&str, &str); 22] = [
     ("/help", "show help and available commands"),
     ("/sessions", "open the session manager (Left or Ctrl+O)"),
+    ("/workspace", "show or set the folder used by @file mentions"),
     ("/cost", "show API usage and estimated costs"),
     ("/undo", "undo the last turn and restore its prompt"),
     ("/regen", "regenerate the last response"),
@@ -35,7 +40,6 @@ pub const COMMANDS: [(&str, &str); 23] = [
     ("/search", "search this conversation (Ctrl+F)"),
     ("/reasoning", "toggle reasoning display (Ctrl+T)"),
     ("/theme", "choose a theme from the selection menu"),
-    ("/history", "list saved conversations"),
     ("/open", "resume a conversation by number"),
     ("/delete", "delete a saved conversation by number"),
     ("/export", "export a conversation as Markdown"),
@@ -43,7 +47,6 @@ pub const COMMANDS: [(&str, &str); 23] = [
     ("/system", "view or set the global system prompt"),
     ("/effort", "choose reasoning effort from the selection menu"),
     ("/max-tokens", "set the response token limit"),
-    ("/models", "list available models"),
     ("/model", "choose a model from the selection menu"),
     ("/setup", "set the API key and endpoint"),
 ];
@@ -464,12 +467,15 @@ pub struct App {
     pub palette_selected: usize,
     pub choice_menu: Option<ChoiceMenu>,
     pub choice_selected: usize,
+    pub choice_filter: String,
     pub search_open: bool,
     pub search_query: String,
     pub search_matches: usize,
+    pub search_hit: Option<usize>,
     pub session_picker_open: bool,
     pub session_picker_selected: usize,
     pub session_picker_preview: Option<Conversation>,
+    pub session_rename: Option<String>,
     pub stats_open: bool,
     pub interrupt_pending: bool,
     pub message_queue: std::collections::VecDeque<String>,
@@ -527,7 +533,19 @@ pub struct App {
     pub(crate) cache_code_blocks: Vec<(usize, String)>,
     pub(crate) cache_links: Vec<(usize, u16, u16, String)>,
     pub(crate) list_hits: Vec<ClickHit>,
+    pub(crate) chrome_hits: Vec<ClickHit>,
+    pub(crate) queue_hits: Vec<ClickHit>,
+    pub(crate) cache_queue: Vec<(usize, usize, usize)>,
     pub(crate) url_hits: Vec<UrlHit>,
+    pub notify_ready: bool,
+    pub toast: Option<(String, Instant)>,
+    pub workspace: PathBuf,
+    pub workspace_launch: PathBuf,
+    pub(crate) expanded_messages: HashSet<usize>,
+    pub(crate) expanded_code: HashSet<(usize, usize)>,
+    pub(crate) cache_folds: Vec<(usize, FoldKey)>,
+    pub(crate) fold_keys: Vec<FoldKey>,
+    pub(crate) fold_hits: Vec<ClickHit>,
     pub(super) input_anchor: Option<usize>,
     pub(super) input_sel_end: Option<usize>,
     pub(super) selecting_input: bool,
@@ -545,12 +563,30 @@ pub(crate) struct CodeHit {
     pub content: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum FoldKey {
+    Message(usize),
+    Code(usize, usize),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClickKind {
     Palette,
     Session,
     Choice,
     Suggestion,
+    HeaderModel,
+    HeaderEffort,
+    HeaderTheme,
+    Stop,
+    Queue,
+    FooterPalette,
+    FooterStats,
+    FooterSessions,
+    FooterSearch,
+    FooterHelp,
+    Toast,
+    Fold,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -621,7 +657,15 @@ impl App {
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let conv = Conversation::new_with_system_prompt(&model, &default_system_prompt);
+        let mut conv = Conversation::new_with_system_prompt(&model, &default_system_prompt);
+        conv.effort = effort.clone();
+        let workspace_launch = crate::files::workspace_root();
+        let workspace = settings
+            .get("workspace")
+            .and_then(serde_json::Value::as_str)
+            .map(PathBuf::from)
+            .filter(|path| path.is_dir())
+            .unwrap_or_else(|| workspace_launch.clone());
         let messages = Vec::new();
         let mut app = Self {
             rt,
@@ -658,12 +702,15 @@ impl App {
             palette_selected: 0,
             choice_menu: None,
             choice_selected: 0,
+            choice_filter: String::new(),
             search_open: false,
             search_query: String::new(),
             search_matches: 0,
+            search_hit: None,
             session_picker_open: false,
             session_picker_selected: 0,
             session_picker_preview: None,
+            session_rename: None,
             stats_open: false,
             interrupt_pending: false,
             message_queue: std::collections::VecDeque::new(),
@@ -721,7 +768,19 @@ impl App {
             cache_code_blocks: Vec::new(),
             cache_links: Vec::new(),
             list_hits: Vec::new(),
+            chrome_hits: Vec::new(),
+            queue_hits: Vec::new(),
+            cache_queue: Vec::new(),
             url_hits: Vec::new(),
+            notify_ready: false,
+            toast: None,
+            workspace,
+            workspace_launch,
+            expanded_messages: HashSet::new(),
+            expanded_code: HashSet::new(),
+            cache_folds: Vec::new(),
+            fold_keys: Vec::new(),
+            fold_hits: Vec::new(),
             input_anchor: None,
             input_sel_end: None,
             selecting_input: false,
@@ -857,11 +916,58 @@ impl App {
     }
 
     pub fn new_conversation(&self) -> Conversation {
-        Conversation::new_with_system_prompt(&self.model, &self.default_system_prompt)
+        let mut conv =
+            Conversation::new_with_system_prompt(&self.model, &self.default_system_prompt);
+        conv.effort = self.effort.clone();
+        conv
+    }
+
+    pub fn toast(&mut self, text: impl Into<String>) {
+        let flat = text.into().split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut chars = flat.chars();
+        let clipped: String = chars.by_ref().take(120).collect();
+        let body = if chars.next().is_some() {
+            format!("{clipped}…")
+        } else {
+            clipped
+        };
+        self.toast = Some((body, Instant::now()));
+    }
+
+    pub fn toast_text(&self) -> Option<&str> {
+        let (text, at) = self.toast.as_ref()?;
+        if at.elapsed() >= TOAST_TTL {
+            None
+        } else {
+            Some(text.as_str())
+        }
+    }
+
+    pub fn set_workspace_path(&mut self, raw: &str) -> Result<PathBuf, String> {
+        let path = if raw.eq_ignore_ascii_case("reset") {
+            self.workspace_launch.clone()
+        } else {
+            let candidate = PathBuf::from(raw);
+            let resolved = if candidate.is_absolute() {
+                candidate
+            } else {
+                self.workspace_launch.join(candidate)
+            };
+            resolved
+                .canonicalize()
+                .unwrap_or(resolved)
+        };
+        if !path.is_dir() {
+            return Err(format!("Not a folder: {}.", path.display()));
+        }
+        self.workspace = path.clone();
+        self.save_config();
+        Ok(path)
     }
 
     pub fn open_session_picker(&mut self) {
         self.session_picker_open = true;
+        self.session_rename = None;
         let items = history::list();
         self.session_picker_selected = items
             .iter()
@@ -893,11 +999,25 @@ impl App {
             "theme": self.theme_id.as_str(),
             "system_prompt": self.default_system_prompt,
             "draft": self.input,
+            "workspace": self.workspace.to_string_lossy(),
         })
     }
 
     fn persist_settings(&self) -> Result<(), String> {
         history::save_settings(&self.settings_patch())
+    }
+
+    pub(super) fn persist_effort(&mut self) {
+        self.conv.effort = self.effort.clone();
+        self.save_config();
+        if self
+            .conv
+            .messages
+            .iter()
+            .any(|entry| entry.role == history::Role::User)
+        {
+            let _ = history::save(&mut self.conv);
+        }
     }
 
     fn save_config(&mut self) {
@@ -960,12 +1080,16 @@ impl App {
         let mut assistant = history::Entry::assistant(body, partial);
         assistant.reasoning = reasoning;
         self.conv.messages.push(assistant);
+        self.persist_view();
         if let Err(error) = history::save(&mut self.conv) {
             self.push(Message::error(error));
         }
     }
 
     pub fn suggestions(&self) -> Vec<(String, String)> {
+        if let Some(mention) = crate::files::current_mention(&self.input, self.cursor) {
+            return crate::files::suggestions(&self.workspace, &mention);
+        }
         let text = self.input.trim();
         if self.input.contains('\n') {
             return Vec::new();
@@ -980,6 +1104,57 @@ impl App {
         }
 
         Vec::new()
+    }
+
+    pub(super) fn persist_view(&mut self) {
+        self.conv.scroll = self.scroll;
+        self.conv.stick = self.stick;
+    }
+
+    pub(super) fn apply_saved_view(&mut self) {
+        self.scroll = self.conv.scroll;
+        self.stick = self.conv.stick;
+        if self.stick {
+            self.scroll = usize::MAX;
+        }
+    }
+
+    pub(super) fn load_listed(&mut self, item: &history::Listed) -> bool {
+        let Some(mut conv) = history::load(&item.path) else {
+            return false;
+        };
+        self.persist_view();
+        let _ = history::save(&mut self.conv);
+        if self.streaming {
+            self.stop();
+        }
+        self.pending_user = None;
+        self.messages.clear();
+        for entry in &conv.messages {
+            match entry.role {
+                history::Role::User => self.messages.push(Message::user(entry.content.clone())),
+                history::Role::Assistant => {
+                    let mut assistant = Message::assistant();
+                    assistant.body = entry.content.clone();
+                    assistant.reasoning = entry.reasoning.clone();
+                    assistant.pending = false;
+                    self.messages.push(assistant);
+                }
+                _ => {}
+            }
+        }
+        self.model = conv.model.clone();
+        if EFFORTS.contains(&conv.effort.as_str()) {
+            self.effort = conv.effort.clone();
+        } else {
+            conv.effort = self.effort.clone();
+        }
+        self.conv = conv;
+        self.expanded_messages.clear();
+        self.expanded_code.clear();
+        self.apply_saved_view();
+        self.cache_width = 0;
+        true
     }
 
     pub fn drain(&mut self) -> bool {
@@ -1012,6 +1187,15 @@ impl Drop for App {
         }
         if let Some(job) = self.models_job.take() {
             job.abort();
+        }
+        if self
+            .conv
+            .messages
+            .iter()
+            .any(|entry| entry.role == history::Role::User)
+        {
+            self.persist_view();
+            let _ = history::save(&mut self.conv);
         }
     }
 }
@@ -1096,10 +1280,16 @@ mod tests {
             .messages
             .iter()
             .any(|message| message.kind == Kind::Queued));
-        assert!(app
-            .messages
-            .iter()
-            .any(|message| { message.kind == Kind::Note && message.body.contains("cancelled") }));
+        assert!(app.toast_text().unwrap_or("").contains("cancelled"));
+    }
+
+    #[test]
+    fn model_command_aliases_open_the_same_menu() {
+        for name in ["/model", "/models", "/modele", "/modèle"] {
+            let mut app = chat_app();
+            app.command(name);
+            assert_eq!(app.choice_menu, Some(ChoiceMenu::Model), "{name}");
+        }
     }
 
     #[test]
@@ -1120,9 +1310,8 @@ mod tests {
         app.session_picker_selected = 0;
         app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(!app.session_picker_open);
-        assert_eq!(app.messages.len(), 1);
-        assert!(app.messages[0].kind == Kind::Note);
-        assert!(app.messages[0].body.contains("New conversation"));
+        assert!(app.messages.is_empty());
+        assert!(app.toast_text().unwrap_or("").contains("New conversation"));
     }
 
     #[test]
@@ -1133,9 +1322,8 @@ mod tests {
         app.session_picker_selected = 3;
         app.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
         assert!(!app.session_picker_open);
-        assert_eq!(app.messages.len(), 1);
-        assert!(app.messages[0].kind == Kind::Note);
-        assert!(app.messages[0].body.contains("New conversation"));
+        assert!(app.messages.is_empty());
+        assert!(app.toast_text().unwrap_or("").contains("New conversation"));
     }
 
     #[test]
@@ -1157,8 +1345,8 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
         assert!(!app.session_picker_open);
-        assert_eq!(app.messages.len(), 1);
-        assert!(app.messages[0].kind == Kind::Note);
+        assert!(app.messages.is_empty());
+        assert!(app.toast_text().is_some());
     }
 
     #[test]
@@ -1677,5 +1865,282 @@ mod tests {
         app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(app.setup_open);
         assert!(app.setup_error.contains("API key"));
+    }
+
+    #[test]
+    fn history_aliases_open_the_session_picker() {
+        for name in ["/history", "/hist", "/historique", "/sessions"] {
+            let mut app = chat_app();
+            app.command(name);
+            assert!(app.session_picker_open, "{name}");
+        }
+    }
+
+    #[test]
+    fn header_clicks_open_model_effort_and_theme_menus() {
+        let mut app = chat_app();
+        app.chrome_hits.push(ClickHit {
+            row: 0,
+            x: 10,
+            width: 8,
+            kind: ClickKind::HeaderModel,
+            index: 0,
+        });
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 12,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.choice_menu, Some(ChoiceMenu::Model));
+
+        app.choice_menu = None;
+        app.chrome_hits.push(ClickHit {
+            row: 0,
+            x: 40,
+            width: 8,
+            kind: ClickKind::HeaderEffort,
+            index: 0,
+        });
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 42,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.choice_menu, Some(ChoiceMenu::Effort));
+
+        app.choice_menu = None;
+        app.chrome_hits.push(ClickHit {
+            row: 1,
+            x: 60,
+            width: 10,
+            kind: ClickKind::HeaderTheme,
+            index: 0,
+        });
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 64,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.choice_menu, Some(ChoiceMenu::Theme));
+    }
+
+    #[test]
+    fn clicking_stop_halts_generation() {
+        let mut app = chat_app();
+        app.streaming = true;
+        app.chrome_hits.push(ClickHit {
+            row: 20,
+            x: 12,
+            width: 6,
+            kind: ClickKind::Stop,
+            index: 0,
+        });
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 14,
+            row: 20,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!app.streaming);
+        assert!(app
+            .toast_text()
+            .unwrap_or("")
+            .contains("stopped"));
+    }
+
+    #[test]
+    fn clicking_a_queued_message_removes_it() {
+        let mut app = chat_app();
+        app.streaming = true;
+        app.messages.push(Message::queued("later".to_string()));
+        app.message_queue.push_back("later".to_string());
+        app.queue_hits.push(ClickHit {
+            row: 8,
+            x: 0,
+            width: 40,
+            kind: ClickKind::Queue,
+            index: 0,
+        });
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 4,
+            row: 8,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.message_queue.is_empty());
+        assert!(!app
+            .messages
+            .iter()
+            .any(|message| message.kind == Kind::Queued));
+    }
+
+    #[test]
+    fn search_enter_and_shift_enter_move_between_matches() {
+        let mut app = chat_app();
+        app.search_open = true;
+        app.search_query = "hello".to_string();
+        app.cache_lines = vec![
+            Line::from("alpha"),
+            Line::from("hello rust"),
+            Line::from("beta"),
+            Line::from("hello again"),
+        ];
+        app.scroll = 0;
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.search_hit, Some(1));
+        assert_eq!(app.scroll, 0);
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.search_hit, Some(3));
+        assert_eq!(app.scroll, 1);
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        assert_eq!(app.search_hit, Some(1));
+        app.on_key(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE));
+        assert_eq!(app.search_hit, Some(3));
+    }
+
+    #[test]
+    fn typing_filters_the_model_choice_menu() {
+        let mut app = chat_app();
+        app.models = vec![
+            "qwen/qwen3".to_string(),
+            "openai/gpt".to_string(),
+            "qwen/coder".to_string(),
+        ];
+        app.choice_menu = Some(ChoiceMenu::Model);
+        app.on_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert_eq!(app.choice_filter, "q");
+        let options = app.choice_options(ChoiceMenu::Model);
+        assert_eq!(options.len(), 2);
+        assert!(options.iter().all(|(label, _)| label.contains("qwen")));
+    }
+
+    #[test]
+    fn session_picker_r_on_new_row_does_not_rename() {
+        let mut app = chat_app();
+        app.session_picker_open = true;
+        app.session_picker_selected = 0;
+        app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        assert!(app.session_rename.is_none());
+        app.on_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        assert!(app
+            .messages
+            .iter()
+            .any(|message| message.kind == Kind::Error));
+    }
+
+    #[test]
+    fn persist_view_restores_scroll_when_reopening() {
+        let mut app = chat_app();
+        app.scroll = 17;
+        app.stick = false;
+        app.notify_ready = true;
+        app.persist_view();
+        assert_eq!(app.conv.scroll, 17);
+        assert!(!app.conv.stick);
+        app.scroll = 0;
+        app.stick = true;
+        app.apply_saved_view();
+        assert_eq!(app.scroll, 17);
+        assert!(!app.stick);
+    }
+
+    #[test]
+    fn completing_an_at_mention_keeps_the_surrounding_text() {
+        let folder = std::env::temp_dir().join(format!(
+            "tender-ws-{}-mention",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("unique_tender_note.txt"), "hello").unwrap();
+        let mut app = chat_app();
+        app.workspace = folder.clone();
+        app.input = "see @uni please".to_string();
+        app.cursor = 8;
+        app.complete();
+        assert!(app.input.contains("@unique_tender_note.txt"));
+        assert!(app.input.starts_with("see "));
+        assert!(app.input.contains(" please"));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn notes_become_toasts_instead_of_transcript_messages() {
+        let mut app = chat_app();
+        app.push(Message::note("Theme: Engine."));
+        assert!(app.messages.is_empty());
+        assert_eq!(app.toast_text(), Some("Theme: Engine."));
+    }
+
+    #[test]
+    fn footer_chip_opens_the_session_picker() {
+        let mut app = chat_app();
+        app.chrome_hits.push(ClickHit {
+            row: 30,
+            x: 4,
+            width: 12,
+            kind: ClickKind::FooterSessions,
+            index: 0,
+        });
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 6,
+            row: 30,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.session_picker_open);
+    }
+
+    #[test]
+    fn workspace_command_toasts_the_current_folder() {
+        let mut app = chat_app();
+        app.command("/workspace");
+        assert!(app.toast_text().unwrap_or("").contains("Workspace"));
+    }
+
+    #[test]
+    fn new_conversation_keeps_the_current_effort() {
+        let mut app = chat_app();
+        app.effort = "xhigh".to_string();
+        let conv = app.new_conversation();
+        assert_eq!(conv.effort, "xhigh");
+    }
+
+    #[test]
+    fn clicking_a_fold_hit_toggles_expansion() {
+        let mut app = chat_app();
+        app.fold_keys.push(FoldKey::Message(0));
+        app.fold_hits.push(ClickHit {
+            row: 4,
+            x: 0,
+            width: 40,
+            kind: ClickKind::Fold,
+            index: 0,
+        });
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 2,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.expanded_messages.contains(&0));
+        app.fold_keys.push(FoldKey::Message(0));
+        app.fold_hits.push(ClickHit {
+            row: 4,
+            x: 0,
+            width: 40,
+            kind: ClickKind::Fold,
+            index: 0,
+        });
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 2,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!app.expanded_messages.contains(&0));
     }
 }

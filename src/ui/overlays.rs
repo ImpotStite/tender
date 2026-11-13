@@ -43,7 +43,10 @@ pub(super) fn draw_welcome(frame: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(theme.fg).bg(theme.surface),
         )),
         Line::from(Span::styled(
-            format!("  {status} · history local"),
+            format!(
+                "  {status} · {}",
+                clip(&app.workspace.display().to_string(), inner.width as usize - 4)
+            ),
             Style::default().fg(theme.muted).bg(theme.surface),
         )),
         Line::from(Span::styled(
@@ -353,7 +356,7 @@ pub(super) fn paint_input_line(
     let selected = selection.filter(|(a, b)| *a < *b);
     if placeholder {
         spans.push(Span::styled(
-            "Type a message, or / for a command",
+            "Type a message, / for a command, or @ for a file",
             Style::default().fg(paint().muted).bg(bg),
         ));
     } else if selected.is_some() || (absolute == input.cursor_line && blink()) {
@@ -409,9 +412,104 @@ pub(super) fn paint_input_line(
     Line::from(spans)
 }
 
-pub(super) fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
+fn draw_footer_stop(frame: &mut Frame, area: Rect, app: &mut App, dots: &str) {
     let theme = app.theme();
-    let dots = pulse();
+    let mut speed_info = String::new();
+    if let Some(tps) = app.stream_tok_per_sec {
+        if app.stream_rate_estimated {
+            speed_info.push_str(&format!("~{tps:.1} tok/s"));
+        } else {
+            speed_info.push_str(&format!("{tps:.1} tok/s"));
+        }
+    }
+    if let Some(ttft) = app.stream_ttft_ms {
+        if !speed_info.is_empty() {
+            speed_info.push_str(" · ");
+        }
+        speed_info.push_str(&format!("TTFT {ttft}ms"));
+    }
+    let left = if speed_info.is_empty() {
+        format!("  generation{dots}  ")
+    } else {
+        format!("  generation{dots} ({speed_info})  ")
+    };
+    let stop = " Stop ";
+    let hint = if app.interrupt_pending {
+        " input to confirm"
+    } else {
+        " Esc"
+    };
+    let right = if app.session_cached > 0 {
+        format!(
+            " {} (cached: {}) → {} ",
+            app.session_in, app.session_cached, app.session_out
+        )
+    } else {
+        format!(" {} → {} ", app.session_in, app.session_out)
+    };
+    let used = display_width(&left) + display_width(stop) + display_width(hint) + display_width(&right);
+    let gap = (area.width as usize).saturating_sub(used);
+    let mut x = area.x;
+    let mut spans = Vec::new();
+    let push = |spans: &mut Vec<Span>, x: &mut u16, text: String, style: Style| {
+        let w = display_width(&text);
+        spans.push(Span::styled(text, style));
+        *x = x.saturating_add(w as u16);
+    };
+    push(
+        &mut spans,
+        &mut x,
+        left,
+        Style::default().fg(theme.yellow).bg(theme.surface),
+    );
+    let stop_w = display_width(stop);
+    app.chrome_hits.push(crate::app::ClickHit {
+        row: area.y,
+        x,
+        width: stop_w as u16,
+        kind: crate::app::ClickKind::Stop,
+        index: 0,
+    });
+    push(
+        &mut spans,
+        &mut x,
+        stop.to_string(),
+        Style::default()
+            .fg(theme.bg)
+            .bg(theme.red)
+            .add_modifier(Modifier::BOLD),
+    );
+    push(
+        &mut spans,
+        &mut x,
+        hint.to_string(),
+        Style::default().fg(theme.muted).bg(theme.surface),
+    );
+    push(
+        &mut spans,
+        &mut x,
+        " ".repeat(gap),
+        Style::default().bg(theme.surface),
+    );
+    push(
+        &mut spans,
+        &mut x,
+        right,
+        Style::default().fg(theme.muted).bg(theme.surface),
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.surface)),
+        area,
+    );
+}
+
+pub(super) fn draw_footer(frame: &mut Frame, area: Rect, app: &mut App) {
+    let theme = app.theme();
+    if app.streaming && !app.search_open {
+        let dots = pulse();
+        draw_footer_stop(frame, area, app, &dots);
+        return;
+    }
     let left = if app.search_open {
         let match_info = if !app.search_query.is_empty() {
             format!("({} matches) ", app.search_matches)
@@ -419,40 +517,48 @@ pub(super) fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             String::new()
         };
         format!(
-            "  Search: {}▏  {match_info} Enter: next · Esc: close",
+            "  Search: {}▏  {match_info} Enter next · Shift+Enter prev · F3 · Esc",
             app.search_query
         )
-    } else if app.streaming {
-        let mut speed_info = String::new();
-        if let Some(tps) = app.stream_tok_per_sec {
-            if app.stream_rate_estimated {
-                speed_info.push_str(&format!("~{tps:.1} tok/s"));
-            } else {
-                speed_info.push_str(&format!("{tps:.1} tok/s"));
-            }
-        }
-        if let Some(ttft) = app.stream_ttft_ms {
-            if !speed_info.is_empty() {
-                speed_info.push_str(" · ");
-            }
-            speed_info.push_str(&format!("TTFT {ttft}ms"));
-        }
-        let speed_str = if !speed_info.is_empty() {
-            format!(" ({speed_info})")
-        } else {
-            String::new()
-        };
-        let interrupt_hint = if app.interrupt_pending {
-            "  · input to confirm"
-        } else {
-            "  · Esc to stop"
-        };
-        format!("  generation{dots}{speed_str}{interrupt_hint}")
     } else if !app.stick {
         "  End or Esc to return to the bottom".to_string()
     } else {
         String::new()
     };
+    if !app.search_open {
+        if let Some(text) = app.toast_text() {
+        let right = if app.session_cached > 0 {
+            format!(
+                " {} (cached: {}) → {} ",
+                app.session_in, app.session_cached, app.session_out
+            )
+        } else {
+            format!(" {} → {} ", app.session_in, app.session_out)
+        };
+        let left = format!("  {text}");
+        let left_room = (area.width as usize).saturating_sub(display_width(&right));
+        let clipped = clip(&left, left_room);
+        app.chrome_hits.push(crate::app::ClickHit {
+            row: area.y,
+            x: area.x,
+            width: display_width(&clipped) as u16,
+            kind: crate::app::ClickKind::Toast,
+            index: 0,
+        });
+        let line = line_lr(
+            &clipped,
+            Style::default().fg(theme.cyan),
+            &right,
+            Style::default().fg(theme.muted),
+            area.width as usize,
+        );
+        frame.render_widget(
+            Paragraph::new(line).style(Style::default().bg(theme.surface)),
+            area,
+        );
+        return;
+        }
+    }
     if left.is_empty() {
         draw_footer_chips(frame, area, app);
         return;
@@ -485,7 +591,7 @@ pub(super) fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
     );
 }
 
-pub(super) fn draw_footer_chips(frame: &mut Frame, area: Rect, app: &App) {
+pub(super) fn draw_footer_chips(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = app.theme();
     let right = if app.session_cached > 0 {
         format!(
@@ -498,21 +604,37 @@ pub(super) fn draw_footer_chips(frame: &mut Frame, area: Rect, app: &App) {
         String::new()
     };
     let chips = [
-        ("ctrl+p", "palette"),
-        ("f2", "costs"),
-        ("ctrl+o", "sessions"),
-        ("ctrl+f", "search"),
-        ("?", "help"),
+        (
+            "ctrl+p",
+            "palette",
+            crate::app::ClickKind::FooterPalette,
+        ),
+        ("f2", "costs", crate::app::ClickKind::FooterStats),
+        (
+            "ctrl+o",
+            "sessions",
+            crate::app::ClickKind::FooterSessions,
+        ),
+        ("ctrl+f", "search", crate::app::ClickKind::FooterSearch),
+        ("?", "help", crate::app::ClickKind::FooterHelp),
     ];
     let mut spans = vec![Span::styled(" ", Style::default().bg(theme.surface))];
+    let mut x = area.x.saturating_add(1);
     let mut used = 1 + display_width(&right);
-    for (key, label) in chips {
+    for (key, label, kind) in chips {
         let key_s = format!(" {key} ");
         let label_s = format!(" {label} ");
         let need = display_width(&key_s) + display_width(&label_s);
         if used + need > area.width as usize {
             break;
         }
+        app.chrome_hits.push(crate::app::ClickHit {
+            row: area.y,
+            x,
+            width: need as u16,
+            kind,
+            index: 0,
+        });
         spans.push(Span::styled(
             key_s,
             Style::default()
@@ -524,6 +646,7 @@ pub(super) fn draw_footer_chips(frame: &mut Frame, area: Rect, app: &App) {
             label_s,
             Style::default().fg(theme.muted).bg(theme.surface),
         ));
+        x = x.saturating_add(need as u16);
         used += need;
     }
     spans.push(Span::styled(
@@ -739,7 +862,7 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
         .title(" Recent Conversations (Left Arrow / Ctrl+O) ")
         .title_style(Style::default().fg(theme.cyan).add_modifier(Modifier::BOLD))
         .title_bottom(Span::styled(
-            " ↑/↓ Navigate · Enter Load · n New · d Delete · Esc or → Close ",
+            " ↑/↓ · Enter Load · n New · r Rename · e Export · d Delete · Esc ",
             Style::default().fg(theme.muted),
         ))
         .style(Style::default().bg(theme.surface));
@@ -764,10 +887,33 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
 
     let sessions = crate::history::list();
     let count = sessions.len() + 1;
-    let visible_rows = cols[0].height as usize;
     let selected = app.session_picker_selected.min(count.saturating_sub(1));
-    let start_idx = if selected >= visible_rows {
-        selected + 1 - visible_rows
+    enum PickerRow {
+        New,
+        Head(&'static str),
+        Item(usize),
+    }
+    let mut rows = vec![PickerRow::New];
+    let mut last_group = None;
+    for (index, item) in sessions.iter().enumerate() {
+        let group = crate::history::recency(&item.created);
+        if last_group != Some(group) {
+            rows.push(PickerRow::Head(group.label()));
+            last_group = Some(group);
+        }
+        rows.push(PickerRow::Item(index));
+    }
+    let selected_vis = rows
+        .iter()
+        .position(|row| match row {
+            PickerRow::New => selected == 0,
+            PickerRow::Item(index) => selected == index + 1,
+            PickerRow::Head(_) => false,
+        })
+        .unwrap_or(0);
+    let visible_rows = cols[0].height as usize;
+    let start_idx = if selected_vis >= visible_rows {
+        selected_vis + 1 - visible_rows
     } else {
         0
     };
@@ -775,50 +921,69 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
     let mut list_lines = Vec::new();
     for vis in 0..visible_rows {
         let i = start_idx + vis;
-        if i >= count {
+        if i >= rows.len() {
             break;
         }
-        let is_selected = i == selected;
-        let cursor_span = if is_selected {
-            Span::styled(
-                "> ",
-                Style::default().fg(theme.cyan).add_modifier(Modifier::BOLD),
-            )
-        } else {
-            Span::raw("  ")
-        };
-        let mut spans = vec![cursor_span];
-
-        if i == 0 {
-            let label = "+ New conversation";
-            if is_selected {
-                spans.push(Span::styled(
-                    label,
+        match rows[i] {
+            PickerRow::Head(label) => {
+                list_lines.push(Line::from(Span::styled(
+                    format!("  {label}"),
                     Style::default()
-                        .fg(theme.green)
-                        .bg(theme.surface_hi)
+                        .fg(theme.muted)
                         .add_modifier(Modifier::BOLD),
-                ));
-            } else {
-                spans.push(Span::styled(
-                    label,
-                    Style::default()
-                        .fg(theme.green)
-                        .add_modifier(Modifier::BOLD),
-                ));
+                )));
+                continue;
             }
-            list_lines.push(Line::from(spans));
-            app.list_hits.push(crate::app::ClickHit {
-                row: cols[0].y + vis as u16,
-                x: cols[0].x,
-                width: cols[0].width,
-                kind: crate::app::ClickKind::Session,
-                index: 0,
-            });
-            continue;
-        }
-
-        let item = &sessions[i - 1];
+            PickerRow::New => {
+                let is_selected = selected == 0;
+                let mut spans = vec![if is_selected {
+                    Span::styled(
+                        "> ",
+                        Style::default().fg(theme.cyan).add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    Span::raw("  ")
+                }];
+                let label = "+ New conversation";
+                if is_selected {
+                    spans.push(Span::styled(
+                        label,
+                        Style::default()
+                            .fg(theme.green)
+                            .bg(theme.surface_hi)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                } else {
+                    spans.push(Span::styled(
+                        label,
+                        Style::default()
+                            .fg(theme.green)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
+                list_lines.push(Line::from(spans));
+                app.list_hits.push(crate::app::ClickHit {
+                    row: cols[0].y + vis as u16,
+                    x: cols[0].x,
+                    width: cols[0].width,
+                    kind: crate::app::ClickKind::Session,
+                    index: 0,
+                });
+                continue;
+            }
+            PickerRow::Item(index) => {
+                let i = index + 1;
+                let is_selected = i == selected;
+                let cursor_span = if is_selected {
+                    Span::styled(
+                        "> ",
+                        Style::default().fg(theme.cyan).add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    Span::raw("  ")
+                };
+                let mut spans = vec![cursor_span];
+                let item = &sessions[index];
         let is_active = item.id == app.conv.id;
 
         if is_active {
@@ -864,6 +1029,8 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
             kind: crate::app::ClickKind::Session,
             index: i,
         });
+            }
+        }
     }
     frame.render_widget(Paragraph::new(list_lines), cols[0]);
 
@@ -943,6 +1110,30 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
         )));
     }
     frame.render_widget(Paragraph::new(preview_lines), cols[2]);
+
+    if let Some(ref title) = app.session_rename {
+        let prompt = format!(" Rename: {title}▏ ");
+        let box_w = (inner.width.min(60)).max(20);
+        let rect = Rect::new(
+            modal_rect.x + (modal_rect.width.saturating_sub(box_w)) / 2,
+            modal_rect.y + modal_rect.height.saturating_sub(3),
+            box_w,
+            3,
+        );
+        frame.render_widget(Clear, rect);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(theme.yellow))
+            .title(" Rename conversation ")
+            .style(Style::default().bg(theme.surface));
+        let inner_rename = block.inner(rect);
+        frame.render_widget(block, rect);
+        frame.render_widget(
+            Paragraph::new(clip(&prompt, inner_rename.width as usize))
+                .style(Style::default().fg(theme.cyan)),
+            inner_rename,
+        );
+    }
 }
 
 pub(super) fn draw_stats(frame: &mut Frame, area: Rect, app: &App) {
@@ -1168,9 +1359,10 @@ pub(super) fn draw_choice_menu(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = app.theme();
     let items = app.choice_options(menu);
     let title = match menu {
-        ChoiceMenu::Model => " Choose Model ",
-        ChoiceMenu::Effort => " Choose Reasoning Effort ",
-        ChoiceMenu::Theme => " Choose Theme ",
+        ChoiceMenu::Model if app.choice_filter.is_empty() => " Choose Model · type to filter ".to_string(),
+        ChoiceMenu::Model => format!(" Choose Model · {} ", app.choice_filter),
+        ChoiceMenu::Effort => " Choose Reasoning Effort ".to_string(),
+        ChoiceMenu::Theme => " Choose Theme ".to_string(),
     };
     let max_height = area.height.saturating_sub(2).max(1);
     let p_height = ((items.len().min(12) as u16) + 4).min(max_height);
@@ -1189,7 +1381,11 @@ pub(super) fn draw_choice_menu(frame: &mut Frame, area: Rect, app: &mut App) {
         .title(title)
         .title_style(Style::default().fg(theme.cyan).add_modifier(Modifier::BOLD))
         .title_bottom(Span::styled(
-            " ↑/↓ Navigate · Enter Select · Esc Close ",
+            if menu == ChoiceMenu::Model {
+                " Type to filter · ↑/↓ · Enter Select · Esc Close "
+            } else {
+                " ↑/↓ Navigate · Enter Select · Esc Close "
+            },
             Style::default().fg(theme.muted),
         ))
         .style(Style::default().bg(theme.surface));
@@ -1198,6 +1394,9 @@ pub(super) fn draw_choice_menu(frame: &mut Frame, area: Rect, app: &mut App) {
 
     if items.is_empty() {
         let message = match menu {
+            ChoiceMenu::Model if !app.choice_filter.is_empty() => {
+                "No models match that filter."
+            }
             ChoiceMenu::Model => "No models are available yet.",
             ChoiceMenu::Effort => "No effort levels are available.",
             ChoiceMenu::Theme => "No themes are available.",

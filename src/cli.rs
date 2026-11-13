@@ -280,7 +280,12 @@ impl Repl {
             rt,
             client,
             key,
-            conv: Conversation::new_with_system_prompt(&model, &default_system_prompt),
+            conv: {
+                let mut conv =
+                    Conversation::new_with_system_prompt(&model, &default_system_prompt);
+                conv.effort = prefs.effort.clone();
+                conv
+            },
             model,
             effort: prefs.effort,
             max_tokens: prefs.max_tokens,
@@ -430,7 +435,7 @@ impl Repl {
         if !self.saved_note {
             self.saved_note = true;
             println!(
-                "{DIM}Auto-save: {}  (/history to list conversations){RESET}",
+                "{DIM}Auto-save: {}  (/sessions to list conversations){RESET}",
                 history::dir().display()
             );
         }
@@ -480,7 +485,7 @@ fn print_help() {
   /help                 show this help
   /quit                 quit
   /new                  start a new conversation (the current one remains saved)
-  /history              list saved conversations
+  /sessions             list saved conversations
   /open <n>             resume conversation n from history
   /delete <n>           delete a saved conversation
   /export [n]           export a conversation as Markdown (.md)
@@ -488,8 +493,7 @@ fn print_help() {
   /reasoning            show or hide reasoning
   /effort <level>       none, minimal, low, medium, high, xhigh, max
   /max-tokens <number>  set the output limit from 1 to {max_out}
-  /models               list available models
-  /model <id>           switch models
+  /model [id]           switch models (omit the id to list them)
   /theme <name>         engine, monad, tokyo, catppuccin, nord, gruvbox
   /undo                 undo the last turn
   /regen                regenerate the last response
@@ -498,7 +502,7 @@ fn print_help() {
   /title <text>         rename the conversation
   /cost                 show this session's token usage and estimated cost
   /search <text>        search the conversation
-  /sessions             list saved conversations
+  /workspace [path]     show or set the folder used by @file mentions
   /setup                the API key and endpoint are set in the full-screen interface
 
 Conversations are automatically saved in {}.

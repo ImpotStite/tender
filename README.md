@@ -96,7 +96,6 @@ Commands work in both the TUI and CLI:
 | :--- | :--- |
 | /help | Show help and available commands. |
 | /system [text] | View or set the global default system prompt (`/system reset` restores the built-in default). |
-| /history | List saved conversations with dates and message counts. |
 | /open <n> | Resume conversation number n. |
 | /delete <n> | Permanently delete conversation number n from history. |
 | /export [n] | Export the current conversation, or conversation n, as Markdown. |
@@ -104,8 +103,7 @@ Commands work in both the TUI and CLI:
 | /reasoning | Toggle reasoning visibility. |
 | /effort [level] | Set the effort level. In the TUI, omitting the level opens a selection menu. |
 | /max-tokens <n> | Set the response token limit, from 1 to 235929. |
-| /models | List available models. |
-| /model [id] | Switch models. In the TUI, omitting the ID opens a selection menu. |
+| /model [id] | Choose a model. In the TUI, omitting the ID opens the selection menu and refreshes the list. |
 | /theme [name] | Choose a theme. In the TUI, omitting the name opens a selection menu. |
 | /title <text> | Rename the current conversation. |
 | /fork | Create a branch from the current conversation. |
@@ -115,6 +113,7 @@ Commands work in both the TUI and CLI:
 | /cost | Show session token usage and estimated cost. In the TUI, F2 opens the stats panel. |
 | /sessions | Open the visual session manager, or list conversations in the CLI. |
 | /palette | Open the TUI action palette (Ctrl+P). |
+| /workspace [path] | Show or set the folder used by `@file` mentions (`/workspace reset` restores the launch folder). |
 | /setup | Open the API key and endpoint menu. It also appears the first time Tender starts. |
 | /quit | Quit the application. |
 

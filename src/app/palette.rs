@@ -130,21 +130,24 @@ impl App {
 
     pub fn choice_options(&self, menu: ChoiceMenu) -> Vec<(String, PaletteAction)> {
         match menu {
-            ChoiceMenu::Model => self
-                .models
-                .iter()
-                .map(|model| {
-                    let active = if model == &self.model {
-                        " (active)"
-                    } else {
-                        ""
-                    };
-                    (
-                        format!("{model}{active}"),
-                        PaletteAction::SetModel(model.clone()),
-                    )
-                })
-                .collect(),
+            ChoiceMenu::Model => {
+                let filter = self.choice_filter.trim().to_lowercase();
+                self.models
+                    .iter()
+                    .filter(|model| filter.is_empty() || model.to_lowercase().contains(&filter))
+                    .map(|model| {
+                        let active = if model == &self.model {
+                            " (active)"
+                        } else {
+                            ""
+                        };
+                        (
+                            format!("{model}{active}"),
+                            PaletteAction::SetModel(model.clone()),
+                        )
+                    })
+                    .collect()
+            }
             ChoiceMenu::Effort => EFFORTS
                 .iter()
                 .map(|effort| {
@@ -176,7 +179,16 @@ impl App {
         }
     }
 
+    pub fn open_model_menu(&mut self) {
+        self.choice_filter.clear();
+        self.spawn_models(false);
+        self.open_choice_menu(ChoiceMenu::Model);
+    }
+
     pub fn open_choice_menu(&mut self, menu: ChoiceMenu) {
+        if menu != ChoiceMenu::Model {
+            self.choice_filter.clear();
+        }
         let options = self.choice_options(menu);
         self.choice_selected = options
             .iter()
@@ -192,7 +204,7 @@ impl App {
 
     pub fn execute_palette_action(&mut self, action: PaletteAction) {
         match action {
-            PaletteAction::OpenModelMenu => self.open_choice_menu(ChoiceMenu::Model),
+            PaletteAction::OpenModelMenu => self.open_model_menu(),
             PaletteAction::OpenEffortMenu => self.open_choice_menu(ChoiceMenu::Effort),
             PaletteAction::OpenThemeMenu => self.open_choice_menu(ChoiceMenu::Theme),
             PaletteAction::SetModel(model) => {
@@ -208,31 +220,8 @@ impl App {
             }
             PaletteAction::OpenConversation(idx) => {
                 let items = history::list();
-                if let Some(item) = items.get(idx) {
-                    if self.streaming {
-                        self.stop();
-                    }
-                    if let Some(conv) = history::load(&item.path) {
-                        self.pending_user = None;
-                        self.messages.clear();
-                        for entry in &conv.messages {
-                            match entry.role.as_str() {
-                                "user" => self.messages.push(Message::user(entry.content.clone())),
-                                "assistant" => {
-                                    let mut a = Message::assistant();
-                                    a.body = entry.content.clone();
-                                    a.reasoning = entry.reasoning.clone();
-                                    a.pending = false;
-                                    self.messages.push(a);
-                                }
-                                _ => {}
-                            }
-                        }
-                        self.model = conv.model.clone();
-                        self.conv = conv;
-                        self.scroll = usize::MAX;
-                        self.stick = true;
-                        self.cache_width = 0;
+                if let Some(item) = items.get(idx).cloned() {
+                    if self.load_listed(&item) {
                         self.push(Message::note(format!(
                             "Loaded conversation: {}.",
                             item.title
@@ -251,9 +240,21 @@ impl App {
             }
             PaletteAction::NewConversation => {
                 self.stop();
+                self.expanded_messages.clear();
+                self.expanded_code.clear();
+                self.persist_view();
+                if self
+                    .conv
+                    .messages
+                    .iter()
+                    .any(|entry| entry.role == history::Role::User)
+                {
+                    let _ = history::save(&mut self.conv);
+                }
                 self.messages.clear();
                 self.scroll = 0;
                 self.stick = true;
+                self.notify_ready = false;
                 self.conv = self.new_conversation();
                 self.cache_width = 0;
                 self.push(Message::note("New conversation started."));
@@ -270,7 +271,7 @@ impl App {
             }
             PaletteAction::SetEffort(eff) => {
                 self.effort = eff.clone();
-                self.save_config();
+                self.persist_effort();
                 self.push(Message::note(format!("Effort: {eff}.")));
             }
             PaletteAction::ExportMarkdown => match history::export(&self.conv) {
@@ -327,7 +328,7 @@ impl App {
         }
     }
 
-    pub fn scroll_to_next_search_match(&mut self) {
+    pub fn scroll_to_search_match(&mut self, direction: isize) {
         let query = self.search_query.trim().to_lowercase();
         if query.is_empty() {
             return;
@@ -344,15 +345,40 @@ impl App {
             .map(|(idx, _)| idx)
             .collect();
 
+        self.search_matches = match_lines.len();
         if match_lines.is_empty() {
+            self.search_hit = None;
             return;
         }
-        self.search_matches = match_lines.len();
         self.stick = false;
-        if let Some(&next_idx) = match_lines.iter().find(|&&l| l > self.scroll) {
-            self.scroll = next_idx.saturating_sub(2);
-        } else if let Some(&first) = match_lines.first() {
-            self.scroll = first.saturating_sub(2);
+        let target = if direction < 0 {
+            match self.search_hit {
+                Some(current) => match_lines
+                    .iter()
+                    .rev()
+                    .find(|&&line| line < current)
+                    .or(match_lines.last()),
+                None => match_lines
+                    .iter()
+                    .rev()
+                    .find(|&&line| line <= self.scroll)
+                    .or(match_lines.last()),
+            }
+        } else {
+            match self.search_hit {
+                Some(current) => match_lines
+                    .iter()
+                    .find(|&&line| line > current)
+                    .or(match_lines.first()),
+                None => match_lines
+                    .iter()
+                    .find(|&&line| line >= self.scroll)
+                    .or(match_lines.first()),
+            }
+        };
+        if let Some(&line) = target {
+            self.search_hit = Some(line);
+            self.scroll = line.saturating_sub(2);
         }
     }
 }
