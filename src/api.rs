@@ -21,18 +21,38 @@ pub fn prompt_budget(max_output: u32) -> u32 {
 /// Removes the oldest turns after the system message until the prompt fits the budget.
 /// The latest message is always kept. Returns the number of removed messages.
 pub fn trim_chat_messages(messages: &mut Vec<Value>, budget: u32) -> usize {
+    fn text_tokens(text: &str) -> u32 {
+        if text.is_empty() {
+            0
+        } else {
+            ((text.chars().count() as u32) / 4).max(1)
+        }
+    }
+    fn part_tokens(part: &Value) -> u32 {
+        if let Some(text) = part.get("text").and_then(Value::as_str) {
+            return text_tokens(text);
+        }
+        if let Some(url) = part
+            .get("image_url")
+            .and_then(|value| value.get("url"))
+            .and_then(Value::as_str)
+        {
+            return 85 + (url.len() as u32 / 16).max(1);
+        }
+        0
+    }
+    fn content_tokens(content: &Value) -> u32 {
+        match content {
+            Value::String(text) => text_tokens(text),
+            Value::Array(parts) => parts.iter().map(part_tokens).fold(0u32, u32::saturating_add),
+            _ => 0,
+        }
+    }
     fn tokens(messages: &[Value]) -> u32 {
         messages.iter().fold(0u32, |total, message| {
             let extra = message
                 .get("content")
-                .and_then(Value::as_str)
-                .map(|text| {
-                    if text.is_empty() {
-                        0
-                    } else {
-                        ((text.chars().count() as u32) / 4).max(1)
-                    }
-                })
+                .map(content_tokens)
                 .unwrap_or(0);
             total.saturating_add(extra)
         })

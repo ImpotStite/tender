@@ -84,12 +84,14 @@ pub struct Conversation {
     pub scroll: usize,
     pub stick: bool,
     pub effort: String,
+    pub updated: String,
 }
 
 #[derive(Clone, Debug)]
 pub struct Listed {
     pub id: String,
     pub created: String,
+    pub updated: String,
     pub title: String,
     pub count: usize,
     pub path: PathBuf,
@@ -211,8 +213,8 @@ impl Recency {
     }
 }
 
-pub fn recency(created: &str) -> Recency {
-    let date = created.get(..10).unwrap_or("");
+pub fn recency(stamp: &str) -> Recency {
+    let date = stamp.get(..10).unwrap_or("");
     if date == today_ymd() {
         Recency::Today
     } else if date == yesterday_ymd() {
@@ -296,7 +298,7 @@ impl Conversation {
         let created = stamp.replace('_', " ");
         Conversation {
             id,
-            created,
+            created: created.clone(),
             model: model.to_string(),
             title: "(untitled)".to_string(),
             title_custom: false,
@@ -309,6 +311,7 @@ impl Conversation {
             scroll: 0,
             stick: true,
             effort: String::new(),
+            updated: created,
         }
     }
 
@@ -338,6 +341,10 @@ fn write_conversation(conv: &mut Conversation, folder: &Path) -> Result<(), Stri
     fs::create_dir_all(folder)
         .map_err(|err| format!("Could not create {}: {err}", folder.display()))?;
     conv.id = file_component(&conv.id);
+    conv.updated = now_display();
+    if conv.updated.is_empty() {
+        conv.updated = conv.created.clone();
+    }
     if !conv.title_custom || conv.title.trim().is_empty() {
         conv.title = title_of(conv);
         conv.title_custom = false;
@@ -362,6 +369,7 @@ fn write_conversation(conv: &mut Conversation, folder: &Path) -> Result<(), Stri
         "scroll": conv.scroll,
         "stick": conv.stick,
         "effort": conv.effort,
+        "updated": conv.updated,
         "messages": items,
     });
     let bytes = serde_json::to_vec_pretty(&data)
@@ -410,6 +418,13 @@ pub fn list() -> Vec<Listed> {
             .filter(|text| !text.is_empty())
             .unwrap_or(&stem.replace('_', " "))
             .to_string();
+        let updated = value
+            .get("updated")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+            .or_else(|| file_activity(&path))
+            .unwrap_or_else(|| created.clone());
         let title = value
             .get("title")
             .and_then(Value::as_str)
@@ -424,13 +439,21 @@ pub fn list() -> Vec<Listed> {
         found.push(Listed {
             id,
             created,
+            updated,
             title,
             count,
             path,
         });
     }
-    found.sort_by(|left, right| right.id.cmp(&left.id));
+    found.sort_by(cmp_activity);
     found
+}
+
+fn cmp_activity(left: &Listed, right: &Listed) -> std::cmp::Ordering {
+    right
+        .updated
+        .cmp(&left.updated)
+        .then_with(|| right.id.cmp(&left.id))
 }
 
 pub fn load(path: &Path) -> Option<Conversation> {
@@ -486,6 +509,12 @@ pub fn load(path: &Path) -> Option<Conversation> {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let updated = value
+        .get("updated")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| created.clone());
     let id = value
         .get("id")
         .and_then(Value::as_str)
@@ -522,6 +551,7 @@ pub fn load(path: &Path) -> Option<Conversation> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
+        updated,
     };
     let auto = title_of(&conv);
     if !conv.title_custom
@@ -536,6 +566,23 @@ pub fn load(path: &Path) -> Option<Conversation> {
 
 fn time_fallback_id() -> String {
     stamp()
+}
+
+fn now_display() -> String {
+    stamp().replace('_', " ")
+}
+
+fn file_activity(path: &Path) -> Option<String> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    let unix = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64;
+    let utc = time::OffsetDateTime::from_unix_timestamp(unix).ok()?;
+    let offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
+    let local = utc.to_offset(offset);
+    let desc = format_description!("[year]-[month]-[day] [hour]-[minute]-[second]");
+    local.format(&desc).ok()
 }
 
 pub fn remove(path: &Path) -> bool {
@@ -682,7 +729,34 @@ mod tests {
         assert_eq!(loaded.scroll, 9);
         assert!(!loaded.stick);
         assert_eq!(loaded.effort, "high");
+        assert!(!loaded.updated.is_empty());
         let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn activity_sorts_newest_conversations_first() {
+        let today = today_ymd();
+        let newer = Listed {
+            id: "a".into(),
+            created: "2020-01-01 00:00:00".into(),
+            updated: format!("{today} 18:00:00"),
+            title: "new".into(),
+            count: 1,
+            path: PathBuf::from("a.json"),
+        };
+        let older = Listed {
+            id: "b".into(),
+            created: "2024-01-01 00:00:00".into(),
+            updated: "2024-01-01 09:00:00".into(),
+            title: "old".into(),
+            count: 1,
+            path: PathBuf::from("b.json"),
+        };
+        let mut items = vec![older, newer];
+        items.sort_by(cmp_activity);
+        assert_eq!(items[0].id, "a");
+        assert_eq!(recency(&items[0].updated), Recency::Today);
+        assert_eq!(recency(&items[1].updated), Recency::Older);
     }
 
     #[test]

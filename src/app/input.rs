@@ -295,7 +295,11 @@ impl App {
                 self.help = true;
                 self.help_scroll = 0;
             }
-            ClickKind::Toast => self.toast = None,
+            ClickKind::Toast => {
+                if hit.index < self.toasts.len() {
+                    self.toasts.remove(hit.index);
+                }
+            }
             _ => return false,
         }
         true
@@ -499,6 +503,15 @@ impl App {
             self.input_anchor = Some(self.cursor);
         }
         self.move_by(delta);
+        self.input_sel_end = Some(self.cursor);
+        self.clear_selection();
+    }
+
+    fn extend_input_selection_vertical(&mut self, direction: isize) {
+        if self.input_anchor.is_none() {
+            self.input_anchor = Some(self.cursor);
+        }
+        self.move_input_vertical(direction, false);
         self.input_sel_end = Some(self.cursor);
         self.clear_selection();
     }
@@ -1113,6 +1126,8 @@ impl App {
             KeyCode::Delete => self.delete_forward(),
             KeyCode::Left if shift => self.extend_input_selection(-1),
             KeyCode::Right if shift => self.extend_input_selection(1),
+            KeyCode::Up if shift => self.extend_input_selection_vertical(-1),
+            KeyCode::Down if shift => self.extend_input_selection_vertical(1),
             KeyCode::Left => {
                 self.clear_input_selection();
                 if self.input.is_empty() || self.cursor == 0 {
@@ -1359,14 +1374,22 @@ impl App {
             }
             return;
         }
+        self.move_input_vertical(direction, true);
+    }
+
+    fn move_input_vertical(&mut self, direction: isize, recall: bool) {
         let width = self.input_width.max(1);
         let layout = crate::text::layout_input(&self.input, self.cursor, width);
         if direction < 0 && layout.cursor_line == 0 {
-            self.history_older();
+            if recall {
+                self.history_older();
+            }
             return;
         }
         if direction > 0 && layout.cursor_line + 1 >= layout.lines.len() {
-            self.history_newer();
+            if recall {
+                self.history_newer();
+            }
             return;
         }
         let line = (layout.cursor_line as isize + direction) as usize;

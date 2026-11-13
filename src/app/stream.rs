@@ -94,7 +94,7 @@ impl App {
         if !last_is_user {
             payload.push(serde_json::json!({
                 "role": "user",
-                "content": crate::files::expand_user(&text, &self.workspace)
+                "content": crate::files::user_content(&text, &self.workspace)
             }));
         }
         let removed = api::trim_chat_messages(&mut payload, api::prompt_budget(self.max_tokens));
@@ -139,7 +139,7 @@ impl App {
             match message.kind {
                 Kind::User => out.push(serde_json::json!({
                     "role": "user",
-                    "content": crate::files::expand_user(&message.body, &self.workspace)
+                    "content": crate::files::user_content(&message.body, &self.workspace)
                 })),
                 Kind::Assistant if !message.body.is_empty() && !message.pending => {
                     out.push(serde_json::json!({ "role": "assistant", "content": message.body }));
@@ -447,12 +447,7 @@ impl App {
             self.copied_code = None;
             changed = true;
         }
-        if self
-            .toast
-            .as_ref()
-            .is_some_and(|(_, at)| at.elapsed() >= super::TOAST_TTL)
-        {
-            self.toast = None;
+        if self.prune_toasts() {
             changed = true;
         }
         changed

@@ -25,6 +25,7 @@ mod stream;
 pub const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 const TOAST_TTL: Duration = Duration::from_secs(3);
+const TOAST_MAX: usize = 4;
 
 pub const COMMANDS: [(&str, &str); 22] = [
     ("/help", "show help and available commands"),
@@ -538,7 +539,7 @@ pub struct App {
     pub(crate) cache_queue: Vec<(usize, usize, usize)>,
     pub(crate) url_hits: Vec<UrlHit>,
     pub notify_ready: bool,
-    pub toast: Option<(String, Instant)>,
+    pub toasts: Vec<(String, Instant)>,
     pub workspace: PathBuf,
     pub workspace_launch: PathBuf,
     pub(crate) expanded_messages: HashSet<usize>,
@@ -773,7 +774,7 @@ impl App {
             cache_queue: Vec::new(),
             url_hits: Vec::new(),
             notify_ready: false,
-            toast: None,
+            toasts: Vec::new(),
             workspace,
             workspace_launch,
             expanded_messages: HashSet::new(),
@@ -931,16 +932,32 @@ impl App {
         } else {
             clipped
         };
-        self.toast = Some((body, Instant::now()));
+        if let Some((last, at)) = self.toasts.last_mut() {
+            if last == &body {
+                *at = Instant::now();
+                return;
+            }
+        }
+        self.toasts.push((body, Instant::now()));
+        if self.toasts.len() > TOAST_MAX {
+            let extra = self.toasts.len() - TOAST_MAX;
+            self.toasts.drain(..extra);
+        }
     }
 
+    pub fn prune_toasts(&mut self) -> bool {
+        let before = self.toasts.len();
+        self.toasts.retain(|(_, at)| at.elapsed() < TOAST_TTL);
+        before != self.toasts.len()
+    }
+
+    #[cfg(test)]
     pub fn toast_text(&self) -> Option<&str> {
-        let (text, at) = self.toast.as_ref()?;
-        if at.elapsed() >= TOAST_TTL {
-            None
-        } else {
-            Some(text.as_str())
-        }
+        self.toasts
+            .iter()
+            .rev()
+            .find(|(_, at)| at.elapsed() < TOAST_TTL)
+            .map(|(text, _)| text.as_str())
     }
 
     pub fn set_workspace_path(&mut self, raw: &str) -> Result<PathBuf, String> {
@@ -1675,6 +1692,25 @@ mod tests {
     }
 
     #[test]
+    fn shift_up_down_extend_the_input_selection() {
+        let mut app = chat_app();
+        app.input = "hello\nworld".to_string();
+        app.cursor = 0;
+        app.input_width = 40;
+        app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+        assert_eq!(app.cursor, 6);
+        assert_eq!(app.input_selection_range(), Some((0, 6)));
+        assert_eq!(&app.input[0..6], "hello\n");
+        app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+        assert_eq!(app.cursor, 0);
+        assert_eq!(app.input_selection_range(), None);
+        app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+        app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+        assert_eq!(app.cursor, 6);
+        assert_eq!(app.history_pos, None);
+    }
+
+    #[test]
     fn alt_gr_characters_are_inserted_in_the_input() {
         let mut app = chat_app();
         let alt_gr = KeyModifiers::CONTROL | KeyModifiers::ALT;
@@ -2073,6 +2109,32 @@ mod tests {
         app.push(Message::note("Theme: Engine."));
         assert!(app.messages.is_empty());
         assert_eq!(app.toast_text(), Some("Theme: Engine."));
+    }
+
+    #[test]
+    fn toasts_stack_instead_of_replacing() {
+        let mut app = chat_app();
+        app.toast("first");
+        app.toast("second");
+        assert_eq!(app.toasts.len(), 2);
+        assert_eq!(app.toast_text(), Some("second"));
+        app.toast("second");
+        assert_eq!(app.toasts.len(), 2);
+        app.chrome_hits.push(ClickHit {
+            row: 20,
+            x: 0,
+            width: 40,
+            kind: ClickKind::Toast,
+            index: 0,
+        });
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 2,
+            row: 20,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.toasts.len(), 1);
+        assert_eq!(app.toast_text(), Some("second"));
     }
 
     #[test]

@@ -54,7 +54,7 @@ const HELP_KEYS: [(&str, &str); 27] = [
     ("ctrl+y", "copy the response to the clipboard"),
     ("ctrl+shift+c", "copy the selected text"),
     ("ctrl+v", "paste from the clipboard"),
-    ("shift+left/right", "extend the selection in the input"),
+    ("shift+arrows", "extend the selection in the input"),
     ("ctrl+t", "show or hide reasoning"),
     ("ctrl+j", "insert a newline"),
     ("shift+enter", "insert a newline"),
@@ -77,7 +77,7 @@ const HELP_KEYS: [(&str, &str); 27] = [
         "reuse the last prompt as an edit, without removing the conversation",
     ),
     ("ctrl+r", "regenerate the last response"),
-    ("⧉", "click the icon on a code block to copy it"),
+    ("⧉", "click the icon on a response or code block to copy it"),
     (
         "click",
         "choose a palette, session, menu, or command suggestion",
@@ -753,6 +753,8 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
         }
     }
 
+    draw_toast_stack(frame, area, app);
+
     app.jump_bottom = Rect::default();
     if !app.stick && total > view {
         let lines_below = total.saturating_sub(app.scroll + view);
@@ -945,7 +947,12 @@ fn push_message(
     } else {
         paint().bg
     };
-    lines.push(role_row(label, color, chip_fg, &meta, width));
+    let copyable = message.kind == Kind::Assistant && !message.pending && !message.body.is_empty();
+    let row_idx = lines.len();
+    lines.push(role_row(label, color, chip_fg, &meta, copyable));
+    if copyable {
+        code_blocks.push((row_idx, message.body.clone()));
+    }
     if show_reasoning && !message.reasoning.trim().is_empty() {
         lines.push(with_rail(
             Line::from(Span::styled(
@@ -1016,7 +1023,7 @@ fn role_row(
     accent: Color,
     chip_fg: Color,
     meta: &str,
-    _width: usize,
+    copyable: bool,
 ) -> Line<'static> {
     let mut spans = vec![Span::styled(
         format!(" {label} "),
@@ -1031,7 +1038,52 @@ fn role_row(
             Style::default().fg(paint().muted),
         ));
     }
+    if copyable {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(
+            CODE_COPY_ICON,
+            Style::default().fg(paint().muted),
+        ));
+    }
     Line::from(spans)
+}
+
+fn draw_toast_stack(frame: &mut Frame, area: Rect, app: &mut App) {
+    if app.search_open || app.toasts.is_empty() || area.height == 0 {
+        return;
+    }
+    let theme = app.theme();
+    let reserve = if app.stick { 0 } else { 2 };
+    let max_n = area.height.saturating_sub(reserve).max(1) as usize;
+    let n = app.toasts.len().min(max_n);
+    let start = app.toasts.len() - n;
+    let y0 = area.y + area.height.saturating_sub(n as u16 + reserve);
+    let bar_w = area.width.saturating_sub(if app.stick { 1 } else { 32 }).max(20);
+    for (i, (text, _)) in app.toasts.iter().enumerate().skip(start) {
+        let vis = i - start;
+        let y = y0 + vis as u16;
+        let rect = Rect::new(area.x, y, bar_w, 1);
+        let label = format!("  {text} ");
+        frame.render_widget(Clear, rect);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                clip(&label, bar_w as usize),
+                Style::default()
+                    .fg(theme.bg)
+                    .bg(theme.cyan)
+                    .add_modifier(Modifier::BOLD),
+            )))
+            .style(Style::default().bg(theme.cyan)),
+            rect,
+        );
+        app.chrome_hits.push(crate::app::ClickHit {
+            row: y,
+            x: area.x,
+            width: bar_w,
+            kind: crate::app::ClickKind::Toast,
+            index: i,
+        });
+    }
 }
 
 fn with_rail(line: Line<'static>, accent: Color) -> Line<'static> {
@@ -1372,6 +1424,38 @@ Check: $5437 \times 1 + 453 \times (-12) = 5437 - 5436 = 1$ ✓
                 .any(|(_, _, _, url)| url == "https://example.com/a"),
             "expected a click target on the markdown label"
         );
+    }
+
+    #[test]
+    fn assistant_role_row_has_a_copy_icon() {
+        let message = Message {
+            kind: Kind::Assistant,
+            body: "Hello from Tender.".into(),
+            reasoning: String::new(),
+            pending: false,
+            tokens_in: None,
+            tokens_out: None,
+            tokens_cached: None,
+        };
+        let mut lines = Vec::new();
+        let mut code_blocks = Vec::new();
+        let mut links = Vec::new();
+        push_message(
+            &mut lines,
+            &message,
+            60,
+            false,
+            false,
+            &mut code_blocks,
+            &mut links,
+            &[],
+        );
+        assert!(lines.iter().any(|line| {
+            line.spans
+                .iter()
+                .any(|span| span.content.as_ref() == CODE_COPY_ICON)
+        }));
+        assert!(code_blocks.iter().any(|(_, body)| body == "Hello from Tender."));
     }
 
     #[test]

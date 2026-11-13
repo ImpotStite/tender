@@ -525,40 +525,6 @@ pub(super) fn draw_footer(frame: &mut Frame, area: Rect, app: &mut App) {
     } else {
         String::new()
     };
-    if !app.search_open {
-        if let Some(text) = app.toast_text() {
-        let right = if app.session_cached > 0 {
-            format!(
-                " {} (cached: {}) → {} ",
-                app.session_in, app.session_cached, app.session_out
-            )
-        } else {
-            format!(" {} → {} ", app.session_in, app.session_out)
-        };
-        let left = format!("  {text}");
-        let left_room = (area.width as usize).saturating_sub(display_width(&right));
-        let clipped = clip(&left, left_room);
-        app.chrome_hits.push(crate::app::ClickHit {
-            row: area.y,
-            x: area.x,
-            width: display_width(&clipped) as u16,
-            kind: crate::app::ClickKind::Toast,
-            index: 0,
-        });
-        let line = line_lr(
-            &clipped,
-            Style::default().fg(theme.cyan),
-            &right,
-            Style::default().fg(theme.muted),
-            area.width as usize,
-        );
-        frame.render_widget(
-            Paragraph::new(line).style(Style::default().bg(theme.surface)),
-            area,
-        );
-        return;
-        }
-    }
     if left.is_empty() {
         draw_footer_chips(frame, area, app);
         return;
@@ -896,7 +862,7 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
     let mut rows = vec![PickerRow::New];
     let mut last_group = None;
     for (index, item) in sessions.iter().enumerate() {
-        let group = crate::history::recency(&item.created);
+        let group = crate::history::recency(&item.updated);
         if last_group != Some(group) {
             rows.push(PickerRow::Head(group.label()));
             last_group = Some(group);

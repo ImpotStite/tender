@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 const MAX_FILES: usize = 500;
 const MAX_BYTES: u64 = 256 * 1024;
+const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
 const SKIP_DIRS: &[&str] = &[
     ".git",
     "target",
@@ -57,27 +58,57 @@ pub fn suggestions(root: &Path, prefix: &str) -> Vec<(String, String)> {
     out
 }
 
+#[cfg(test)]
 pub fn expand_user(text: &str, root: &Path) -> String {
+    expand_parts(text, root).0
+}
+
+pub fn user_content(text: &str, root: &Path) -> serde_json::Value {
+    let (body, images) = expand_parts(text, root);
+    if images.is_empty() {
+        return serde_json::Value::String(body);
+    }
+    let mut parts = vec![serde_json::json!({ "type": "text", "text": body })];
+    for (mime, bytes) in images {
+        let url = format!("data:{mime};base64,{}", encode_base64(&bytes));
+        parts.push(serde_json::json!({
+            "type": "image_url",
+            "image_url": { "url": url }
+        }));
+    }
+    serde_json::Value::Array(parts)
+}
+
+fn expand_parts(text: &str, root: &Path) -> (String, Vec<(&'static str, Vec<u8>)>) {
     let mentions = mentions(text);
     if mentions.is_empty() {
-        return text.to_string();
+        return (text.to_string(), Vec::new());
     }
     let mut body = text.to_string();
     let mut attached = Vec::new();
+    let mut images = Vec::new();
     for (_, _, token) in &mentions {
-        match read_mention(root, token) {
-            Ok((label, contents)) => {
+        match read_attachment(root, token) {
+            Ok(Attachment::Text { label, contents }) => {
                 attached.push(format!("\n\n<file path=\"{label}\">\n{contents}\n</file>"));
             }
-            Err(_) => {}
+            Ok(Attachment::Image { mime, bytes, .. }) => images.push((mime, bytes)),
+            Err(()) => {}
         }
     }
-    if attached.is_empty() {
-        return body;
+    if !attached.is_empty() {
+        body.push_str("\n\nAttached files:");
+        body.push_str(&attached.join(""));
     }
-    body.push_str("\n\nAttached files:");
-    body.push_str(&attached.join(""));
-    body
+    (body, images)
+}
+
+enum Attachment {
+    Text { label: String, contents: String },
+    Image {
+        mime: &'static str,
+        bytes: Vec<u8>,
+    },
 }
 
 pub fn current_mention(text: &str, cursor: usize) -> Option<String> {
@@ -138,7 +169,7 @@ fn mentions(text: &str) -> Vec<(usize, usize, String)> {
     out
 }
 
-fn read_mention(root: &Path, token: &str) -> Result<(String, String), ()> {
+fn read_attachment(root: &Path, token: &str) -> Result<Attachment, ()> {
     let token = token.replace('\\', "/");
     let direct = PathBuf::from(&token);
     let candidates = if direct.is_absolute() {
@@ -157,6 +188,19 @@ fn read_mention(root: &Path, token: &str) -> Result<(String, String), ()> {
             continue;
         }
         let meta = fs::metadata(&path).map_err(|_| ())?;
+        let label = path
+            .strip_prefix(root)
+            .unwrap_or(path.as_path())
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_string();
+        if let Some(mime) = image_mime(&path) {
+            if meta.len() > MAX_IMAGE_BYTES {
+                continue;
+            }
+            let bytes = fs::read(&path).map_err(|_| ())?;
+            return Ok(Attachment::Image { mime, bytes });
+        }
         if meta.len() > MAX_BYTES {
             continue;
         }
@@ -165,14 +209,43 @@ fn read_mention(root: &Path, token: &str) -> Result<(String, String), ()> {
             continue;
         }
         let contents = String::from_utf8(bytes).map_err(|_| ())?;
-        let label = path
-            .strip_prefix(root)
-            .unwrap_or(path.as_path())
-            .to_string_lossy()
-            .replace('\\', "/");
-        return Ok((label, contents));
+        return Ok(Attachment::Text { label, contents });
     }
     Err(())
+}
+
+fn image_mime(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+fn encode_base64(data: &[u8]) -> String {
+    const CHARSET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        out.push(CHARSET[(b0 >> 2) as usize] as char);
+        out.push(CHARSET[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(CHARSET[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(CHARSET[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 fn find_unique(root: &Path, name: &str) -> Option<PathBuf> {
@@ -254,6 +327,28 @@ mod tests {
         let expanded = expand_user("read @note.txt please", &folder);
         assert!(expanded.contains("hello from disk"));
         assert!(expanded.contains("note.txt"));
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn user_content_sends_png_as_an_image_part() {
+        let folder = std::env::temp_dir().join(format!("tender-img-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        let png: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        fs::write(folder.join("photo.png"), png).unwrap();
+        let content = user_content("look at @photo.png", &folder);
+        let parts = content.as_array().expect("multimodal content");
+        assert_eq!(parts[0]["text"], "look at @photo.png");
+        let url = parts[1]["image_url"]["url"].as_str().unwrap();
+        assert!(url.starts_with("data:image/png;base64,"));
+        assert!(url.contains(&encode_base64(png)));
         let _ = fs::remove_dir_all(&folder);
     }
 }

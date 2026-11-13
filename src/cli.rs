@@ -159,9 +159,10 @@ fn once(prompt: &str) -> i32 {
     };
     let prefs = load_prefs();
     let model = preferred_model(&models);
+    let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let mut messages = vec![
         json!({"role": "system", "content": prefs.system_prompt}),
-        json!({"role": "user", "content": prompt}),
+        json!({"role": "user", "content": crate::files::user_content(prompt, &root)}),
     ];
     let _ = api::trim_chat_messages(&mut messages, api::prompt_budget(prefs.max_tokens));
     match ask(
@@ -355,11 +356,19 @@ impl Repl {
     }
 
     pub(super) fn send(&mut self, text: String) {
+        let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         let mut messages: Vec<Value> = self
             .conv
             .messages
             .iter()
-            .map(|entry| json!({"role": entry.role.as_str(), "content": entry.content}))
+            .map(|entry| {
+                let content = if entry.role == history::Role::User {
+                    crate::files::user_content(&entry.content, &root)
+                } else {
+                    json!(entry.content)
+                };
+                json!({"role": entry.role.as_str(), "content": content})
+            })
             .collect();
         let already_has_user = self
             .conv
@@ -367,7 +376,10 @@ impl Repl {
             .last()
             .is_some_and(|entry| entry.role == history::Role::User && entry.content == text);
         if !already_has_user {
-            messages.push(json!({"role": "user", "content": text}));
+            messages.push(json!({
+                "role": "user",
+                "content": crate::files::user_content(&text, &root)
+            }));
         }
         let removed = api::trim_chat_messages(&mut messages, api::prompt_budget(self.max_tokens));
         if removed > 0 {
