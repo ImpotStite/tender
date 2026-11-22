@@ -309,8 +309,8 @@ pub fn extract_last_code_block(body: &str) -> Option<String> {
     last_block
 }
 
-pub fn model_context_limit(_model: &str) -> u32 {
-    api::CONTEXT_TOKENS
+pub fn model_context_limit(model: &str) -> u32 {
+    api::context_window_for(model)
 }
 
 pub fn format_tokens(n: u32) -> String {
@@ -1321,9 +1321,14 @@ mod tests {
 
     #[test]
     fn computes_context_limits_and_formats() {
+        assert_eq!(
+            model_context_limit("deepseek/deepseek-v4.1-flash-1017"),
+            api::DEEPSEEK_CONTEXT_TOKENS
+        );
         assert_eq!(model_context_limit("qwen/qwen3.8-27b"), api::CONTEXT_TOKENS);
         assert_eq!(model_context_limit("autre"), api::CONTEXT_TOKENS);
         assert_eq!(api::CONTEXT_TOKENS, 262_144);
+        assert_eq!(api::DEEPSEEK_CONTEXT_TOKENS, 1_048_576);
         assert_eq!(api::MAX_OUTPUT_TOKENS, 235_929);
 
         assert_eq!(format_tokens(500), "500");
@@ -1333,6 +1338,19 @@ mod tests {
 
     #[test]
     fn estimates_costs_accurately() {
+        let deepseek = estimate_cost("deepseek/deepseek-v4.1-flash-1017", 1_000_000, 1_000_000, 0);
+        assert!((deepseek - 1.50).abs() < 1e-9);
+        let deepseek_cache =
+            estimate_cost("deepseek/deepseek-v4.1-flash-1017", 1_000_000, 0, 1_000_000);
+        assert!((deepseek_cache - 0.014).abs() < 1e-9);
+        let deepseek_partial = estimate_cost(
+            "deepseek/deepseek-v4.1-flash-1017",
+            1_000_000,
+            500_000,
+            200_000,
+        );
+        assert!((deepseek_partial - 0.8428).abs() < 1e-9);
+
         let cost = estimate_cost("qwen/qwen3.8-27b", 1_000_000, 1_000_000, 0);
         assert!((cost - 0.595).abs() < 1e-9);
 

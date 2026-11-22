@@ -20,7 +20,7 @@ Tender is not affiliated with FortyTwo Network.
 - **TUI** built with [Ratatui](https://github.com/ratatui/ratatui) and [Crossterm](https://github.com/crossterm-rs/crossterm). Engine is the default theme. Also available: Monad, Tokyo Night, Catppuccin Mocha, Nord, and Gruvbox Dark. Inline Markdown for headings, lists, tables, code blocks, and math.
 - **Live SSE streaming** with token rate, time to first token, and usage stats for input, output, and cached tokens.
 - **Reasoning model support**: show or hide `<think>` blocks and reasoning fields with `/reasoning`. Reasoning is saved with each conversation.
-- **Context and cost estimates**: a 262,144-token context window and up to 235,929 output tokens, based on the published Qwen3.8-27B catalog. Cost estimates use its published rates: $0.425 per million input tokens, $0.085 for cached input, and $2.55 for output.
+- **Context and cost estimates**: tracks each model's published context window and up to 235,929 output tokens (`1,048,576` context for `deepseek/deepseek-v4.1-flash-1017` at `$0.30 / $0.014 / $1.20` per 1M input/cached/output; `262,144` for `qwen/qwen3.8-27b` at the active temporary 80% promo `$0.085 / $0.017 / $0.51` vs `$0.425 / $0.085 / $2.55` catalog, `nvidia/nemotron-3.5-super-vl` at `$0.15 / $0.015 / $0.45`, and `:free` at `$0`).
 - **Workspace `@file` mentions**: type `@` in the TUI input to autocomplete and attach files from the current workspace directly into your prompt (configurable via `/workspace`).
 - **Conversation history** saved as JSON under `history/`. Resume with `/open`, `/title`, `/fork`, and `/export`.
 - **CLI modes**: interactive `--cli`, one-shot `--once`, and `--check`.

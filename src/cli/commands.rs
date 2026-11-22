@@ -347,7 +347,7 @@ Input: {} (cache : {})
 Output: {}
 Estimated cost: ${:.4}  ({} /M input, {} /M cached input, {} /M output){}{RESET}\n",
             self.model,
-            api::CONTEXT_TOKENS,
+            api::context_window_for(&self.model),
             self.session_in,
             self.session_cached,
             self.session_out,

@@ -146,7 +146,7 @@ fn once(prompt: &str) -> i32 {
         json!({"role": "system", "content": prefs.system_prompt}),
         json!({"role": "user", "content": crate::files::user_content(prompt, &root)}),
     ];
-    let _ = api::trim_chat_messages(&mut messages, api::prompt_budget(prefs.max_tokens));
+    let _ = api::trim_chat_messages(&mut messages, api::prompt_budget(&model, prefs.max_tokens));
     let request = api::ChatRequest {
         key,
         endpoint: api::endpoint(),
@@ -311,7 +311,10 @@ impl Repl {
                 "content": crate::files::user_content(&text, &root)
             }));
         }
-        let removed = api::trim_chat_messages(&mut messages, api::prompt_budget(self.max_tokens));
+        let removed = api::trim_chat_messages(
+            &mut messages,
+            api::prompt_budget(&self.model, self.max_tokens),
+        );
         if removed > 0 {
             println!("{DIM}{removed} older message(s) omitted to fit the context window.{RESET}");
         }

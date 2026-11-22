@@ -99,11 +99,14 @@ impl App {
                 "content": crate::files::user_content(&text, &self.workspace)
             }));
         }
-        let removed = api::trim_chat_messages(&mut payload, api::prompt_budget(self.max_tokens));
+        let removed = api::trim_chat_messages(
+            &mut payload,
+            api::prompt_budget(&self.model, self.max_tokens),
+        );
         if removed > 0 {
             self.push(Message::note(format!(
                 "{removed} older message(s) omitted to fit within the {}-token context window.",
-                api::CONTEXT_TOKENS
+                api::context_window_for(&self.model)
             )));
         }
 

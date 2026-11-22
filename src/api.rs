@@ -4,9 +4,11 @@ use tokio::sync::mpsc::UnboundedSender;
 
 pub const DEFAULT_ENDPOINT: &str = "https://api.fortytwo.network/v1";
 
-/// Published context window shared by the current FortyTwo catalog.
+/// Published context window shared by Qwen and Nemotron in the FortyTwo catalog.
 pub const CONTEXT_TOKENS: u32 = 262_144;
-/// Published maximum output size for the same catalog.
+/// Published context window for DeepSeek V4.1 Flash in the FortyTwo catalog.
+pub const DEEPSEEK_CONTEXT_TOKENS: u32 = 1_048_576;
+/// Published maximum output size shared by the current FortyTwo catalog.
 pub const MAX_OUTPUT_TOKENS: u32 = 235_929;
 
 /// Dollars per million tokens: input, cached input, and output.
@@ -17,6 +19,14 @@ pub struct ModelRates {
     pub output: f64,
     pub promotional: bool,
 }
+
+/// Published rates for DeepSeek V4.1 Flash (`deepseek/deepseek-v4.1-flash-1017`).
+pub const DEEPSEEK_RATES: ModelRates = ModelRates {
+    input: 0.30,
+    cached: 0.014,
+    output: 1.20,
+    promotional: false,
+};
 
 /// List prices from the FortyTwo docs. Promotions are not shown there.
 pub const QWEN_CATALOG: ModelRates = ModelRates {
@@ -66,9 +76,18 @@ pub fn rates_for(model: &str) -> ModelRates {
         return FREE_RATES;
     }
     match id {
+        "deepseek/deepseek-v4.1-flash-1017" => DEEPSEEK_RATES,
         "qwen/qwen3.8-27b" => QWEN_RATES,
         "nvidia/nemotron-3.5-super-vl" => NEMOTRON_RATES,
         _ => QWEN_RATES,
+    }
+}
+
+/// Published context window in tokens for `model`.
+pub fn context_window_for(model: &str) -> u32 {
+    match model.trim() {
+        "deepseek/deepseek-v4.1-flash-1017" => DEEPSEEK_CONTEXT_TOKENS,
+        _ => CONTEXT_TOKENS,
     }
 }
 
@@ -87,8 +106,8 @@ pub fn format_per_million(rate: f64) -> String {
 }
 
 pub fn rates_note(model: &str) -> Option<String> {
-    let rates = rates_for(model);
-    if !rates.promotional {
+    let id = model.trim();
+    if id != "qwen/qwen3.8-27b" || !QWEN_RATES.promotional {
         return None;
     }
     Some(format!(
@@ -99,9 +118,9 @@ pub fn rates_note(model: &str) -> Option<String> {
     ))
 }
 
-pub fn prompt_budget(max_output: u32) -> u32 {
+pub fn prompt_budget(model: &str, max_output: u32) -> u32 {
     let reserved = max_output.clamp(1, MAX_OUTPUT_TOKENS);
-    CONTEXT_TOKENS.saturating_sub(reserved)
+    context_window_for(model).saturating_sub(reserved)
 }
 
 /// Removes the oldest turns after the system message until the prompt fits the budget.
@@ -684,20 +703,40 @@ mod tests {
 
     #[test]
     fn published_rates_match_the_fortytwo_catalog() {
+        assert_eq!(
+            rates_for("deepseek/deepseek-v4.1-flash-1017"),
+            DEEPSEEK_RATES
+        );
         assert_eq!(rates_for("qwen/qwen3.8-27b"), QWEN_RATES);
         assert_eq!(rates_for("nvidia/nemotron-3.5-super-vl"), NEMOTRON_RATES);
         assert_eq!(rates_for("nvidia/nemotron-3.5-super-vl:free"), FREE_RATES);
         assert_eq!(rates_for("anything:free"), FREE_RATES);
         assert_eq!(rates_for("unknown-paid"), QWEN_RATES);
+        assert!(!rates_for("deepseek/deepseek-v4.1-flash-1017").promotional);
         assert!(rates_for("qwen/qwen3.8-27b").promotional);
         assert!(!rates_for("nvidia/nemotron-3.5-super-vl").promotional);
         assert_eq!(format_per_million(0.425), "$0.425");
+        assert_eq!(format_per_million(0.30), "$0.3");
+        assert_eq!(format_per_million(0.014), "$0.014");
+        assert_eq!(format_per_million(1.20), "$1.2");
         assert_eq!(format_per_million(0.15), "$0.15");
         assert_eq!(format_per_million(0.017), "$0.017");
         assert_eq!(format_per_million(0.0), "$0");
         assert!(rates_note("qwen/qwen3.8-27b")
             .unwrap_or_default()
             .contains("$0.425"));
+        assert!(rates_note("deepseek/deepseek-v4.1-flash-1017").is_none());
         assert!(rates_note("nvidia/nemotron-3.5-super-vl").is_none());
+        assert!(rates_note("unknown-paid").is_none());
+        assert_eq!(
+            context_window_for("deepseek/deepseek-v4.1-flash-1017"),
+            1_048_576
+        );
+        assert_eq!(context_window_for("qwen/qwen3.8-27b"), 262_144);
+        assert_eq!(
+            prompt_budget("deepseek/deepseek-v4.1-flash-1017", 2_048),
+            1_048_576 - 2_048
+        );
+        assert_eq!(prompt_budget("qwen/qwen3.8-27b", 2_048), 262_144 - 2_048);
     }
 }
