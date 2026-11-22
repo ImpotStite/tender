@@ -63,7 +63,11 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           VERSION="${TAG#v}"
-          : > /tmp/release-notes.md
+          PKG="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ "v${PKG}" != "$TAG" ]; then
+            echo "Tag $TAG does not match Cargo.toml version ${PKG}"
+            exit 1
+          fi
           gh release create "$TAG" dist/* \
             --title "Tender ${VERSION}" \
-            --notes-file /tmp/release-notes.md
+            --generate-notes
