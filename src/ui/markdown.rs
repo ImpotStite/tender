@@ -572,44 +572,58 @@ fn render_table(lines: &mut Vec<Line<'static>>, table_rows: &[Vec<String>], widt
 
 pub(super) fn apply_search_highlight(spans: Vec<Span<'static>>, query: &str) -> Vec<Span<'static>> {
     let query = query.trim();
-    if query.is_empty() {
+    if query.is_empty() || spans.is_empty() {
         return spans;
     }
+    let combined: String = spans.iter().map(|span| span.content.as_ref()).collect();
+    let mut hits = Vec::new();
+    let mut cur = 0usize;
+    while cur < combined.len() {
+        let Some((start, end)) = text::find_ignore_case(&combined[cur..], query) else {
+            break;
+        };
+        if end <= start {
+            break;
+        }
+        hits.push((cur + start, cur + end));
+        cur += end;
+    }
+    if hits.is_empty() {
+        return spans;
+    }
+    let highlight = Style::default()
+        .fg(paint().bg)
+        .bg(paint().yellow)
+        .add_modifier(Modifier::BOLD);
     let mut out = Vec::new();
+    let mut offset = 0usize;
     for span in spans {
         let content = span.content.to_string();
-        let mut cur = 0usize;
-        let mut found = false;
-        while cur < content.len() {
-            let Some((start, end)) = text::find_ignore_case(&content[cur..], query) else {
-                break;
-            };
-            if end <= start {
-                break;
+        let span_start = offset;
+        let span_end = offset + content.len();
+        let mut local = 0usize;
+        let mut split = false;
+        for &(hit_start, hit_end) in &hits {
+            let a = hit_start.max(span_start);
+            let b = hit_end.min(span_end);
+            if a >= b {
+                continue;
             }
-            found = true;
-            let match_start = cur + start;
-            let match_end = cur + end;
-            if match_start > cur {
-                out.push(Span::styled(
-                    content[cur..match_start].to_string(),
-                    span.style,
-                ));
+            let la = a - span_start;
+            let lb = b - span_start;
+            if la > local {
+                out.push(Span::styled(content[local..la].to_string(), span.style));
             }
-            out.push(Span::styled(
-                content[match_start..match_end].to_string(),
-                Style::default()
-                    .fg(paint().bg)
-                    .bg(paint().yellow)
-                    .add_modifier(Modifier::BOLD),
-            ));
-            cur = match_end;
+            out.push(Span::styled(content[la..lb].to_string(), highlight));
+            local = lb;
+            split = true;
         }
-        if !found {
+        if !split {
             out.push(span);
-        } else if cur < content.len() {
-            out.push(Span::styled(content[cur..].to_string(), span.style));
+        } else if local < content.len() {
+            out.push(Span::styled(content[local..].to_string(), span.style));
         }
+        offset = span_end;
     }
     out
 }

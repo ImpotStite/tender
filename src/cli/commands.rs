@@ -11,6 +11,7 @@ impl Repl {
         let mut conv =
             Conversation::new_with_system_prompt(&self.model, &self.default_system_prompt);
         conv.effort = self.effort.clone();
+        conv.workspace = self.workspace_launch.to_string_lossy().into_owned();
         conv
     }
 
@@ -22,6 +23,7 @@ impl Repl {
             "/quit" | "/q" | "/exit" => return false,
             "/help" | "/aide" => print_help(),
             "/clear" | "/new" | "/nouveau" => {
+                self.workspace = self.workspace_launch.clone();
                 self.conv = self.fresh_conversation();
                 println!(
                     "{DIM}Started a new conversation. The previous one is still in history.{RESET}\n"
@@ -72,6 +74,16 @@ impl Repl {
                     self.effort = arg.to_string();
                     self.conv.effort = self.effort.clone();
                     self.save_settings();
+                    if self
+                        .conv
+                        .messages
+                        .iter()
+                        .any(|entry| entry.role == history::Role::User)
+                    {
+                        if let Err(err) = history::save(&mut self.conv) {
+                            println!("{RED}{err}{RESET}\n");
+                        }
+                    }
                     println!("{DIM}Effort: {}.{RESET}\n", self.effort);
                 }
             }
@@ -103,12 +115,7 @@ impl Repl {
             "/title" | "/titre" | "/rename" => self.rename(arg),
             "/cost" | "/stats" => self.print_stats(),
             "/search" | "/recherche" | "/cherche" => self.search(arg),
-            "/workspace" | "/ws" | "/cwd" => {
-                let path = std::env::current_dir()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|_| ".".to_string());
-                println!("{DIM}Workspace: {path}{RESET}\n");
-            }
+            "/workspace" | "/ws" | "/cwd" => self.set_workspace(arg),
             "/palette" => println!(
                 "{DIM}The action palette is available in the full-screen interface with Ctrl+P.{RESET}\n"
             ),
@@ -150,23 +157,53 @@ impl Repl {
             println!("{YELLOW}Invalid number. Use /sessions to list conversations.{RESET}\n");
             return;
         };
-        let Some(conv) = history::load(&items[index].path) else {
+        let Some(mut conv) = history::load(&items[index].path) else {
             println!(
                 "{RED}Could not read: {}{RESET}\n",
                 items[index].path.display()
             );
             return;
         };
+        apply_opened_conversation(
+            &mut self.model,
+            &mut self.effort,
+            &mut self.workspace,
+            &self.workspace_launch,
+            &mut conv,
+        );
         let count = conv.messages.len().saturating_sub(1);
         println!(
-            "{DIM}Resumed “{}” ({} messages).{RESET}\n",
-            items[index].title, count
+            "{DIM}Resumed “{}” ({} messages, {}).{RESET}\n",
+            items[index].title, count, self.model
         );
-        if EFFORTS.contains(&conv.effort.as_str()) {
-            self.effort = conv.effort.clone();
-        }
         self.conv = conv;
         self.print_transcript();
+    }
+
+    fn set_workspace(&mut self, arg: &str) {
+        if arg.is_empty() {
+            println!("{DIM}Workspace: {}{RESET}\n", self.workspace.display());
+            return;
+        }
+        match crate::files::resolve_workspace_dir(&self.workspace_launch, arg) {
+            Ok(path) => {
+                self.workspace = path.clone();
+                self.conv.workspace = path.to_string_lossy().into_owned();
+                if self
+                    .conv
+                    .messages
+                    .iter()
+                    .any(|entry| entry.role == history::Role::User)
+                {
+                    if let Err(err) = history::save(&mut self.conv) {
+                        println!("{RED}{err}{RESET}\n");
+                        return;
+                    }
+                }
+                println!("{DIM}Workspace: {}{RESET}\n", path.display());
+            }
+            Err(err) => println!("{YELLOW}{err}{RESET}\n"),
+        }
     }
 
     pub(super) fn print_transcript(&self) {
@@ -285,11 +322,14 @@ impl Repl {
         } else {
             entry.content.clone()
         };
-        crate::app::copy_to_clipboard(&text);
-        println!(
-            "{DIM}Copied to the clipboard ({} characters).{RESET}\n",
-            text.chars().count()
-        );
+        if crate::app::copy_to_clipboard(&text) {
+            println!(
+                "{DIM}Copied to the clipboard ({} characters).{RESET}\n",
+                text.chars().count()
+            );
+        } else {
+            println!("{YELLOW}Could not copy to the clipboard.{RESET}\n");
+        }
     }
 
     pub(super) fn fork(&mut self) {
@@ -297,6 +337,7 @@ impl Repl {
             Conversation::new_with_system_prompt(&self.model, self.conv.system_prompt());
         forked.messages = self.conv.messages.clone();
         forked.effort = self.effort.clone();
+        forked.workspace = self.workspace.to_string_lossy().into_owned();
         let base = if self.conv.title_custom {
             self.conv.title.clone()
         } else {
@@ -330,12 +371,16 @@ impl Repl {
     }
 
     pub(super) fn print_stats(&self) {
-        let cost = crate::app::estimate_cost(
-            &self.model,
-            self.session_in,
-            self.session_out,
-            self.session_cached,
-        );
+        let cost = if self.session_cost > 0.0 {
+            self.session_cost
+        } else {
+            crate::app::estimate_cost(
+                &self.model,
+                self.session_in,
+                self.session_out,
+                self.session_cached,
+            )
+        };
         let rates = api::rates_for(&self.model);
         let promo = api::rates_note(&self.model)
             .map(|note| format!("  {note}"))
@@ -403,6 +448,7 @@ Estimated cost: ${:.4}  ({} /M input, {} /M cached input, {} /M output){}{RESET}
         };
         if history::remove(&items[index].path) {
             if items[index].id == self.conv.id {
+                self.workspace = self.workspace_launch.clone();
                 self.conv = self.fresh_conversation();
             }
             println!("{DIM}Deleted: {}.{RESET}\n", items[index].title);
@@ -415,7 +461,9 @@ Estimated cost: ${:.4}  ({} /M input, {} /M cached input, {} /M output){}{RESET}
     }
 
     pub(super) fn export_conversation(&self, arg: &str) {
-        let selected = if !arg.is_empty() && arg.chars().all(|ch| ch.is_ascii_digit()) {
+        let selected = if arg.is_empty() {
+            self.conv.clone()
+        } else {
             let items = history::list();
             let Some(index) = one_based_index(arg, items.len()) else {
                 println!("{YELLOW}Invalid number. Use /sessions to list conversations.{RESET}\n");
@@ -431,8 +479,6 @@ Estimated cost: ${:.4}  ({} /M input, {} /M cached input, {} /M output){}{RESET}
                     return;
                 }
             }
-        } else {
-            self.conv.clone()
         };
         match history::export(&selected) {
             Ok(path) => println!("{DIM}Exported: {}{RESET}\n", path.display()),

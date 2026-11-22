@@ -523,9 +523,6 @@ pub fn load(path: &Path) -> Option<Conversation> {
                 continue;
             };
             let content = item.get("content").and_then(Value::as_str).unwrap_or("");
-            if content.is_empty() {
-                continue;
-            }
             let partial = item
                 .get("partial")
                 .and_then(Value::as_bool)
@@ -535,6 +532,9 @@ pub fn load(path: &Path) -> Option<Conversation> {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            if content.is_empty() && reasoning.is_empty() && !partial {
+                continue;
+            }
             messages.push(Entry {
                 role,
                 content: content.to_string(),
@@ -838,6 +838,25 @@ mod tests {
         conv.messages.push(Entry::user("suite"));
         write_conversation(&mut conv, &folder).unwrap();
         assert_eq!(conv.title, "Chosen title");
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn load_keeps_reasoning_only_and_partial_entries() {
+        let folder =
+            std::env::temp_dir().join(format!("tender-hist-{}-partial", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        let mut conv = Conversation::new("model-x");
+        conv.messages.push(Entry::user("hello"));
+        let mut assistant = Entry::assistant("", true);
+        assistant.reasoning = "thinking".to_string();
+        conv.messages.push(assistant);
+        write_conversation(&mut conv, &folder).unwrap();
+        let loaded = load(&folder.join(format!("{}.json", conv.id))).unwrap();
+        let last = loaded.messages.last().unwrap();
+        assert!(last.partial);
+        assert_eq!(last.reasoning, "thinking");
         let _ = fs::remove_dir_all(&folder);
     }
 

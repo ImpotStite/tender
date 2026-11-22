@@ -27,6 +27,24 @@ pub fn workspace_root() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
+pub fn resolve_workspace_dir(launch: &Path, raw: &str) -> Result<PathBuf, String> {
+    let path = if raw.eq_ignore_ascii_case("reset") {
+        launch.to_path_buf()
+    } else {
+        let candidate = PathBuf::from(raw);
+        let resolved = if candidate.is_absolute() {
+            candidate
+        } else {
+            launch.join(candidate)
+        };
+        resolved.canonicalize().unwrap_or(resolved)
+    };
+    if !path.is_dir() {
+        return Err(format!("Not a folder: {}.", path.display()));
+    }
+    Ok(path)
+}
+
 pub fn suggestions(root: &Path, prefix: &str) -> Vec<(String, String)> {
     let needle = prefix.trim_start_matches('@').to_lowercase();
     let files = list_files(root);
@@ -145,6 +163,49 @@ enum Attachment {
     },
 }
 
+pub fn unresolved_mentions(text: &str, root: &Path) -> Vec<String> {
+    mentions(text)
+        .into_iter()
+        .filter_map(|(_, _, token)| {
+            if looks_like_file_token(&token) && read_attachment(root, &token).is_err() {
+                Some(format!("@{token}"))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn looks_like_file_token(token: &str) -> bool {
+    token.contains('/') || token.contains('\\') || token.contains('.')
+}
+
+pub fn mention_replace_range(text: &str, cursor: usize) -> Option<(usize, usize)> {
+    let mention = current_mention(text, cursor)?;
+    let chars: Vec<char> = text.chars().collect();
+    let cursor = cursor.min(chars.len());
+    let start = cursor.saturating_sub(mention.chars().count());
+    let mut end = cursor;
+    while end < chars.len() && !chars[end].is_whitespace() {
+        end += 1;
+    }
+    while end > start + 1 {
+        let last = chars[end - 1];
+        if matches!(last, ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '.') {
+            if last == '.' && end > start + 2 {
+                let prev = chars[end - 2];
+                if prev.is_ascii_alphanumeric() {
+                    break;
+                }
+            }
+            end -= 1;
+            continue;
+        }
+        break;
+    }
+    Some((start, end))
+}
+
 pub fn current_mention(text: &str, cursor: usize) -> Option<String> {
     let chars: Vec<char> = text.chars().collect();
     if cursor > chars.len() {
@@ -205,25 +266,27 @@ fn mentions(text: &str) -> Vec<(usize, usize, String)> {
 
 fn read_attachment(root: &Path, token: &str) -> Result<Attachment, ()> {
     let token = token.replace('\\', "/");
-    let direct = PathBuf::from(&token);
-    let candidates = if direct.is_absolute() {
-        vec![direct]
-    } else {
-        let mut list = vec![root.join(&token)];
-        if !token.contains('/') {
-            if let Some(found) = find_unique(root, &token) {
-                list.insert(0, found);
-            }
+    if token.is_empty() || Path::new(&token).is_absolute() {
+        return Err(());
+    }
+    let mut candidates = Vec::new();
+    if !token.contains('/') {
+        if let Some(found) = find_unique(root, &token) {
+            candidates.push(found);
         }
-        list
-    };
+    }
+    candidates.push(root.join(&token));
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     for path in candidates {
-        if !path.is_file() {
+        let Ok(path) = path.canonicalize() else {
+            continue;
+        };
+        if !path.is_file() || !path.starts_with(&root) {
             continue;
         }
         let meta = fs::metadata(&path).map_err(|_| ())?;
         let label = path
-            .strip_prefix(root)
+            .strip_prefix(&root)
             .unwrap_or(path.as_path())
             .to_string_lossy()
             .replace('\\', "/")
@@ -369,6 +432,55 @@ mod tests {
         let url = parts[1]["image_url"]["url"].as_str().unwrap();
         assert!(url.starts_with("data:image/png;base64,"));
         assert!(url.contains(&base64(png)));
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn expand_user_rejects_paths_outside_the_workspace() {
+        let folder = std::env::temp_dir().join(format!("tender-jail-{}", std::process::id()));
+        let secret = std::env::temp_dir().join(format!("tender-secret-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        let _ = fs::remove_file(&secret);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(&secret, "SECRET").unwrap();
+        fs::write(folder.join("ok.txt"), "inside").unwrap();
+
+        let absolute = expand_user(&format!("read @{}", secret.display()), &folder);
+        assert!(!absolute.contains("SECRET"));
+
+        let escaped = expand_user(
+            &format!("read @../{}", secret.file_name().unwrap().to_string_lossy()),
+            &folder,
+        );
+        assert!(!escaped.contains("SECRET"));
+
+        let ok = expand_user("read @ok.txt", &folder);
+        assert!(ok.contains("inside"));
+
+        let _ = fs::remove_dir_all(&folder);
+        let _ = fs::remove_file(&secret);
+    }
+
+    #[test]
+    fn resolve_workspace_dir_reset_returns_the_launch_folder() {
+        let launch = std::env::temp_dir();
+        let path = resolve_workspace_dir(&launch, "reset").unwrap();
+        assert_eq!(path, launch);
+    }
+
+    #[test]
+    fn mention_replace_range_covers_the_rest_of_the_token() {
+        assert_eq!(mention_replace_range("see @file.txt", 7), Some((4, 13)));
+        assert_eq!(mention_replace_range("@app.rs now", 4), Some((0, 7)));
+    }
+
+    #[test]
+    fn unresolved_mentions_ignore_bare_handles() {
+        assert!(unresolved_mentions("ping @bob", Path::new(".")).is_empty());
+        let folder = std::env::temp_dir().join(format!("tender-missing-{}", std::process::id()));
+        let _ = fs::create_dir_all(&folder);
+        let missing = unresolved_mentions("read @nope.txt", &folder);
+        assert_eq!(missing, vec!["@nope.txt".to_string()]);
         let _ = fs::remove_dir_all(&folder);
     }
 }

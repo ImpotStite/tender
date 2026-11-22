@@ -184,6 +184,7 @@ impl App {
     }
 
     pub fn open_choice_menu(&mut self, menu: ChoiceMenu) {
+        self.close_all_overlays();
         if menu != ChoiceMenu::Model {
             self.choice_filter.clear();
         }
@@ -230,7 +231,7 @@ impl App {
                 self.open_session_picker();
             }
             PaletteAction::OpenStats => {
-                self.stats_open = true;
+                self.open_stats();
             }
             PaletteAction::ForkSession => {
                 self.command("/fork");

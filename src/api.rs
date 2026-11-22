@@ -83,6 +83,17 @@ pub fn rates_for(model: &str) -> ModelRates {
     }
 }
 
+pub fn rates_are_known(model: &str) -> bool {
+    let id = model.trim();
+    id.ends_with(":free")
+        || matches!(
+            id,
+            "deepseek/deepseek-v4.1-flash-1017"
+                | "qwen/qwen3.8-27b"
+                | "nvidia/nemotron-3.5-super-vl"
+        )
+}
+
 /// Published context window in tokens for `model`.
 pub fn context_window_for(model: &str) -> u32 {
     match model.trim() {
@@ -165,8 +176,20 @@ pub fn trim_chat_messages(messages: &mut Vec<Value>, budget: u32) -> usize {
 
     let mut removed = 0;
     while messages.len() > 2 && tokens(messages) > budget {
+        let role = messages[1]
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         messages.remove(1);
         removed += 1;
+        if role == "user"
+            && messages.len() > 2
+            && messages[1].get("role").and_then(Value::as_str) == Some("assistant")
+        {
+            messages.remove(1);
+            removed += 1;
+        }
     }
     removed
 }
@@ -433,7 +456,14 @@ fn parse_sse_line(line: &str) -> Vec<Delta> {
     }
     let value: Value = match serde_json::from_str(data) {
         Ok(value) => value,
-        Err(_) => return Vec::new(),
+        Err(_) => {
+            if data.starts_with('{') {
+                return vec![Delta::Failed(
+                    "The stream returned invalid data.".to_string(),
+                )];
+            }
+            return Vec::new();
+        }
     };
     parse_chat_value(&value, true)
 }
@@ -523,14 +553,10 @@ fn http_error(status: reqwest::StatusCode, body: &str) -> String {
 
         if let Some(c) = code {
             if c == "context_length_exceeded" {
-                let explanation = format!(
-                    "Maximum context length exceeded ({} tokens).",
-                    CONTEXT_TOKENS
-                );
                 if let Some(msg) = message {
-                    return format!("{explanation} ({msg})");
+                    return format!("Maximum context length exceeded. ({msg})");
                 }
-                return explanation;
+                return "Maximum context length exceeded.".to_string();
             }
             let explanation = match c {
                 "invalid_api_key" => "The API key is invalid, expired, or disabled.",
@@ -658,7 +684,7 @@ mod tests {
     fn names_the_published_context_window() {
         let body = r#"{"error":{"code":"context_length_exceeded","message":"too long"}}"#;
         let text = http_error(reqwest::StatusCode::BAD_REQUEST, body);
-        assert!(text.contains(&CONTEXT_TOKENS.to_string()));
+        assert!(text.contains("Maximum context length exceeded"));
         assert!(text.contains("too long"));
     }
 
@@ -675,6 +701,25 @@ mod tests {
         assert_eq!(messages.first().unwrap()["role"], "system");
         assert_eq!(messages.last().unwrap()["content"], "cccc");
         assert!(messages.len() >= 2);
+        assert_ne!(
+            messages.get(1).and_then(|m| m["role"].as_str()),
+            Some("assistant")
+        );
+    }
+
+    #[test]
+    fn trim_drops_user_and_assistant_pairs() {
+        let mut messages = vec![
+            json!({"role": "system", "content": "s"}),
+            json!({"role": "user", "content": "aaaa"}),
+            json!({"role": "assistant", "content": "bbbb"}),
+            json!({"role": "user", "content": "cccc"}),
+        ];
+        let removed = trim_chat_messages(&mut messages, 3);
+        assert!(removed >= 2);
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages.last().unwrap()["content"], "cccc");
+        assert!(messages.iter().all(|m| m["role"] != "assistant"));
     }
 
     #[test]
@@ -712,6 +757,8 @@ mod tests {
         assert_eq!(rates_for("nvidia/nemotron-3.5-super-vl:free"), FREE_RATES);
         assert_eq!(rates_for("anything:free"), FREE_RATES);
         assert_eq!(rates_for("unknown-paid"), QWEN_RATES);
+        assert!(!rates_are_known("unknown-paid"));
+        assert!(rates_are_known("qwen/qwen3.8-27b"));
         assert!(!rates_for("deepseek/deepseek-v4.1-flash-1017").promotional);
         assert!(rates_for("qwen/qwen3.8-27b").promotional);
         assert!(!rates_for("nvidia/nemotron-3.5-super-vl").promotional);

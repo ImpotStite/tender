@@ -1,4 +1,5 @@
 use std::io::{self, IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
 
 use crossterm::{execute, terminal::SetTitle};
 use serde_json::{json, Value};
@@ -26,17 +27,29 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
     #[cfg(windows)]
     let _ = crossterm::ansi_support::supports_ansi();
     let code = match command {
-        "--cli" => repl(),
-        "--check" => check(),
+        "--cli" => {
+            if args.len() > 1 {
+                eprintln!("Unknown option: {}\n", args[1]);
+                print_usage();
+                2
+            } else {
+                repl()
+            }
+        }
+        "--check" => {
+            if args.len() > 1 {
+                eprintln!("Unknown option: {}\n", args[1]);
+                print_usage();
+                2
+            } else {
+                check()
+            }
+        }
         "--once" => {
-            let user_arg = args.get(1).map(String::as_str);
-            match (user_arg, read_piped_stdin()) {
-                (Some(prompt), Some(piped)) => {
-                    once(&format!("```\n{}\n```\n\n{}", piped.trim(), prompt.trim()))
-                }
-                (Some(prompt), None) => once(prompt),
-                (None, Some(piped)) if !piped.trim().is_empty() => once(piped.trim()),
-                (None, _) => {
+            let user_arg = once_user_text(args);
+            match compose_once_prompt(user_arg.as_deref(), read_piped_stdin().as_deref()) {
+                Some(prompt) => once(&prompt),
+                None => {
                     let bin = crate::APP_BIN;
                     eprintln!("Usage: {bin} --once <message> (or pipe text into {bin} --once)");
                     2
@@ -62,6 +75,57 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
     Some(code)
 }
 
+fn once_user_text(args: &[String]) -> Option<String> {
+    if args.len() < 2 {
+        return None;
+    }
+    let joined = args[1..].join(" ");
+    let trimmed = joined.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn compose_once_prompt(user: Option<&str>, piped: Option<&str>) -> Option<String> {
+    match (
+        user.filter(|text| !text.is_empty()),
+        piped.filter(|text| !text.trim().is_empty()),
+    ) {
+        (Some(prompt), Some(piped)) => {
+            Some(format!("```\n{}\n```\n\n{}", piped.trim(), prompt.trim()))
+        }
+        (Some(prompt), None) => Some(prompt.to_string()),
+        (None, Some(piped)) => Some(piped.trim().to_string()),
+        (None, None) => None,
+    }
+}
+
+fn apply_opened_conversation(
+    model: &mut String,
+    effort: &mut String,
+    workspace: &mut PathBuf,
+    workspace_launch: &Path,
+    conv: &mut Conversation,
+) {
+    if !conv.model.is_empty() {
+        *model = conv.model.clone();
+    }
+    if EFFORTS.contains(&conv.effort.as_str()) {
+        *effort = conv.effort.clone();
+    } else {
+        conv.effort = effort.clone();
+    }
+    let saved_ws = PathBuf::from(&conv.workspace);
+    *workspace = if !conv.workspace.is_empty() && saved_ws.is_dir() {
+        saved_ws
+    } else {
+        workspace_launch.to_path_buf()
+    };
+    conv.workspace = workspace.to_string_lossy().into_owned();
+}
+
 fn read_piped_stdin() -> Option<String> {
     let stdin = io::stdin();
     if stdin.is_terminal() {
@@ -84,6 +148,8 @@ fn print_usage() {
     println!("  {bin} --once MSG  send a prompt and exit (supports stdin piping)");
     println!("  {bin} --version   show the version");
     println!("  {bin} --help      show this help");
+    println!("  {bin} --snapshot  export TUI screenshots (docs)");
+    println!("  {bin} --preview   render a snapshot screen in the terminal");
     println!("  API key: first-launch TUI menu, or FORTYTWO_API_KEY");
     println!("  Endpoint: first-launch TUI menu, or FORTYTWO_BASE_URL");
 }
@@ -119,9 +185,9 @@ fn check() -> i32 {
     let models = &connection.models;
     if models.is_empty() {
         println!("(no models)");
-    } else {
-        println!("{}", models.join("\n"));
+        return 1;
     }
+    println!("{}", models.join("\n"));
     println!("selected: {}", preferred_model(&load_prefs(), models));
     0
 }
@@ -140,6 +206,10 @@ fn once(prompt: &str) -> i32 {
         }
     };
     let prefs = load_prefs();
+    if models.is_empty() {
+        eprintln!("{RED}No models returned.{RESET}");
+        return 1;
+    }
     let model = preferred_model(&prefs, &models);
     let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let mut messages = vec![
@@ -156,6 +226,7 @@ fn once(prompt: &str) -> i32 {
         messages,
     };
     match ask(&rt, &client, request, prefs.show_reasoning) {
+        Ok(turn) if turn.interrupted => 130,
         Ok(turn) if !turn.answer.is_empty() => 0,
         Ok(_) => 1,
         Err(err) => {
@@ -174,8 +245,9 @@ fn preferred_model(prefs: &Prefs, models: &[String]) -> String {
     let offered = |id: &str| models.iter().any(|model| model == id);
     match prefs.model.as_deref() {
         Some(model) if offered(model) => model.to_string(),
-        _ if offered(DEFAULT_MODEL) || models.is_empty() => DEFAULT_MODEL.to_string(),
-        _ => models[0].clone(),
+        _ if offered(DEFAULT_MODEL) => DEFAULT_MODEL.to_string(),
+        _ if !models.is_empty() => models[0].clone(),
+        _ => DEFAULT_MODEL.to_string(),
     }
 }
 
@@ -192,7 +264,10 @@ struct Repl {
     session_in: u32,
     session_out: u32,
     session_cached: u32,
+    session_cost: f64,
     conv: Conversation,
+    workspace: PathBuf,
+    workspace_launch: PathBuf,
     saved_note: bool,
 }
 
@@ -207,6 +282,8 @@ impl Repl {
         let prefs = load_prefs();
         let model = preferred_model(&prefs, &models);
         let default_system_prompt = prefs.system_prompt.clone();
+        let workspace_launch = crate::files::workspace_root();
+        let workspace = workspace_launch.clone();
 
         Ok(Repl {
             rt,
@@ -215,6 +292,7 @@ impl Repl {
             conv: {
                 let mut conv = Conversation::new_with_system_prompt(&model, &default_system_prompt);
                 conv.effort = prefs.effort.clone();
+                conv.workspace = workspace.to_string_lossy().into_owned();
                 conv
             },
             model,
@@ -226,6 +304,9 @@ impl Repl {
             session_in: 0,
             session_out: 0,
             session_cached: 0,
+            session_cost: 0.0,
+            workspace,
+            workspace_launch,
             saved_note: false,
         })
     }
@@ -286,7 +367,7 @@ impl Repl {
     }
 
     pub(super) fn send(&mut self, text: String) {
-        let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let root = self.workspace.clone();
         let mut messages: Vec<Value> = self
             .conv
             .messages
@@ -300,6 +381,10 @@ impl Repl {
                 json!({"role": entry.role.as_str(), "content": content})
             })
             .collect();
+        let missing = crate::files::unresolved_mentions(&text, &root);
+        if !missing.is_empty() {
+            println!("{YELLOW}Could not attach: {}.{RESET}\n", missing.join(", "));
+        }
         let already_has_user = self
             .conv
             .messages
@@ -354,13 +439,17 @@ impl Repl {
         };
         self.session_in = self.session_in.saturating_add(stats.prompt);
         self.session_out = self.session_out.saturating_add(stats.completion);
-        if let Some(cached) = stats.cached {
+        let cached = stats.cached.unwrap_or(0);
+        if cached > 0 {
             self.session_cached = self.session_cached.saturating_add(cached);
         }
+        self.session_cost +=
+            api::rates_for(&self.model).cost(stats.prompt, stats.completion, cached);
     }
 
     fn record(&mut self, user: String, answer: String, reasoning: String, partial: bool) {
         self.conv.model = self.model.clone();
+        self.conv.workspace = self.workspace.to_string_lossy().into_owned();
         let same_user = self
             .conv
             .messages
@@ -459,4 +548,46 @@ FORTYTWO_API_KEY and FORTYTWO_BASE_URL override the saved values.
 
 fn set_title(title: &str) {
     let _ = execute!(io::stdout(), SetTitle(title));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn once_joins_all_prompt_words() {
+        let args = vec!["--once".into(), "hello".into(), "world".into()];
+        assert_eq!(once_user_text(&args).as_deref(), Some("hello world"));
+    }
+
+    #[test]
+    fn once_without_prompt_is_none() {
+        let args = vec!["--once".into()];
+        assert!(once_user_text(&args).is_none());
+    }
+
+    #[test]
+    fn compose_once_combines_stdin_and_prompt() {
+        let out = compose_once_prompt(Some("summarize"), Some("diff here"));
+        assert_eq!(out.as_deref(), Some("```\ndiff here\n```\n\nsummarize"));
+    }
+
+    #[test]
+    fn apply_open_restores_model_effort_and_workspace() {
+        let dir = std::env::temp_dir().join(format!("tender-cli-ws-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut conv =
+            Conversation::new_with_system_prompt("deepseek/deepseek-v4.1-flash-1017", "sys");
+        conv.effort = "high".into();
+        conv.workspace = dir.to_string_lossy().into_owned();
+        let mut model = "qwen/qwen3.8-27b".into();
+        let mut effort = "low".into();
+        let launch = PathBuf::from(".");
+        let mut workspace = launch.clone();
+        apply_opened_conversation(&mut model, &mut effort, &mut workspace, &launch, &mut conv);
+        assert_eq!(model, "deepseek/deepseek-v4.1-flash-1017");
+        assert_eq!(effort, "high");
+        assert_eq!(workspace, dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

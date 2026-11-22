@@ -140,6 +140,9 @@ impl AnswerDisplay {
             println!("{RESET}");
             self.reasoning_open = false;
         }
+        if self.started {
+            println!();
+        }
         self.visible.trim().to_string()
     }
 
@@ -148,6 +151,9 @@ impl AnswerDisplay {
         if self.reasoning_open {
             println!("{RESET}");
             self.reasoning_open = false;
+        }
+        if self.started {
+            println!();
         }
         let _ = io::stdout().flush();
     }

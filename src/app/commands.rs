@@ -195,14 +195,13 @@ impl App {
                 self.cursor = self.input.chars().count();
                 self.cache_width = 0;
                 self.stick = true;
+                self.expanded_code.clear();
                 self.push(Message::note(
                     "Last turn undone. The prompt was restored to the input.",
                 ));
             }
             "/copy" | "/copier" => self.copy_last_response(arg == "code"),
-            "/cost" | "/stats" => {
-                self.stats_open = true;
-            }
+            "/cost" | "/stats" => self.open_stats(),
             "/workspace" | "/ws" | "/cwd" => {
                 if arg.is_empty() {
                     self.push(Message::note(format!(

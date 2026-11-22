@@ -59,7 +59,10 @@ fn run() -> io::Result<()> {
             terminal.draw(|frame| ui::draw(frame, &mut app))?;
             dirty = false;
             if let Some(text) = app.take_pending_clipboard() {
-                crate::app::copy_to_clipboard(&text);
+                if !crate::app::copy_to_clipboard(&text) {
+                    app.toast("Could not copy to the clipboard.");
+                    dirty = true;
+                }
             }
         }
         let wait = if app.streaming { 30 } else { 120 };

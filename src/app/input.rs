@@ -157,6 +157,9 @@ impl App {
                     }
                     return;
                 }
+                if !self.selecting {
+                    return;
+                }
                 self.extend_selection(pos);
                 self.selecting = false;
                 if !self.selection_dragged {
@@ -180,8 +183,12 @@ impl App {
         else {
             return false;
         };
-        copy_to_clipboard(&content);
-        self.copied_code = Some(content);
+        if copy_to_clipboard(&content) {
+            self.copied_code = Some(content);
+        } else {
+            self.toast("Could not copy to the clipboard.");
+            return true;
+        }
         self.copied_code_at = Some(Instant::now());
         self.clear_selection();
         true
@@ -258,7 +265,7 @@ impl App {
                 }
             }
             ClickKind::FooterPalette => self.open_palette(),
-            ClickKind::FooterStats => self.stats_open = true,
+            ClickKind::FooterStats => self.open_stats(),
             ClickKind::FooterSessions => self.open_session_picker(),
             ClickKind::FooterSearch => self.open_search(""),
             ClickKind::FooterHelp => self.open_help(),
@@ -335,6 +342,7 @@ impl App {
         self.clear_selection();
         self.cache_width = 0;
         self.stick = true;
+        self.expanded_code.clear();
         self.toast("Message restored to input. Edit and press Enter to resend.");
     }
 
@@ -662,7 +670,10 @@ impl App {
             return false;
         };
         let text: String = self.input.chars().skip(a).take(b - a).collect();
-        copy_to_clipboard(&text);
+        if !copy_to_clipboard(&text) {
+            self.toast("Could not copy to the clipboard.");
+            return false;
+        }
         true
     }
 
@@ -1082,8 +1093,8 @@ impl App {
             KeyCode::Char('o') if ctrl => self.open_session_picker(),
             KeyCode::F(3) if shift => self.scroll_to_search_match(-1),
             KeyCode::F(3) => self.scroll_to_search_match(1),
-            KeyCode::F(2) => self.stats_open = true,
-            KeyCode::Char('g') if ctrl => self.stats_open = true,
+            KeyCode::F(2) => self.open_stats(),
+            KeyCode::Char('g') if ctrl => self.open_stats(),
             KeyCode::Char('p') if ctrl => self.open_palette(),
             KeyCode::Char('f') if ctrl => self.open_search(""),
             KeyCode::Char('y') if ctrl => self.copy_last_response(false),
@@ -1145,7 +1156,12 @@ impl App {
                 self.vertical(1);
             }
             KeyCode::Tab => self.complete(),
-            KeyCode::Char('u') if ctrl => self.clear_input(),
+            KeyCode::Char('u') if ctrl => {
+                if !self.input.is_empty() {
+                    self.push_input_undo();
+                    self.clear_input();
+                }
+            }
             KeyCode::Char('w') if ctrl => self.delete_word(),
             KeyCode::Char('k') if ctrl => self.kill_to_end(),
             KeyCode::Char('a') if ctrl => self.select_all_input(),
@@ -1278,11 +1294,12 @@ impl App {
         if self.delete_input_selection() {
             return;
         }
-        self.push_input_undo();
-        let mut chars: Vec<char> = self.input.chars().collect();
+        let chars: Vec<char> = self.input.chars().collect();
         if self.cursor == 0 || chars.is_empty() {
             return;
         }
+        self.push_input_undo();
+        let mut chars = chars;
         let end = self.cursor.min(chars.len());
         let mut start = end;
         while start > 0 && chars[start - 1].is_whitespace() {
@@ -1300,6 +1317,9 @@ impl App {
 
     pub(super) fn kill_to_end(&mut self) {
         if self.delete_input_selection() {
+            return;
+        }
+        if self.cursor >= self.input.chars().count() {
             return;
         }
         self.push_input_undo();
@@ -1443,14 +1463,12 @@ impl App {
         self.push_input_undo();
         let index = self.sug_i.min(suggestions.len() - 1);
         let selected = suggestions[index].0.clone();
-        if let Some(mention) = crate::files::current_mention(&self.input, self.cursor) {
+        if let Some((start, end)) = crate::files::mention_replace_range(&self.input, self.cursor) {
             let chars: Vec<char> = self.input.chars().collect();
-            let end = self.cursor.min(chars.len());
-            let start = end.saturating_sub(mention.chars().count());
             let mut next: String = chars[..start].iter().collect();
             next.push_str(&selected);
             next.push(' ');
-            next.extend(chars[end..].iter());
+            next.extend(chars[end.min(chars.len())..].iter());
             self.cursor = start + selected.chars().count() + 1;
             self.input = next;
         } else {

@@ -935,6 +935,15 @@ fn push_message(
             _ => String::new(),
         }
     };
+    let meta = if message.partial {
+        if meta.is_empty() {
+            "interrupted".to_string()
+        } else {
+            format!("{meta} · interrupted")
+        }
+    } else {
+        meta
+    };
     let chip_fg = if matches!(message.kind, Kind::Note) {
         paint().fg
     } else {
@@ -1423,6 +1432,24 @@ Check: $5437 \times 1 + 453 \times (-12) = 5437 - 5436 = 1$ ✓
     }
 
     #[test]
+    fn highlights_search_matches_across_style_spans() {
+        let spans = vec![
+            Span::raw("Hel"),
+            Span::styled("lo world", Style::default().add_modifier(Modifier::BOLD)),
+        ];
+        let highlighted = apply_search_highlight(spans, "hello");
+        let joined: String = highlighted
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(joined.starts_with("Hello"));
+        assert!(highlighted
+            .iter()
+            .any(|span| span.style.add_modifier.contains(Modifier::BOLD)
+                && span.style.bg == Some(paint().yellow)));
+    }
+
+    #[test]
     fn highlights_search_matches_on_expanded_case_folding() {
         let spans = vec![Span::raw("AİB")];
         let highlighted = apply_search_highlight(spans, "i\u{0307}");
@@ -1453,6 +1480,7 @@ Check: $5437 \times 1 + 453 \times (-12) = 5437 - 5436 = 1$ ✓
             body: "Hello from Tender.".into(),
             reasoning: String::new(),
             pending: false,
+            partial: false,
             tokens_in: None,
             tokens_out: None,
             tokens_cached: None,

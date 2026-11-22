@@ -4,6 +4,5 @@
   "max_tokens": 2048,
   "show_reasoning": false,
   "theme": "engine",
-  "workspace": ".",
   "endpoint": "https://api.fortytwo.network/v1"
 }

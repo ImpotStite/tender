@@ -124,20 +124,22 @@ fn open_url_command(url: &str) -> std::process::Command {
     command
 }
 
-pub fn copy_to_clipboard(text: &str) {
-    use std::io::Write;
+pub fn copy_to_clipboard(text: &str) -> bool {
     if cfg!(test) {
-        return;
+        return true;
     }
     #[cfg(windows)]
     {
-        if copy_windows_clipboard(text) {
-            return;
-        }
+        copy_windows_clipboard(text)
     }
-    let encoded = crate::text::base64(text.as_bytes());
-    let _ = write!(std::io::stdout(), "\x1b]52;c;{}\x1b\\", encoded);
-    let _ = std::io::stdout().flush();
+    #[cfg(not(windows))]
+    {
+        use std::io::Write;
+        let encoded = crate::text::base64(text.as_bytes());
+        let _ = write!(std::io::stdout(), "\x1b]52;c;{}\x1b\\", encoded);
+        let _ = std::io::stdout().flush();
+        true
+    }
 }
 
 #[cfg(windows)]
@@ -306,6 +308,9 @@ pub fn extract_last_code_block(body: &str) -> Option<String> {
             current_block.push(line);
         }
     }
+    if in_block && !current_block.is_empty() {
+        last_block = Some(current_block.join("\n"));
+    }
     last_block
 }
 
@@ -341,6 +346,7 @@ pub struct Message {
     pub body: String,
     pub reasoning: String,
     pub pending: bool,
+    pub partial: bool,
     pub tokens_in: Option<u32>,
     pub tokens_out: Option<u32>,
     pub tokens_cached: Option<u32>,
@@ -353,6 +359,7 @@ impl Message {
             body: body.into(),
             reasoning: String::new(),
             pending: false,
+            partial: false,
             tokens_in: None,
             tokens_out: None,
             tokens_cached: None,
@@ -413,6 +420,7 @@ pub struct App {
     pub session_in: u32,
     pub session_out: u32,
     pub session_cached: u32,
+    pub session_cost: f64,
     pub sug_i: usize,
     pub help_scroll: usize,
     pub theme_id: ThemeId,
@@ -625,6 +633,7 @@ impl App {
             session_in: 0,
             session_out: 0,
             session_cached: 0,
+            session_cost: 0.0,
             sug_i: 0,
             help_scroll: 0,
             theme_id,
@@ -814,6 +823,7 @@ impl App {
         app.session_in = 48_200;
         app.session_out = 860;
         app.session_cached = 12_400;
+        app.session_cost = estimate_cost(&app.model, 48_200, 860, 12_400);
         Ok(app)
     }
 
@@ -888,20 +898,7 @@ impl App {
     }
 
     pub fn set_workspace_path(&mut self, raw: &str) -> Result<PathBuf, String> {
-        let path = if raw.eq_ignore_ascii_case("reset") {
-            self.workspace_launch.clone()
-        } else {
-            let candidate = PathBuf::from(raw);
-            let resolved = if candidate.is_absolute() {
-                candidate
-            } else {
-                self.workspace_launch.join(candidate)
-            };
-            resolved.canonicalize().unwrap_or(resolved)
-        };
-        if !path.is_dir() {
-            return Err(format!("Not a folder: {}.", path.display()));
-        }
+        let path = crate::files::resolve_workspace_dir(&self.workspace_launch, raw)?;
         self.workspace = path.clone();
         self.conv.workspace = path.to_string_lossy().into_owned();
         self.save_conv_if_started();
@@ -941,6 +938,7 @@ impl App {
     }
 
     pub fn open_session_picker(&mut self) {
+        self.close_all_overlays();
         self.invalidate_sessions();
         self.session_picker_open = true;
         self.session_rename = None;
@@ -1022,7 +1020,7 @@ impl App {
     }
 
     fn record(&mut self, partial: bool) {
-        let Some(user) = self.pending_user.take() else {
+        let Some(user) = self.pending_user.clone() else {
             return;
         };
         let Some(last) = self.messages.iter().rev().find(|m| m.kind != Kind::Queued) else {
@@ -1033,6 +1031,7 @@ impl App {
         }
         let body = last.body.clone();
         let reasoning = last.reasoning.clone();
+        self.pending_user = None;
         self.conv.model = self.model.clone();
         let same_user = self
             .conv
@@ -1098,6 +1097,7 @@ impl App {
                 history::Role::Assistant => {
                     let mut assistant = Message::new(Kind::Assistant, entry.content.as_str());
                     assistant.reasoning = entry.reasoning.clone();
+                    assistant.partial = entry.partial;
                     self.messages.push(assistant);
                 }
                 history::Role::System => {}
@@ -1184,14 +1184,41 @@ impl App {
         } else {
             body
         };
-        copy_to_clipboard(&text);
+        if !copy_to_clipboard(&text) {
+            self.push(Message::error("Could not copy to the clipboard."));
+            return;
+        }
         let len = text.chars().count();
         self.push(Message::note(format!(
             "Copied {len} characters to the clipboard."
         )));
     }
 
+    fn close_all_overlays(&mut self) {
+        self.choice_menu = None;
+        self.choice_filter.clear();
+        self.stats_open = false;
+        if self.session_picker_open {
+            self.session_picker_open = false;
+            self.session_picker_preview = None;
+            self.session_rename = None;
+            self.session_delete_confirm = None;
+        }
+        if self.palette_open {
+            self.palette_open = false;
+            self.palette_input.clear();
+        }
+        if self.help {
+            self.help = false;
+            self.help_scroll = 0;
+        }
+        if self.search_open {
+            self.close_search();
+        }
+    }
+
     pub(super) fn open_palette(&mut self) {
+        self.close_all_overlays();
         self.invalidate_sessions();
         self.palette_open = true;
         self.palette_input.clear();
@@ -1199,10 +1226,17 @@ impl App {
     }
 
     pub(super) fn open_search(&mut self, query: &str) {
+        let query = query.to_string();
+        self.close_all_overlays();
         self.search_open = true;
-        self.search_query = query.to_string();
+        self.search_query = query;
         self.search_hit = None;
         self.cache_width = 0;
+    }
+
+    pub(super) fn open_stats(&mut self) {
+        self.close_all_overlays();
+        self.stats_open = true;
     }
 
     pub(super) fn close_search(&mut self) {
@@ -1213,6 +1247,7 @@ impl App {
     }
 
     pub(super) fn open_help(&mut self) {
+        self.close_all_overlays();
         self.help = true;
         self.help_scroll = 0;
     }
@@ -1317,6 +1352,12 @@ mod tests {
 
         let no_code = "Plain text without code.";
         assert_eq!(extract_last_code_block(no_code), None);
+
+        let unclosed = "```rust\nfn main() {}\n";
+        assert_eq!(
+            extract_last_code_block(unclosed),
+            Some("fn main() {}".to_string())
+        );
     }
 
     #[test]
@@ -2083,6 +2124,17 @@ mod tests {
         });
         assert!(!app.streaming);
         assert!(app.toast_text().unwrap_or("").contains("stopped"));
+        app.select_anchor = Some((0, 0));
+        app.select_end = Some((4, 0));
+        app.selection_dragged = true;
+        app.screen_text = vec!["hello world".to_string()];
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 14,
+            row: 20,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.select_end, Some((4, 0)));
     }
 
     #[test]
@@ -2194,6 +2246,23 @@ mod tests {
         app.complete();
         assert!(app.input.contains("@unique_tender_note.txt"));
         assert!(app.input.starts_with("see "));
+        assert!(app.input.contains(" please"));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn completing_an_at_mention_replaces_the_rest_of_the_token() {
+        let folder = std::env::temp_dir().join(format!("tender-ws-{}-mid", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("unique_tender_note.txt"), "hello").unwrap();
+        let mut app = chat_app();
+        app.workspace = folder.clone();
+        app.input = "see @unile.txt please".to_string();
+        app.cursor = 7;
+        app.complete();
+        assert!(app.input.contains("@unique_tender_note.txt"));
+        assert!(!app.input.contains("le.txt"));
         assert!(app.input.contains(" please"));
         let _ = std::fs::remove_dir_all(&folder);
     }
@@ -2342,6 +2411,62 @@ mod tests {
         app.effort = "xhigh".to_string();
         let conv = app.new_conversation();
         assert_eq!(conv.effort, "xhigh");
+    }
+
+    #[test]
+    fn repeating_a_prompt_then_undo_keeps_the_earlier_turn() {
+        let mut app = chat_app();
+        app.messages.push(Message::user("hello"));
+        let mut reply = Message::assistant();
+        reply.pending = false;
+        reply.body = "world".into();
+        app.messages.push(reply);
+        app.conv.messages.push(history::Entry::user("hello"));
+        app.conv
+            .messages
+            .push(history::Entry::assistant("world", false));
+
+        app.messages.push(Message::user("hello"));
+        app.persist_user_turn("hello");
+        assert_eq!(
+            app.conv
+                .messages
+                .iter()
+                .filter(|entry| entry.role == history::Role::User)
+                .count(),
+            2
+        );
+
+        app.command("/undo");
+        assert_eq!(
+            app.conv
+                .messages
+                .iter()
+                .filter(|entry| entry.role == history::Role::User)
+                .count(),
+            1
+        );
+        assert!(app
+            .conv
+            .messages
+            .iter()
+            .any(|entry| { entry.role == history::Role::Assistant && entry.content == "world" }));
+        assert_eq!(app.input, "hello");
+    }
+
+    #[test]
+    fn record_keeps_pending_user_when_generation_was_interrupted() {
+        let mut app = chat_app();
+        app.pending_user = Some("hello".to_string());
+        app.messages.push(Message::user("hello"));
+        app.messages.push(Message::note("Interrupted."));
+        app.record(true);
+        assert_eq!(app.pending_user.as_deref(), Some("hello"));
+        assert!(app
+            .conv
+            .messages
+            .iter()
+            .all(|entry| entry.role != history::Role::User));
     }
 
     #[test]

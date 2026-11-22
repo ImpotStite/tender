@@ -13,18 +13,26 @@ impl App {
             self.history.push(text.clone());
         }
         self.messages.push(Message::user(text.clone()));
-        if !self
-            .conv
-            .messages
-            .iter()
-            .any(|entry| entry.role == history::Role::User && entry.content == text)
-        {
-            self.conv.messages.push(history::Entry::user(text.clone()));
-        }
+        self.persist_user_turn(&text);
         self.conv.effort = self.effort.clone();
         self.persist_view();
-        let _ = self.save_conv();
+        if let Err(error) = self.save_conv() {
+            self.push(Message::error(error));
+        }
         self.begin_stream(text);
+    }
+
+    pub(super) fn persist_user_turn(&mut self, text: &str) {
+        let already_has_user = self
+            .conv
+            .messages
+            .last()
+            .is_some_and(|entry| entry.role == history::Role::User && entry.content == text);
+        if !already_has_user {
+            self.conv
+                .messages
+                .push(history::Entry::user(text.to_string()));
+        }
     }
 
     fn abort_chat(&mut self) {
@@ -42,6 +50,7 @@ impl App {
             self.abort_chat();
             self.pending_user = None;
         }
+        self.discard_queue();
         if self
             .messages
             .last()
@@ -88,6 +97,13 @@ impl App {
             self.open_setup();
             return;
         };
+        let missing = crate::files::unresolved_mentions(&text, &self.workspace);
+        if !missing.is_empty() {
+            self.push(Message::note(format!(
+                "Could not attach: {}.",
+                missing.join(", ")
+            )));
+        }
 
         let mut payload = self.transcript();
         let last_is_user = payload
@@ -256,9 +272,12 @@ impl App {
             Delta::Usage(stats) => {
                 self.session_in = self.session_in.saturating_add(stats.prompt);
                 self.session_out = self.session_out.saturating_add(stats.completion);
-                if let Some(cached) = stats.cached {
+                let cached = stats.cached.unwrap_or(0);
+                if cached > 0 {
                     self.session_cached = self.session_cached.saturating_add(cached);
                 }
+                self.session_cost +=
+                    crate::api::rates_for(&self.model).cost(stats.prompt, stats.completion, cached);
                 if let Some(message) = self
                     .messages
                     .iter_mut()
@@ -322,7 +341,7 @@ impl App {
             message.reasoning.push_str(&hidden);
             if message.body.trim().is_empty() {
                 if !message.reasoning.trim().is_empty() {
-                    message.body = message.reasoning.clone();
+                    message.body = std::mem::take(&mut message.reasoning);
                 } else {
                     message.kind = Kind::Note;
                     message.body = "The model returned no response.".into();
@@ -398,6 +417,8 @@ impl App {
             if message.body.trim().is_empty() {
                 message.kind = Kind::Note;
                 message.body = "Interrupted.".into();
+            } else {
+                message.partial = true;
             }
         }
         self.record(true);

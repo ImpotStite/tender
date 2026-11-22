@@ -525,7 +525,7 @@ fn draw_footer_stop(frame: &mut Frame, area: Rect, app: &mut App, dots: &str) {
     };
     let stop = " Stop ";
     let hint = if app.interrupt_pending {
-        " input to confirm"
+        " Enter to confirm"
     } else {
         " Esc"
     };
@@ -596,15 +596,27 @@ fn draw_footer_stop(frame: &mut Frame, area: Rect, app: &mut App, dots: &str) {
 
 pub(super) fn draw_footer(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = app.theme();
-    if app.streaming && !app.search_open {
+    if app.streaming {
         let dots = pulse();
         draw_footer_stop(frame, area, app, &dots);
         return;
     }
     let left = if app.search_open {
         let match_info = if !app.search_query.is_empty() {
-            format!("({} matches) ", app.search_matches)
+            let query = app.search_query.trim().to_lowercase();
+            let n = app
+                .cache_lines
+                .iter()
+                .filter(|line| {
+                    line.spans
+                        .iter()
+                        .any(|span| span.content.to_lowercase().contains(&query))
+                })
+                .count();
+            app.search_matches = n;
+            format!("({n} matches) ")
         } else {
+            app.search_matches = 0;
             String::new()
         };
         format!(
@@ -1223,12 +1235,16 @@ pub(super) fn draw_stats(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 
     let limit = crate::app::model_context_limit(&app.model);
-    let cost = crate::app::estimate_cost(
-        &app.model,
-        app.session_in,
-        app.session_out,
-        app.session_cached,
-    );
+    let cost = if app.session_cost > 0.0 {
+        app.session_cost
+    } else {
+        crate::app::estimate_cost(
+            &app.model,
+            app.session_in,
+            app.session_out,
+            app.session_cached,
+        )
+    };
 
     let cache_hit_pct = if app.session_in > 0 {
         ((app.session_cached as f32 / app.session_in as f32) * 100.0).clamp(0.0, 100.0)
@@ -1322,6 +1338,14 @@ pub(super) fn draw_stats(frame: &mut Frame, area: Rect, app: &mut App) {
     let rates = crate::api::rates_for(&app.model);
     let cost_str = format!("${cost:.4} USD");
     stat_row(&mut lines, "Estimated total cost", cost_str, theme.yellow);
+    if !crate::api::rates_are_known(&app.model) {
+        stat_row(
+            &mut lines,
+            "Rate source",
+            "unknown, Qwen estimate".to_string(),
+            theme.muted,
+        );
+    }
     stat_row(
         &mut lines,
         "Input / million",
