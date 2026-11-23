@@ -23,3 +23,6 @@ This directory complements [`../AGENTS.md`](../AGENTS.md) with focused rules, re
 - [`BACKLOG.md`](tasks/BACKLOG.md) — Prioritized work queue (Active / Next / Later) to keep threads scoped to one deliverable.
 - [`PLAN_TEMPLATE.md`](tasks/PLAN_TEMPLATE.md) — Lightweight spec template before editing large modules (`src/app.rs`, `src/ui.rs`).
 - [`REVIEW_CHECKLIST.md`](tasks/REVIEW_CHECKLIST.md) — Self-review checklist before committing or opening a PR.
+
+### Skills (`.agents/skills/`)
+- [`debloat/SKILL.md`](skills/debloat/SKILL.md) — Scoped tightening pass for bloated prose or code while preserving meaning and behavior (upstream: [`LilMGenius/paperthin`](https://github.com/LilMGenius/paperthin), MIT; auto-discovered by compatible agent harnesses).

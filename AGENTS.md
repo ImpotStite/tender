@@ -16,6 +16,7 @@ Read [`.agents/README.md`](.agents/README.md), then **only** the files that matc
 | Agent harness, proxy, OpenCode, `PLAN.md` lots, parallel fan-out | [`PLAN.md`](PLAN.md) **and** [`.agents/workflows/multi-agent.md`](.agents/workflows/multi-agent.md) |
 | Large change to `src/app.rs` / `src/ui.rs` / >2 modules | [`.agents/tasks/PLAN_TEMPLATE.md`](.agents/tasks/PLAN_TEMPLATE.md) |
 | Before commit or PR | [`.agents/tasks/REVIEW_CHECKLIST.md`](.agents/tasks/REVIEW_CHECKLIST.md) |
+| Tighten verbose prose or code (`debloat`) | [`.agents/skills/debloat/SKILL.md`](.agents/skills/debloat/SKILL.md) |
 
 Skip [`PLAN.md`](PLAN.md) for an ordinary chat-TUI fix. There is no `src/harness/` or `src/proxy.rs` until Vague 0 lands.
 
