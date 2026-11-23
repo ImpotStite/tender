@@ -4,43 +4,44 @@ Guidelines for working effectively on **Tender** (`fortytwo-chat`), an unofficia
 
 ## Structured Playbooks & Rules (`.agents/`)
 
-Read the matching guide in [`.agents/`](.agents/README.md) before starting work:
+Read [`.agents/README.md`](.agents/README.md), then **only** the files that match the task. Do not load the whole tree.
 
-| Task / Area | Read First |
+| If the task is… | Read |
 | :--- | :--- |
-| Overview & index | [`.agents/README.md`](.agents/README.md) |
-| Active multi-agent roadmap | [`PLAN.md`](PLAN.md) |
-| Rust code, modularity, UTF-8, cross-OS | [`.agents/rules/01-rust-and-architecture.md`](.agents/rules/01-rust-and-architecture.md) |
-| TUI layout, `TestBackend`, snapshots | [`.agents/rules/02-tui-and-rendering.md`](.agents/rules/02-tui-and-rendering.md) |
-| API, `@file` mentions, `history/`, secrets | [`.agents/rules/03-api-files-history.md`](.agents/rules/03-api-files-history.md) |
-| Git branches, worktrees, commits | [`.agents/rules/04-git-and-workflow.md`](.agents/rules/04-git-and-workflow.md) |
-| CI parity & Windows test sandbox | [`.agents/rules/05-testing-and-ci.md`](.agents/rules/05-testing-and-ci.md) |
-| End-to-end feature / fix loop | [`.agents/workflows/feature-or-fix.md`](.agents/workflows/feature-or-fix.md) |
-| Fast TUI visual iteration | [`.agents/workflows/ui-iteration.md`](.agents/workflows/ui-iteration.md) |
-| Version bump & release | [`.agents/workflows/release-checklist.md`](.agents/workflows/release-checklist.md) |
-| Prioritized work queue & templates | [`.agents/tasks/BACKLOG.md`](.agents/tasks/BACKLOG.md), [`PLAN_TEMPLATE.md`](.agents/tasks/PLAN_TEMPLATE.md), [`REVIEW_CHECKLIST.md`](.agents/tasks/REVIEW_CHECKLIST.md) |
+| Any code change | Matching rule in [`.agents/rules/`](.agents/rules) (`01` Rust, `02` TUI, `03` API/files/history, `04` git, `05` CI) |
+| Feature or bugfix | [`.agents/workflows/feature-or-fix.md`](.agents/workflows/feature-or-fix.md) |
+| TUI layout / markdown / overlays | [`.agents/rules/02-tui-and-rendering.md`](.agents/rules/02-tui-and-rendering.md), [`.agents/workflows/ui-iteration.md`](.agents/workflows/ui-iteration.md) |
+| Version bump / tag | [`.agents/workflows/release-checklist.md`](.agents/workflows/release-checklist.md) |
+| Picking work | [`.agents/tasks/BACKLOG.md`](.agents/tasks/BACKLOG.md) |
+| Agent harness, proxy, OpenCode, `PLAN.md` lots, parallel fan-out | [`PLAN.md`](PLAN.md) **and** [`.agents/workflows/multi-agent.md`](.agents/workflows/multi-agent.md) |
+| Large change to `src/app.rs` / `src/ui.rs` / >2 modules | [`.agents/tasks/PLAN_TEMPLATE.md`](.agents/tasks/PLAN_TEMPLATE.md) |
+| Before commit or PR | [`.agents/tasks/REVIEW_CHECKLIST.md`](.agents/tasks/REVIEW_CHECKLIST.md) |
+
+Skip [`PLAN.md`](PLAN.md) for an ordinary chat-TUI fix. There is no `src/harness/` or `src/proxy.rs` until Vague 0 lands.
 
 ## Architecture & Module Map
 
+Current binary ([`src/main.rs`](src/main.rs)): `api`, `app`, `cli`, `files`, `history`, `runtime`, `snapshot`, `text`, `theme`, `ui`. No `tests/` crate directory yet.
+
 - [`src/main.rs`](src/main.rs): Binary entrypoint, CLI dispatch, and main Ratatui/Crossterm event loop.
-- [`src/app.rs`](src/app.rs): Core `App` state, session lifecycle, URL opening, and unit tests.
-  - `src/app/commands.rs`: Slash-command parsing and execution (`/model`, `/effort`, `/workspace`, `/open`, `/fork`, `/export`, etc.).
-  - `src/app/input.rs`: Keyboard/mouse input handling, selection, paste, and `@` / `/` completion.
+- [`src/app.rs`](src/app.rs) (~89 KB): Core `App` state, `FoldKey` (today: `Code` only), `COMMANDS` (fixed length 22), session lifecycle, URL opening, unit tests.
+  - `src/app/commands.rs`: Slash-command parsing (`/model`, `/effort`, `/workspace`, `/open`, `/fork`, `/export`, …). `/undo` and `/fork` are **local conversation** ops, not a harness.
+  - `src/app/input.rs` (~57 KB): Keyboard/mouse, selection, paste, `@` / `/` completion.
   - `src/app/palette.rs`: Action palette and conversation search navigation.
-  - `src/app/stream.rs`: Prompt submission, message queue, and SSE stream draining.
-- [`src/ui.rs`](src/ui.rs): Main layout, transcript cache, scrollbar, and render tests.
-  - `src/ui/overlays.rs`: Help, setup, model/effort/theme menus, session picker, and palette overlays.
-  - `src/ui/markdown.rs` & `src/ui/markdown/{code,inline,latex}.rs`: Markdown, code block folding/highlighting, inline links, tables, and LaTeX math rendering.
-- [`src/api.rs`](src/api.rs): OpenAI-compatible HTTP/SSE client, model catalog rates, and context limits.
+  - `src/app/stream.rs`: Prompt submission, message queue, SSE drain into `chat_rx`. `transcript()` sends `role` + `content` only (no reasoning replay).
+- [`src/ui.rs`](src/ui.rs) (~59 KB): Main layout, transcript cache (`cache_width` / `cache_stable`), scrollbar, `HELP_KEYS` (length 18), render tests. `draw_guard` if width < 40 or height < 14.
+  - `src/ui/overlays.rs` (~56 KB): Help, setup, model/effort/theme menus, session picker, palette. Draw order: help, palette, session picker, stats, choice, setup.
+  - `src/ui/markdown.rs` & `src/ui/markdown/{code,inline,latex}.rs`: Markdown, code folding, links, tables, LaTeX.
+- [`src/api.rs`](src/api.rs): OpenAI-compatible HTTP/SSE client. Outbound `reasoning_effort` is already top-level. Usage is `prompt_tokens` / `completion_tokens` / `prompt_tokens_details.cached_tokens`. Rates and context windows are constants (`262_144`, DeepSeek `1_048_576`, max output `235_929`).
 - [`src/cli.rs`](src/cli.rs) & `src/cli/{answer,commands}.rs`: Non-TUI modes (`--cli`, `--once`, `--check`).
-- [`src/files.rs`](src/files.rs): Workspace file indexing (`git ls-files` fallback walk) and `@file` attachment expansion.
-- [`src/history.rs`](src/history.rs): JSON conversation persistence under `history/` and `config.json` settings.
-- [`src/snapshot.rs`](src/snapshot.rs): Deterministic `TestBackend` scenes (`--snapshot`, `--preview <scene>`).
-- [`src/text.rs`](src/text.rs), [`src/theme.rs`](src/theme.rs), [`src/runtime.rs`](src/runtime.rs): Wrapping/cursor math, themes, and Tokio runtime helper.
+- [`src/files.rs`](src/files.rs): Workspace index via `git ls-files --exclude-standard` with `SKIP_DIRS` walk fallback, `@file` expansion, jail tests.
+- [`src/history.rs`](src/history.rs): JSON conversations under `history/`, `config.json` merge-patch (`save_settings`).
+- [`src/snapshot.rs`](src/snapshot.rs): `TestBackend` scenes (`--snapshot`, `--preview` currently `welcome` \| `conversation`).
+- [`src/text.rs`](src/text.rs), [`src/theme.rs`](src/theme.rs), [`src/runtime.rs`](src/runtime.rs): Wrapping/cursor math, themes, Tokio runtime (`enable_all()` on a 2-worker builder).
 
 ## Verification Commands (CI Parity)
 
-Match [`.github/workflows/ci.yml`](.github/workflows/ci.yml) before finishing any change:
+Match [`.github/workflows/ci.yml`](.github/workflows/ci.yml) after the **final** edit:
 
 ```powershell
 cargo fmt --check
@@ -48,12 +49,13 @@ cargo clippy --all-targets -- -D warnings
 cargo test --locked
 ```
 
-> **Windows sandbox note:** Some tests create temporary folders via `std::env::temp_dir()`. If an agent sandbox makes `%TEMP%` read-only (`os error 5`), point `TEMP` and `TMP` to a writable folder inside `target/` (for example `target\test-tmp`) for the test run and clean it up afterward.
+> **Windows sandbox note:** Some tests create folders via `std::env::temp_dir()` using `tender-…-{pid}` names. If the sandbox makes `%TEMP%` read-only (`os error 5`), point `TEMP` and `TMP` to a writable folder inside `target/` (for example `target\test-tmp`) and delete it afterward.
 
 ## Non-Negotiable Rules Summary
 
-- **Work on branches/worktrees, not `main`:** Keep `main` clean; one task per thread/branch.
-- **Check parallel agents first:** Inspect `t3_thread_list`, `git worktree list`, and `pull_request_list` before editing shared core files (`src/app.rs`, `src/ui.rs`, `src/history.rs`).
-- **Keep large files modular:** Prefer extracting helpers into `src/app/*` and `src/ui/*` rather than growing [`src/app.rs`](src/app.rs) or [`src/ui.rs`](src/ui.rs).
-- **Iterate fast on TUI:** Prefer `TestBackend` unit tests and `--preview` / `shots/capture-wezterm.ps1 -Profile debug`; reserve `release` LTO builds and `docs/screenshots/*` updates for explicit requests.
-- **Protect secrets & line endings:** `.gitattributes` enforces `LF` for source/docs and `CRLF` for `*.ps1`; never commit `config.json`, `.env`, `history/`, `shots/`, or `captures/`.
+- **Work on branches/worktrees, not `main`:** One task per thread/branch. Commit only when the user asks, otherwise hand back `git diff --stat` and the CI commands you ran.
+- **Check parallel agents first:** `t3_thread_list`, `t3_worktree_list` / `git worktree list`, `pull_request_list` before editing shared files (`src/app.rs`, `src/ui.rs`, `src/history.rs`, `Cargo.toml`, `.agents/README.md`).
+- **Harness lots follow PLAN ownership:** Exclusive files only. Frozen contracts (`src/harness/types.rs` after Vague 0) change via a dedicated contract PR, never in passing. See [`.agents/workflows/multi-agent.md`](.agents/workflows/multi-agent.md).
+- **Keep large files modular:** Prefer `src/app/*` and `src/ui/*` rather than growing [`src/app.rs`](src/app.rs), [`src/app/input.rs`](src/app/input.rs), [`src/ui.rs`](src/ui.rs), or [`src/ui/overlays.rs`](src/ui/overlays.rs).
+- **Iterate fast on TUI:** `TestBackend` and `--preview` / `shots/capture-wezterm.ps1 -Profile debug`. Reserve `release` LTO and `docs/screenshots/*` for explicit requests.
+- **Protect secrets & line endings:** `.gitattributes` enforces `LF` for source/docs and `CRLF` for `*.ps1`. Never commit `config.json`, `.env`, `history/`, `shots/`, or `captures/`.

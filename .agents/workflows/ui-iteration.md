@@ -7,10 +7,10 @@ Avoid rebuilding `release` (`lto = "thin"`, `codegen-units = 1` in [`Cargo.toml`
   ```powershell
   cargo test --locked ui::tests::
   ```
-- Assert exact rendered text, styles, wrapping, alignment, and absence of panics at narrow sizes (`24x8`, `40x10`, `70x20`).
+- Assert exact rendered text, styles, wrapping, alignment, and absence of panics. Full `ui::draw` hits `draw_guard` below 40×14, so prefer `40x14`, `70x20`, and `104x36` (see [`src/snapshot.rs`](../../src/snapshot.rs) `COLS`/`ROWS`). Isolated widgets may use 60 / 120 cols.
 
 ## Tier 2 — Fast Live Preview (Debug Binary)
-- Build debug once and preview a built-in scene:
+- Build debug once and preview a built-in scene. [`preview()`](../../src/snapshot.rs) currently accepts only `welcome` and `conversation` (aliases: `chat` for the latter):
   ```powershell
   cargo run -- --preview welcome
   cargo run -- --preview conversation
