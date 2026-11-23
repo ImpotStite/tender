@@ -2,7 +2,7 @@
 
 This directory complements [`../AGENTS.md`](../AGENTS.md) with focused rules, repeatable workflows, and planning templates for **Tender** (`fortytwo-chat`).
 
-> **Rule of thumb for agents:** Read [`../AGENTS.md`](../AGENTS.md) first, then open only the rule or workflow file relevant to your task.
+> **Rule of thumb for agents:** Read [`../AGENTS.md`](../AGENTS.md) first, then open only the rule or workflow file relevant to your task. Skip [`../PLAN.md`](../PLAN.md) unless the work is Agent / proxy / OpenCode / a named lot.
 
 ## Directory Map
 
@@ -17,6 +17,7 @@ This directory complements [`../AGENTS.md`](../AGENTS.md) with focused rules, re
 - [`feature-or-fix.md`](workflows/feature-or-fix.md) — Standard end-to-end execution loop for features and bugfixes.
 - [`ui-iteration.md`](workflows/ui-iteration.md) — Fast TUI visual feedback loop without unnecessary `release` LTO rebuilds.
 - [`release-checklist.md`](workflows/release-checklist.md) — Pre-release verification, version bump, and screenshot refresh steps.
+- [`multi-agent.md`](workflows/multi-agent.md) - Draft PRs, frozen `types.rs`, and lot ownership for [`PLAN.md`](../PLAN.md) harness work. Skip for ordinary chat-TUI fixes.
 
 ### Work Structuring (`.agents/tasks/`)
 - [`BACKLOG.md`](tasks/BACKLOG.md) — Prioritized work queue (Active / Next / Later) to keep threads scoped to one deliverable.

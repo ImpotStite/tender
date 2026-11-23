@@ -16,4 +16,4 @@ Run this checklist only when preparing a version bump or release tag.
    ```
 5. **Refresh screenshots (if UI changed):**
    - Run `.\shots\capture-wezterm.ps1 -Scene welcome -OutPath docs\screenshots\welcome.png` (and `conversation`) only if visual updates are intended for `docs/screenshots/`.
-6. **Commit & tag** only when ready and explicitly approved.
+6. **Commit & tag** only when the user explicitly approved. Do not push tags unasked.
