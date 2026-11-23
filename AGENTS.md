@@ -2,6 +2,23 @@
 
 Guidelines for working effectively on **Tender** (`fortytwo-chat`), an unofficial Rust TUI & CLI client for the FortyTwo Network API.
 
+## Structured Playbooks & Rules (`.agents/`)
+
+Read the matching guide in [`.agents/`](.agents/README.md) before starting work:
+
+| Task / Area | Read First |
+| :--- | :--- |
+| Overview & index | [`.agents/README.md`](.agents/README.md) |
+| Rust code, modularity, UTF-8, cross-OS | [`.agents/rules/01-rust-and-architecture.md`](.agents/rules/01-rust-and-architecture.md) |
+| TUI layout, `TestBackend`, snapshots | [`.agents/rules/02-tui-and-rendering.md`](.agents/rules/02-tui-and-rendering.md) |
+| API, `@file` mentions, `history/`, secrets | [`.agents/rules/03-api-files-history.md`](.agents/rules/03-api-files-history.md) |
+| Git branches, worktrees, commits | [`.agents/rules/04-git-and-workflow.md`](.agents/rules/04-git-and-workflow.md) |
+| CI parity & Windows test sandbox | [`.agents/rules/05-testing-and-ci.md`](.agents/rules/05-testing-and-ci.md) |
+| End-to-end feature / fix loop | [`.agents/workflows/feature-or-fix.md`](.agents/workflows/feature-or-fix.md) |
+| Fast TUI visual iteration | [`.agents/workflows/ui-iteration.md`](.agents/workflows/ui-iteration.md) |
+| Version bump & release | [`.agents/workflows/release-checklist.md`](.agents/workflows/release-checklist.md) |
+| Prioritized work queue & templates | [`.agents/tasks/BACKLOG.md`](.agents/tasks/BACKLOG.md), [`PLAN_TEMPLATE.md`](.agents/tasks/PLAN_TEMPLATE.md), [`REVIEW_CHECKLIST.md`](.agents/tasks/REVIEW_CHECKLIST.md) |
+
 ## Architecture & Module Map
 
 - [`src/main.rs`](src/main.rs): Binary entrypoint, CLI dispatch, and main Ratatui/Crossterm event loop.
@@ -32,15 +49,9 @@ cargo test --locked
 
 > **Windows sandbox note:** Some tests create temporary folders via `std::env::temp_dir()`. If an agent sandbox makes `%TEMP%` read-only (`os error 5`), point `TEMP` and `TMP` to a writable folder inside `target/` (for example `target\test-tmp`) for the test run and clean it up afterward.
 
-## TUI Iteration & Visual Checks
+## Non-Negotiable Rules Summary
 
-1. **Fastest loop (<1s):** Write or run `ratatui::backend::TestBackend` unit tests (see `src/ui.rs` and `src/snapshot.rs`) for layout, wrapping, tables, and overlays.
-2. **Quick terminal preview:** Build debug and run `cargo run -- --preview welcome` (or `conversation`).
-3. **WezTerm PNG capture:** Use `shots/capture-wezterm.ps1 -Scene <scene> -OutPath <png> -Profile debug` during iteration so you do not pay `release` LTO (`lto = "thin"` in `Cargo.toml`) on every tweak.
-4. **Release / README screenshots:** Only rebuild `release` or update `docs/screenshots/*` when explicitly requested.
-
-## Git & Workspace Hygiene
-
-- Work in feature branches or T3 Code worktrees; keep `main` clean.
-- `.gitattributes` enforces `LF` for source files and `CRLF` for `*.ps1` on Windows.
-- Never commit local secrets or user data (`config.json`, `.env`, `history/`, `shots/`, `captures/`).
+- **Work on branches/worktrees, not `main`:** Keep `main` clean; one task per thread/branch.
+- **Keep large files modular:** Prefer extracting helpers into `src/app/*` and `src/ui/*` rather than growing [`src/app.rs`](src/app.rs) or [`src/ui.rs`](src/ui.rs).
+- **Iterate fast on TUI:** Prefer `TestBackend` unit tests and `--preview` / `shots/capture-wezterm.ps1 -Profile debug`; reserve `release` LTO builds and `docs/screenshots/*` updates for explicit requests.
+- **Protect secrets & line endings:** `.gitattributes` enforces `LF` for source/docs and `CRLF` for `*.ps1`; never commit `config.json`, `.env`, `history/`, `shots/`, or `captures/`.
