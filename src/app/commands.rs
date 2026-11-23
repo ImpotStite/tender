@@ -193,6 +193,9 @@ impl App {
                 }
                 self.input = user_text;
                 self.cursor = self.input.chars().count();
+                if self.search_open {
+                    self.close_search();
+                }
                 self.cache_width = 0;
                 self.stick = true;
                 self.expanded_code.clear();

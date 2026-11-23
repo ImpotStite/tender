@@ -217,13 +217,27 @@ pub(in crate::ui) fn highlight_code_line_with_lang(
             flush!();
             let mut j = i + 1;
             let mut escaped = false;
+            let mut closed = false;
             while j < len {
                 let c = chars[j];
                 j += 1;
                 if c == ch && !escaped {
+                    closed = true;
                     break;
                 }
                 escaped = c == '\\' && !escaped;
+            }
+            if ch == '\'' && !closed {
+                let mut end = i + 1;
+                if end < len && (chars[end].is_alphabetic() || chars[end] == '_') {
+                    while end < len && (chars[end].is_alphanumeric() || chars[end] == '_') {
+                        end += 1;
+                    }
+                }
+                let tok: String = chars[i..end].iter().collect();
+                spans.push(Span::styled(tok, on_surface(paint().fg)));
+                i = end;
+                continue;
             }
             let literal: String = chars[i..j].iter().collect();
             spans.push(Span::styled(literal, on_surface(paint().green)));

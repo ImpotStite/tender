@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -279,8 +278,8 @@ fn mentions(text: &str) -> Vec<(usize, usize, String)> {
     out
 }
 
-/// Resolves a `@token` inside `root` without reading full file contents (probes at most 1 KiB
-/// for binary NUL bytes on text candidates).
+/// Resolves a `@token` inside `root`, verifying image size or UTF-8 text validity (no NUL bytes)
+/// within `MAX_BYTES` so UI attachment labels match what `read_attachment` sends.
 fn resolve_attachment_meta(root: &Path, token: &str) -> Option<(PathBuf, (String, bool))> {
     let token = token.replace('\\', "/");
     if token.is_empty() || Path::new(&token).is_absolute() {
@@ -316,7 +315,7 @@ fn resolve_attachment_meta(root: &Path, token: &str) -> Option<(PathBuf, (String
             }
             return Some((path, (label, true)));
         }
-        if meta.len() > MAX_BYTES || has_nul_prefix(&path) {
+        if meta.len() > MAX_BYTES || !is_valid_text_file(&path) {
             continue;
         }
         return Some((path, (label, false)));
@@ -324,15 +323,11 @@ fn resolve_attachment_meta(root: &Path, token: &str) -> Option<(PathBuf, (String
     None
 }
 
-fn has_nul_prefix(path: &Path) -> bool {
-    let Ok(mut file) = fs::File::open(path) else {
-        return true;
+fn is_valid_text_file(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
     };
-    let mut buf = [0u8; 1024];
-    let Ok(n) = file.read(&mut buf) else {
-        return true;
-    };
-    buf[..n].contains(&0)
+    !bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok()
 }
 
 fn read_attachment(root: &Path, token: &str) -> Result<Attachment, ()> {
@@ -389,7 +384,7 @@ fn join_git_rel(root: &Path, rel: &str) -> PathBuf {
 }
 
 fn git_ls_files(root: &Path) -> Option<Vec<PathBuf>> {
-    if !root.join(".git").exists() {
+    if !root.ancestors().any(|dir| dir.join(".git").exists()) {
         return None;
     }
     let output = std::process::Command::new("git")
@@ -601,5 +596,24 @@ mod tests {
                 .replace('\\', "/"),
             "src/ui/markdown.rs"
         );
+    }
+
+    #[test]
+    fn attached_labels_rejects_binary_nul_after_first_kib() {
+        let folder = std::env::temp_dir().join(format!("tender-nul-late-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        let mut bytes = vec![b'a'; 1500];
+        bytes.push(0);
+        bytes.extend_from_slice(b"tail");
+        fs::write(folder.join("late.dat"), bytes).unwrap();
+
+        assert!(attached_labels("read @late.dat", &folder).is_empty());
+        assert_eq!(
+            unresolved_mentions("read @late.dat", &folder),
+            vec!["@late.dat".to_string()]
+        );
+
+        let _ = fs::remove_dir_all(&folder);
     }
 }

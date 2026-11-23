@@ -603,11 +603,7 @@ pub(super) fn draw_footer(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     let left = if app.search_open {
         let match_info = if !app.search_query.trim().is_empty() {
-            let n = app
-                .cache_lines
-                .iter()
-                .filter(|line| crate::ui::line_matches_search(line, &app.search_query))
-                .count();
+            let n = crate::ui::search_match_lines(app, &app.search_query).len();
             app.search_matches = n;
             format!("({n} matches) ")
         } else {

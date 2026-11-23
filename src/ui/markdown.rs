@@ -635,12 +635,18 @@ fn render_table(lines: &mut Vec<Line<'static>>, table_rows: &[Vec<String>], widt
         }
     }
 
-    let border_overhead = 1 + col_count * 3 + 1;
+    let border_overhead = 3 + col_count * 3;
     let avail_for_content = width.saturating_sub(border_overhead).max(col_count * 3);
     let total_content: usize = col_widths.iter().sum();
     if total_content > avail_for_content && total_content > 0 {
         for w in &mut col_widths {
             *w = ((*w * avail_for_content) / total_content).max(3);
+        }
+        while col_widths.iter().sum::<usize>() > avail_for_content {
+            let Some(widest) = col_widths.iter_mut().filter(|w| **w > 3).max() else {
+                break;
+            };
+            *widest -= 1;
         }
     }
 

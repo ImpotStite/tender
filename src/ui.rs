@@ -52,6 +52,30 @@ pub(crate) fn sync_cache(app: &mut App, width: usize) {
     refresh_cache(app, width);
 }
 
+pub(crate) fn search_match_lines(app: &App, query: &str) -> Vec<usize> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut matches: Vec<usize> = app
+        .cache_lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line_matches_search(line, query))
+        .map(|(idx, _)| idx)
+        .collect();
+    if app.cache_width > 0 {
+        let base = app.cache_lines.len();
+        let pending = pending_lines(app, app.cache_width);
+        for (idx, line) in pending.lines.iter().enumerate() {
+            if line_matches_search(line, query) {
+                matches.push(base + idx);
+            }
+        }
+    }
+    matches
+}
+
 const HELP_KEYS: [(&str, &str); 18] = [
     (
         "enter",
@@ -1708,5 +1732,66 @@ Check: $5437 \times 1 + 453 \times (-12) = 5437 - 5436 = 1$ ✓
         assert!(text.contains("[active] "));
         assert!(text.contains("17 msg"));
         assert!(display_width(&text) <= 42);
+    }
+
+    #[test]
+    fn narrow_table_shrinks_within_target_width() {
+        let md = "| A | B | C | VeryLongHeaderNameThatMustShrink |\n| --- | --- | --- | --- |\n| 1 | 2 | 3 | VeryLongContentCellValueToShrinkDown |";
+        let mut lines = Vec::new();
+        push_markdown(&mut lines, md, 40, paint().fg);
+        let widths: Vec<usize> = lines
+            .iter()
+            .filter(|l| !l.spans.is_empty())
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| display_width(s.content.as_ref()))
+                    .sum::<usize>()
+            })
+            .collect();
+        assert!(!widths.is_empty());
+        assert!(widths.iter().all(|&w| w == widths[0]));
+        assert!(
+            widths[0] <= 40,
+            "expected table width <= 40, got {}",
+            widths[0]
+        );
+    }
+
+    #[test]
+    fn search_match_lines_includes_queued_pending_messages() {
+        let mut app = App::demo().expect("demo");
+        app.seed_streaming("first", "streaming reply");
+        app.streaming = true;
+        app.message_queue
+            .push_back("queued unique_followup_needle".to_string());
+        app.messages.push(Message {
+            kind: Kind::Queued,
+            body: "queued unique_followup_needle".to_string(),
+            reasoning: String::new(),
+            pending: false,
+            partial: false,
+            tokens_in: None,
+            tokens_out: None,
+            tokens_cached: None,
+            api_content: None,
+        });
+
+        sync_cache(&mut app, 60);
+        let matches = search_match_lines(&app, "unique_followup_needle");
+        assert_eq!(matches.len(), 1);
+        assert!(matches[0] >= app.cache_lines.len());
+    }
+
+    #[test]
+    fn highlights_rust_lifetime_without_swallowing_comments() {
+        let md = "```rust\nstruct Foo<'a> { /* keep_muted */ }\n```";
+        let mut lines = Vec::new();
+        push_markdown(&mut lines, md, 60, paint().fg);
+        let muted = paint().muted;
+        assert!(lines.iter().any(|l| l
+            .spans
+            .iter()
+            .any(|s| s.content.contains("/* keep_muted */") && s.style.fg == Some(muted))));
     }
 }

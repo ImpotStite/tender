@@ -1363,9 +1363,11 @@ impl App {
                 }
             }
         }
-        if changed {
+        if changed || self.cache_lines.is_empty() {
             let width = self.cache_width;
-            self.cache_width = 0;
+            if changed {
+                self.cache_width = 0;
+            }
             if width > 0 {
                 crate::ui::sync_cache(self, width);
             }

@@ -340,6 +340,9 @@ impl App {
         self.input_view_scroll = 0;
         self.clear_input_selection();
         self.clear_selection();
+        if self.search_open {
+            self.close_search();
+        }
         self.cache_width = 0;
         self.stick = true;
         self.expanded_code.clear();

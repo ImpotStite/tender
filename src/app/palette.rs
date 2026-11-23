@@ -265,13 +265,7 @@ impl App {
             return;
         }
         self.expand_matching_search_folds(&query);
-        let match_lines: Vec<usize> = self
-            .cache_lines
-            .iter()
-            .enumerate()
-            .filter(|(_, line)| crate::ui::line_matches_search(line, &query))
-            .map(|(idx, _)| idx)
-            .collect();
+        let match_lines = crate::ui::search_match_lines(self, &query);
 
         self.search_matches = match_lines.len();
         if match_lines.is_empty() {
