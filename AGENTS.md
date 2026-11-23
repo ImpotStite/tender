@@ -52,6 +52,7 @@ cargo test --locked
 ## Non-Negotiable Rules Summary
 
 - **Work on branches/worktrees, not `main`:** Keep `main` clean; one task per thread/branch.
+- **Check parallel agents first:** Inspect `t3_thread_list`, `git worktree list`, and `pull_request_list` before editing shared core files (`src/app.rs`, `src/ui.rs`, `src/history.rs`).
 - **Keep large files modular:** Prefer extracting helpers into `src/app/*` and `src/ui/*` rather than growing [`src/app.rs`](src/app.rs) or [`src/ui.rs`](src/ui.rs).
 - **Iterate fast on TUI:** Prefer `TestBackend` unit tests and `--preview` / `shots/capture-wezterm.ps1 -Profile debug`; reserve `release` LTO builds and `docs/screenshots/*` updates for explicit requests.
 - **Protect secrets & line endings:** `.gitattributes` enforces `LF` for source/docs and `CRLF` for `*.ps1`; never commit `config.json`, `.env`, `history/`, `shots/`, or `captures/`.

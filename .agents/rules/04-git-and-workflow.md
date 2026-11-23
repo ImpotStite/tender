@@ -10,3 +10,12 @@
 ## Commit Hygiene
 - Write concise imperative commit subjects summarizing the *what* and *why* (e.g., `Fix @file completion when cursor sits mid-token`).
 - Stage only files belonging to the task; run `git status --short` and `git diff --stat` before committing.
+
+## Parallel Agent Coordination & Visibility
+1. **Check active work before editing shared core files:** Before modifying [`src/app.rs`](../../src/app.rs), [`src/ui.rs`](../../src/ui.rs), [`src/history.rs`](../../src/history.rs), or [`Cargo.toml`](../../Cargo.toml), inspect what other agents are currently working on:
+   - T3 Code threads: `t3_thread_list` (and `t3_thread_read` for any active/unsettled thread in the same area).
+   - Worktrees & branches: `git worktree list` / `t3_worktree_list`.
+   - Open PRs & issues: `pull_request_list` and `list_issues`.
+2. **Respect file ownership:** If another active thread or open PR already touches the same large file, warn the user or wait/coordinate rather than creating overlapping conflicts. Prefer splitting independent work into separate submodules.
+3. **Do not use `BACKLOG.md` as a live lock file across parallel worktrees:** Track live in-progress status via T3 Code threads, linked issues, or Draft PRs (`link_pull_request` / `link_issue`). Update [`BACKLOG.md`](../tasks/BACKLOG.md) only when landing/merging into `main`.
+4. **Multi-agent plans:** For large coordinated batches across several modules at once, prefer `/teamwork` (shared swarm board) rather than ad-hoc independent threads editing overlapping code.
