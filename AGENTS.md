@@ -9,6 +9,7 @@ Read the matching guide in [`.agents/`](.agents/README.md) before starting work:
 | Task / Area | Read First |
 | :--- | :--- |
 | Overview & index | [`.agents/README.md`](.agents/README.md) |
+| Active multi-agent roadmap | [`PLAN.md`](PLAN.md) |
 | Rust code, modularity, UTF-8, cross-OS | [`.agents/rules/01-rust-and-architecture.md`](.agents/rules/01-rust-and-architecture.md) |
 | TUI layout, `TestBackend`, snapshots | [`.agents/rules/02-tui-and-rendering.md`](.agents/rules/02-tui-and-rendering.md) |
 | API, `@file` mentions, `history/`, secrets | [`.agents/rules/03-api-files-history.md`](.agents/rules/03-api-files-history.md) |
