@@ -75,6 +75,14 @@ impl App {
             self.push(Message::error("There is no response to regenerate."));
             return;
         };
+        if let Some(last_user) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.kind == Kind::User)
+        {
+            last_user.api_content = None;
+        }
         if self
             .conv
             .messages
@@ -105,6 +113,17 @@ impl App {
             )));
         }
 
+        let fresh_content = crate::files::user_content(&text, &self.workspace);
+        if let Some(last_user) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.kind == Kind::User && message.body == text)
+        {
+            if last_user.api_content.is_none() {
+                last_user.api_content = Some(fresh_content.clone());
+            }
+        }
         let mut payload = self.transcript();
         let last_is_user = payload
             .last()
@@ -112,7 +131,7 @@ impl App {
         if !last_is_user {
             payload.push(serde_json::json!({
                 "role": "user",
-                "content": crate::files::user_content(&text, &self.workspace)
+                "content": fresh_content
             }));
         }
         let removed = api::trim_chat_messages(
@@ -157,10 +176,15 @@ impl App {
         let mut out = vec![serde_json::json!({ "role": "system", "content": system_text })];
         for message in &self.messages {
             match message.kind {
-                Kind::User => out.push(serde_json::json!({
-                    "role": "user",
-                    "content": crate::files::user_content(&message.body, &self.workspace)
-                })),
+                Kind::User => {
+                    let content = message.api_content.clone().unwrap_or_else(|| {
+                        crate::files::user_content(&message.body, &self.workspace)
+                    });
+                    out.push(serde_json::json!({
+                        "role": "user",
+                        "content": content
+                    }));
+                }
                 Kind::Assistant if !message.body.is_empty() && !message.pending => {
                     out.push(serde_json::json!({ "role": "assistant", "content": message.body }));
                 }
@@ -478,12 +502,11 @@ impl App {
             self.toast(message.body);
             return;
         }
-        let at = match self.messages.last() {
-            Some(last) if last.kind == Kind::Assistant && last.pending => {
-                self.messages.len().saturating_sub(1)
-            }
-            _ => self.messages.len(),
-        };
+        let at = self
+            .messages
+            .iter()
+            .rposition(|last| last.kind == Kind::Assistant && last.pending)
+            .unwrap_or(self.messages.len());
         self.messages.insert(at, message);
         self.stick = true;
     }

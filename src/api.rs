@@ -289,12 +289,24 @@ pub fn endpoint() -> String {
     endpoint_from_settings(&crate::history::load_settings())
 }
 
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+const MODELS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
 pub fn client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(20))
-        .timeout(std::time::Duration::from_secs(360))
+        .connect_timeout(CONNECT_TIMEOUT)
         .build()
         .map_err(|err| format!("Could not create the HTTP client: {err}"))
+}
+
+async fn with_timeout<T, F>(duration: std::time::Duration, future: F) -> Result<T, String>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::time::timeout(duration, future)
+        .await
+        .map_err(|_| "The server took too long to respond.".to_string())
 }
 
 pub async fn list_models(
@@ -323,7 +335,11 @@ async fn checked(resp: reqwest::Response) -> Result<reqwest::Response, String> {
     if status.is_success() {
         return Ok(resp);
     }
-    let body = resp.text().await.unwrap_or_default();
+    let body = tokio::time::timeout(MODELS_TIMEOUT, resp.text())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
     Err(http_error(status, &body))
 }
 
@@ -332,16 +348,18 @@ pub async fn fetch_models(
     key: &str,
     endpoint: &str,
 ) -> Result<Vec<String>, String> {
-    let resp = client
-        .get(format!("{endpoint}/models"))
-        .bearer_auth(key)
-        .send()
-        .await
-        .map_err(|err| transport_error(err, "Could not connect"))?;
-    let payload: Value = checked(resp)
+    let resp = with_timeout(
+        MODELS_TIMEOUT,
+        client
+            .get(format!("{endpoint}/models"))
+            .bearer_auth(key)
+            .send(),
+    )
+    .await?
+    .map_err(|err| transport_error(err, "Could not connect"))?;
+    let checked_resp = checked(resp).await?;
+    let payload: Value = with_timeout(MODELS_TIMEOUT, checked_resp.json())
         .await?
-        .json()
-        .await
         .map_err(|err| transport_error(err, "Could not parse the response"))?;
     let ids = payload
         .get("data")
@@ -396,14 +414,17 @@ async fn run_chat(
         "reasoning_effort": request.effort,
         "max_tokens": request.max_tokens,
     });
-    let resp = client
-        .post(format!("{}/chat/completions", request.endpoint))
-        .bearer_auth(&request.key)
-        .header("Accept", "text/event-stream")
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|err| transport_error(err, "Could not connect"))?;
+    let resp = with_timeout(
+        STREAM_IDLE_TIMEOUT,
+        client
+            .post(format!("{}/chat/completions", request.endpoint))
+            .bearer_auth(&request.key)
+            .header("Accept", "text/event-stream")
+            .json(&payload)
+            .send(),
+    )
+    .await?
+    .map_err(|err| transport_error(err, "Could not connect"))?;
     let resp = checked(resp).await?;
 
     let content_type = resp
@@ -413,16 +434,15 @@ async fn run_chat(
         .unwrap_or("")
         .to_ascii_lowercase();
     if !content_type.contains("text/event-stream") {
-        let payload: Value = resp
-            .json()
-            .await
+        let payload: Value = with_timeout(STREAM_IDLE_TIMEOUT, resp.json())
+            .await?
             .map_err(|err| transport_error(err, "Could not parse the response"))?;
         return Ok(forward(parse_chat_value(&payload, false), tx));
     }
 
     let mut stream = resp.bytes_stream();
     let mut raw = Vec::new();
-    while let Some(item) = stream.next().await {
+    while let Some(item) = with_timeout(STREAM_IDLE_TIMEOUT, stream.next()).await? {
         let chunk = item.map_err(|err| transport_error(err, "The stream was interrupted"))?;
         raw.extend_from_slice(&chunk);
         while let Some(pos) = raw.iter().position(|byte| *byte == b'\n') {

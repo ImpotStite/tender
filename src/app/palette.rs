@@ -260,19 +260,16 @@ impl App {
     }
 
     pub fn scroll_to_search_match(&mut self, direction: isize) {
-        let query = self.search_query.trim().to_lowercase();
+        let query = self.search_query.trim().to_string();
         if query.is_empty() {
             return;
         }
+        self.expand_matching_search_folds(&query);
         let match_lines: Vec<usize> = self
             .cache_lines
             .iter()
             .enumerate()
-            .filter(|(_, line)| {
-                line.spans
-                    .iter()
-                    .any(|s| s.content.to_lowercase().contains(&query))
-            })
+            .filter(|(_, line)| crate::ui::line_matches_search(line, &query))
             .map(|(idx, _)| idx)
             .collect();
 

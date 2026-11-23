@@ -92,32 +92,77 @@ pub enum PaletteAction {
     Quit,
 }
 
+pub fn is_safe_http_url(url: &str) -> bool {
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with(['/', '?', '#']) {
+        return false;
+    }
+    !url.chars().any(|ch| {
+        ch.is_control()
+            || ch.is_whitespace()
+            || matches!(ch, '"' | '<' | '>' | '\\' | '^' | '|' | '`')
+    })
+}
+
 pub fn open_url(url: &str) {
-    if !(url.starts_with("https://") || url.starts_with("http://")) || cfg!(test) {
+    if !is_safe_http_url(url) || cfg!(test) {
         return;
     }
     let url = url.to_string();
     std::thread::spawn(move || {
-        let _ = open_url_command(&url).spawn();
+        #[cfg(windows)]
+        open_windows_url(&url);
+        #[cfg(not(windows))]
+        {
+            let _ = open_url_command(&url).spawn();
+        }
     });
 }
 
+#[cfg(windows)]
+fn open_windows_url(url: &str) {
+    use std::ffi::c_void;
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show_cmd: i32,
+        ) -> isize;
+    }
+    let op: Vec<u16> = "open\0".encode_utf16().collect();
+    let mut target: Vec<u16> = url.encode_utf16().collect();
+    target.push(0);
+    unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        );
+    }
+}
+
+#[cfg(not(windows))]
 fn open_url_command(url: &str) -> std::process::Command {
     use std::process::{Command, Stdio};
-    let mut command = if cfg!(windows) {
-        let mut command = Command::new("cmd");
-        command.args(["/C", "start", "", url]);
-        command
+    let mut command = Command::new(if cfg!(target_os = "macos") {
+        "open"
     } else {
-        let mut command = Command::new(if cfg!(target_os = "macos") {
-            "open"
-        } else {
-            "xdg-open"
-        });
-        command.arg(url);
-        command
-    };
+        "xdg-open"
+    });
     command
+        .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -134,12 +179,42 @@ pub fn copy_to_clipboard(text: &str) -> bool {
     }
     #[cfg(not(windows))]
     {
+        for (cmd, args) in [
+            ("pbcopy", &[][..]),
+            ("wl-copy", &[][..]),
+            ("xclip", &["-selection", "clipboard"][..]),
+            ("xsel", &["--clipboard", "--input"][..]),
+        ] {
+            if write_command_clipboard(cmd, args, text) {
+                return true;
+            }
+        }
         use std::io::Write;
         let encoded = crate::text::base64(text.as_bytes());
         let _ = write!(std::io::stdout(), "\x1b]52;c;{}\x1b\\", encoded);
         let _ = std::io::stdout().flush();
         true
     }
+}
+
+#[cfg(not(windows))]
+fn write_command_clipboard(cmd: &str, args: &[&str], text: &str) -> bool {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let Ok(mut child) = Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let write_ok = match child.stdin.take() {
+        Some(mut stdin) => stdin.write_all(text.as_bytes()).is_ok(),
+        None => false,
+    };
+    child.wait().is_ok_and(|status| status.success()) && write_ok
 }
 
 #[cfg(windows)]
@@ -350,6 +425,7 @@ pub struct Message {
     pub tokens_in: Option<u32>,
     pub tokens_out: Option<u32>,
     pub tokens_cached: Option<u32>,
+    pub api_content: Option<serde_json::Value>,
 }
 
 impl Message {
@@ -363,6 +439,7 @@ impl Message {
             tokens_in: None,
             tokens_out: None,
             tokens_cached: None,
+            api_content: None,
         }
     }
 
@@ -399,6 +476,8 @@ pub struct App {
     chat_rx: Option<UnboundedReceiver<Delta>>,
     chat_job: Option<JoinHandle<()>>,
     session_cache: RefCell<Option<Vec<history::Listed>>>,
+    #[allow(clippy::type_complexity)]
+    attach_cache: RefCell<Option<(String, PathBuf, Instant, Vec<(String, bool)>)>>,
     models_job: Option<JoinHandle<()>>,
     pub should_quit: bool,
     pub messages: Vec<Message>,
@@ -612,6 +691,7 @@ impl App {
             chat_rx: None,
             chat_job: None,
             session_cache: RefCell::new(None),
+            attach_cache: RefCell::new(None),
             models_job: None,
             should_quit: false,
             messages: Vec::new(),
@@ -1031,6 +1111,9 @@ impl App {
         }
         let body = last.body.clone();
         let reasoning = last.reasoning.clone();
+        let tokens_in = last.tokens_in;
+        let tokens_out = last.tokens_out;
+        let tokens_cached = last.tokens_cached;
         self.pending_user = None;
         self.conv.model = self.model.clone();
         let same_user = self
@@ -1043,6 +1126,9 @@ impl App {
         }
         let mut assistant = history::Entry::assistant(body, partial);
         assistant.reasoning = reasoning;
+        assistant.tokens_in = tokens_in;
+        assistant.tokens_out = tokens_out;
+        assistant.tokens_cached = tokens_cached;
         self.conv.messages.push(assistant);
         self.persist_view();
         if let Err(error) = self.save_conv() {
@@ -1098,6 +1184,9 @@ impl App {
                     let mut assistant = Message::new(Kind::Assistant, entry.content.as_str());
                     assistant.reasoning = entry.reasoning.clone();
                     assistant.partial = entry.partial;
+                    assistant.tokens_in = entry.tokens_in;
+                    assistant.tokens_out = entry.tokens_out;
+                    assistant.tokens_cached = entry.tokens_cached;
                     self.messages.push(assistant);
                 }
                 history::Role::System => {}
@@ -1229,9 +1318,9 @@ impl App {
         let query = query.to_string();
         self.close_all_overlays();
         self.search_open = true;
-        self.search_query = query;
+        self.search_query = query.clone();
         self.search_hit = None;
-        self.cache_width = 0;
+        self.expand_matching_search_folds(&query);
     }
 
     pub(super) fn open_stats(&mut self) {
@@ -1239,11 +1328,55 @@ impl App {
         self.stats_open = true;
     }
 
+    pub(crate) fn cached_attached_labels(&self) -> Vec<(String, bool)> {
+        if !self.input.contains('@') {
+            return Vec::new();
+        }
+        let mut slot = self.attach_cache.borrow_mut();
+        if let Some((ref input, ref root, at, ref labels)) = *slot {
+            if input == &self.input
+                && root == &self.workspace
+                && at.elapsed() < Duration::from_secs(1)
+            {
+                return labels.clone();
+            }
+        }
+        let labels = crate::files::attached_labels(&self.input, &self.workspace);
+        *slot = Some((
+            self.input.clone(),
+            self.workspace.clone(),
+            Instant::now(),
+            labels.clone(),
+        ));
+        labels
+    }
+
+    pub(super) fn expand_matching_search_folds(&mut self, query: &str) {
+        let mut changed = false;
+        for (msg_index, message) in self.messages.iter().enumerate() {
+            if !matches!(message.kind, Kind::User | Kind::Assistant) {
+                continue;
+            }
+            for fence in crate::ui::matching_folded_fences(&message.body, query) {
+                if self.expanded_code.insert((msg_index, fence)) {
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let width = self.cache_width;
+            self.cache_width = 0;
+            if width > 0 {
+                crate::ui::sync_cache(self, width);
+            }
+        }
+    }
+
     pub(super) fn close_search(&mut self) {
         self.search_open = false;
         self.search_query.clear();
         self.search_hit = None;
-        self.cache_width = 0;
+        self.search_matches = 0;
     }
 
     pub(super) fn open_help(&mut self) {
@@ -2537,5 +2670,76 @@ mod tests {
             .expect("listed");
         assert!(app.load_listed(&item));
         assert!(history::list().iter().all(|item| item.id != blank_id));
+    }
+
+    #[test]
+    fn rejects_unsafe_open_urls() {
+        assert!(is_safe_http_url("https://fortytwo.network/docs?a=1&b=2"));
+        assert!(is_safe_http_url(
+            "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+        ));
+        assert!(!is_safe_http_url("javascript:alert(1)"));
+        assert!(!is_safe_http_url("file:///C:/Windows/System32/calc.exe"));
+        assert!(!is_safe_http_url("https://"));
+        assert!(!is_safe_http_url("https://example.com/a\" & calc"));
+        assert!(!is_safe_http_url("https://example.com/\ncalc"));
+        assert!(!is_safe_http_url("https://example.com/?x=1|calc"));
+    }
+
+    #[test]
+    fn record_and_load_preserve_message_token_usage() {
+        let mut app = chat_app();
+        app.pending_user = Some("hello".to_string());
+        app.messages.push(Message::user("hello"));
+        let mut assistant = Message::assistant();
+        assistant.pending = false;
+        assistant.body = "hi".to_string();
+        assistant.tokens_in = Some(1_500);
+        assistant.tokens_out = Some(250);
+        assistant.tokens_cached = Some(500);
+        app.messages.push(assistant);
+        app.record(false);
+
+        let listed = app
+            .sessions()
+            .into_iter()
+            .find(|item| item.id == app.conv.id)
+            .expect("listed");
+        let mut other = chat_app();
+        other.session_in = 99_999;
+        assert!(other.load_listed(&listed));
+        let restored = other
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.kind == Kind::Assistant)
+            .unwrap();
+        assert_eq!(restored.tokens_in, Some(1_500));
+        assert_eq!(restored.tokens_out, Some(250));
+        assert_eq!(restored.tokens_cached, Some(500));
+    }
+
+    #[test]
+    fn search_expands_matching_folded_code_blocks_and_matches_across_spans() {
+        let mut app = chat_app();
+        app.messages.push(Message::user("show code"));
+        let mut assistant = Message::assistant();
+        assistant.pending = false;
+        assistant.body = format!(
+            "Here is **bo**ld text:\n\n```rust\n{}\nlet hidden_target_needle = 42;\n```\n",
+            "let filler = 1;\n".repeat(16)
+        );
+        app.messages.push(assistant);
+        crate::ui::sync_cache(&mut app, 80);
+        assert!(app.expanded_code.is_empty());
+
+        app.open_search("bold");
+        app.scroll_to_search_match(1);
+        assert_eq!(app.search_matches, 1);
+
+        app.open_search("hidden_target_needle");
+        app.scroll_to_search_match(1);
+        assert!(app.expanded_code.contains(&(1, 0)));
+        assert_eq!(app.search_matches, 1);
     }
 }

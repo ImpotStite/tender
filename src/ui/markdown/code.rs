@@ -57,6 +57,12 @@ const CODE_KEYWORDS: &[&str] = &[
     "on",
     "group",
     "by",
+    "contract",
+    "pragma",
+    "solidity",
+    "event",
+    "emit",
+    "require",
     "SELECT",
     "FROM",
     "WHERE",
@@ -73,13 +79,41 @@ const CODE_TYPES: &[&str] = &[
     "String", "str", "bool", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64",
     "i128", "isize", "f32", "f64", "char", "Option", "Some", "None", "Result", "Ok", "Err", "Vec",
     "Self", "self", "int", "float", "list", "dict", "set", "tuple", "true", "false", "null", "nil",
+    "True", "False", "uint", "uint256", "address", "mapping", "bytes", "memory", "storage",
 ];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::ui) enum BlockComment {
+    None,
+    CStyle,
+    Html,
+}
 
 fn on_surface(color: Color) -> Style {
     Style::default().fg(color).bg(paint().surface)
 }
 
+#[cfg(test)]
 pub(in crate::ui) fn highlight_code_line(raw: &str) -> Vec<Span<'static>> {
+    let mut state = BlockComment::None;
+    highlight_code_line_with_lang(raw, "", &mut state)
+}
+
+fn is_dash_comment(chars: &[char], i: usize, lang: &str) -> bool {
+    if chars[i] != '-' || chars.get(i + 1) != Some(&'-') {
+        return false;
+    }
+    if matches!(lang, "sql" | "lua" | "hs" | "haskell" | "ada" | "vhdl") {
+        return true;
+    }
+    chars.get(i + 2).is_some_and(|ch| ch.is_whitespace())
+}
+
+pub(in crate::ui) fn highlight_code_line_with_lang(
+    raw: &str,
+    lang: &str,
+    comment_state: &mut BlockComment,
+) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let chars: Vec<char> = raw.chars().collect();
     let len = chars.len();
@@ -98,11 +132,80 @@ pub(in crate::ui) fn highlight_code_line(raw: &str) -> Vec<Span<'static>> {
     }
 
     while i < len {
+        match *comment_state {
+            BlockComment::CStyle => {
+                flush!();
+                if let Some(rel) = chars[i..].windows(2).position(|w| w == ['*', '/']) {
+                    let end = i + rel + 2;
+                    let text: String = chars[i..end].iter().collect();
+                    spans.push(Span::styled(text, on_surface(paint().muted)));
+                    *comment_state = BlockComment::None;
+                    i = end;
+                    continue;
+                }
+                let text: String = chars[i..].iter().collect();
+                spans.push(Span::styled(text, on_surface(paint().muted)));
+                return spans;
+            }
+            BlockComment::Html => {
+                flush!();
+                if let Some(rel) = chars[i..].windows(3).position(|w| w == ['-', '-', '>']) {
+                    let end = i + rel + 3;
+                    let text: String = chars[i..end].iter().collect();
+                    spans.push(Span::styled(text, on_surface(paint().muted)));
+                    *comment_state = BlockComment::None;
+                    i = end;
+                    continue;
+                }
+                let text: String = chars[i..].iter().collect();
+                spans.push(Span::styled(text, on_surface(paint().muted)));
+                return spans;
+            }
+            BlockComment::None => {}
+        }
+
         let ch = chars[i];
 
-        // Comments: // or #
+        // Multi-line block comments: /* ... */ and <!-- ... -->
+        if ch == '/' && chars.get(i + 1) == Some(&'*') {
+            flush!();
+            let start = i;
+            if let Some(rel) = chars[i + 2..].windows(2).position(|w| w == ['*', '/']) {
+                let end = i + 2 + rel + 2;
+                let text: String = chars[start..end].iter().collect();
+                spans.push(Span::styled(text, on_surface(paint().muted)));
+                i = end;
+                continue;
+            }
+            *comment_state = BlockComment::CStyle;
+            let text: String = chars[start..].iter().collect();
+            spans.push(Span::styled(text, on_surface(paint().muted)));
+            return spans;
+        }
+        if chars.get(i..i + 4) == Some(&['<', '!', '-', '-'][..]) {
+            flush!();
+            let start = i;
+            if let Some(rel) = chars[i + 4..].windows(3).position(|w| w == ['-', '-', '>']) {
+                let end = i + 4 + rel + 3;
+                let text: String = chars[start..end].iter().collect();
+                spans.push(Span::styled(text, on_surface(paint().muted)));
+                i = end;
+                continue;
+            }
+            *comment_state = BlockComment::Html;
+            let text: String = chars[start..].iter().collect();
+            spans.push(Span::styled(text, on_surface(paint().muted)));
+            return spans;
+        }
+
+        // Line comments: //, # (excluding Rust attributes #[ / #![), or --
+        let is_hash_comment = ch == '#'
+            && (i == 0 || chars[i - 1].is_whitespace())
+            && chars.get(i + 1) != Some(&'[')
+            && !(chars.get(i + 1) == Some(&'!') && chars.get(i + 2) == Some(&'['));
         if (ch == '/' && chars.get(i + 1) == Some(&'/'))
-            || (ch == '#' && (i == 0 || chars[i - 1] == ' '))
+            || is_hash_comment
+            || is_dash_comment(&chars, i, lang)
         {
             flush!();
             let comment: String = chars[i..].iter().collect();
@@ -178,13 +281,15 @@ pub(super) fn push_code_line(
     width: usize,
     lang: &str,
     line_num: usize,
+    comment_state: &mut BlockComment,
 ) {
     let gutter = format!("{line_num:>3} │ ");
     let gutter_w = display_width(&gutter);
     let avail = width.saturating_sub(4 + gutter_w).max(1);
     let is_diff = lang == "diff" || lang == "patch";
+    let expanded = raw.replace('\t', "    ");
 
-    for (wrap_idx, row) in text::wrap_words(raw, avail).iter().enumerate() {
+    for (wrap_idx, row) in text::wrap_words(&expanded, avail).iter().enumerate() {
         let gutter_text = if wrap_idx == 0 {
             gutter.clone()
         } else {
@@ -211,7 +316,7 @@ pub(super) fn push_code_line(
             };
             line_spans.push(Span::styled(row.clone(), style));
         } else {
-            line_spans.extend(highlight_code_line(row));
+            line_spans.extend(highlight_code_line_with_lang(row, lang, comment_state));
         }
         let used = 4 + gutter_w + display_width(row);
         let fill = (width + 1).saturating_sub(used);

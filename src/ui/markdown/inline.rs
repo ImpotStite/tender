@@ -70,14 +70,25 @@ pub(in crate::ui) fn inline_with_links(
             }
         }
 
-        // Links: [label](url)
+        // Links: [label](url), supporting balanced parentheses inside URLs
         if chars[i] == '[' {
             if let Some(close_bracket) = chars[i + 1..].iter().position(|&c| c == ']') {
                 let label_end = i + 1 + close_bracket;
                 if label_end + 1 < len && chars[label_end + 1] == '(' {
-                    if let Some(close_paren) = chars[label_end + 2..].iter().position(|&c| c == ')')
-                    {
-                        let url_end = label_end + 2 + close_paren;
+                    let mut depth = 0usize;
+                    let mut url_end = None;
+                    for (offset, &ch) in chars[label_end + 2..].iter().enumerate() {
+                        match ch {
+                            '(' => depth += 1,
+                            ')' if depth > 0 => depth -= 1,
+                            ')' => {
+                                url_end = Some(label_end + 2 + offset);
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(url_end) = url_end {
                         flush!();
                         let label: String = chars[i + 1..label_end].iter().collect();
                         let url: String = chars[label_end + 2..url_end].iter().collect();

@@ -1,4 +1,6 @@
+use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -9,7 +11,7 @@ use crate::text::base64;
 const INDEX_TTL: Duration = Duration::from_secs(2);
 static INDEX: Mutex<Option<(PathBuf, Instant, Vec<PathBuf>)>> = Mutex::new(None);
 
-const MAX_FILES: usize = 500;
+const MAX_FILES: usize = 4_000;
 const MAX_BYTES: u64 = 256 * 1024;
 const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
 const SKIP_DIRS: &[&str] = &[
@@ -97,12 +99,7 @@ pub fn attached_labels(text: &str, root: &Path) -> Vec<(String, bool)> {
     }
     let mut out = Vec::new();
     for (_, _, token) in &mentions {
-        let entry = match read_attachment(root, token) {
-            Ok(Attachment::Text { label, .. }) => Some((label, false)),
-            Ok(Attachment::Image { label, .. }) => Some((label, true)),
-            Err(()) => None,
-        };
-        if let Some(item) = entry {
+        if let Some((_, item)) = resolve_attachment_meta(root, token) {
             if !out.contains(&item) {
                 out.push(item);
             }
@@ -135,12 +132,25 @@ fn expand_parts(text: &str, root: &Path) -> (String, Vec<(&'static str, Vec<u8>)
     let mut body = text.to_string();
     let mut attached = Vec::new();
     let mut images = Vec::new();
+    let mut seen = HashSet::new();
     for (_, _, token) in &mentions {
         match read_attachment(root, token) {
-            Ok(Attachment::Text { label, contents }) => {
-                attached.push(format!("\n\n<file path=\"{label}\">\n{contents}\n</file>"));
+            Ok(Attachment::Text {
+                path,
+                label,
+                contents,
+            }) => {
+                if seen.insert(path) {
+                    attached.push(format!("\n\n<file path=\"{label}\">\n{contents}\n</file>"));
+                }
             }
-            Ok(Attachment::Image { mime, bytes, .. }) => images.push((mime, bytes)),
+            Ok(Attachment::Image {
+                path, mime, bytes, ..
+            }) => {
+                if seen.insert(path) {
+                    images.push((mime, bytes));
+                }
+            }
             Err(()) => {}
         }
     }
@@ -153,21 +163,26 @@ fn expand_parts(text: &str, root: &Path) -> (String, Vec<(&'static str, Vec<u8>)
 
 enum Attachment {
     Text {
+        path: PathBuf,
         label: String,
         contents: String,
     },
     Image {
-        label: String,
+        path: PathBuf,
         mime: &'static str,
         bytes: Vec<u8>,
     },
 }
 
 pub fn unresolved_mentions(text: &str, root: &Path) -> Vec<String> {
+    let mut seen = HashSet::new();
     mentions(text)
         .into_iter()
         .filter_map(|(_, _, token)| {
-            if looks_like_file_token(&token) && read_attachment(root, &token).is_err() {
+            if looks_like_file_token(&token)
+                && resolve_attachment_meta(root, &token).is_none()
+                && seen.insert(token.clone())
+            {
                 Some(format!("@{token}"))
             } else {
                 None
@@ -264,10 +279,12 @@ fn mentions(text: &str) -> Vec<(usize, usize, String)> {
     out
 }
 
-fn read_attachment(root: &Path, token: &str) -> Result<Attachment, ()> {
+/// Resolves a `@token` inside `root` without reading full file contents (probes at most 1 KiB
+/// for binary NUL bytes on text candidates).
+fn resolve_attachment_meta(root: &Path, token: &str) -> Option<(PathBuf, (String, bool))> {
     let token = token.replace('\\', "/");
     if token.is_empty() || Path::new(&token).is_absolute() {
-        return Err(());
+        return None;
     }
     let mut candidates = Vec::new();
     if !token.contains('/') {
@@ -277,38 +294,64 @@ fn read_attachment(root: &Path, token: &str) -> Result<Attachment, ()> {
     }
     candidates.push(root.join(&token));
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    for path in candidates {
-        let Ok(path) = path.canonicalize() else {
+    for candidate in candidates {
+        let Ok(path) = candidate.canonicalize() else {
             continue;
         };
         if !path.is_file() || !path.starts_with(&root) {
             continue;
         }
-        let meta = fs::metadata(&path).map_err(|_| ())?;
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
         let label = path
             .strip_prefix(&root)
             .unwrap_or(path.as_path())
             .to_string_lossy()
             .replace('\\', "/")
             .to_string();
-        if let Some(mime) = image_mime(&path) {
+        if image_mime(&path).is_some() {
             if meta.len() > MAX_IMAGE_BYTES {
                 continue;
             }
-            let bytes = fs::read(&path).map_err(|_| ())?;
-            return Ok(Attachment::Image { label, mime, bytes });
+            return Some((path, (label, true)));
         }
-        if meta.len() > MAX_BYTES {
+        if meta.len() > MAX_BYTES || has_nul_prefix(&path) {
             continue;
         }
-        let bytes = fs::read(&path).map_err(|_| ())?;
-        if bytes.contains(&0) {
-            continue;
-        }
-        let contents = String::from_utf8(bytes).map_err(|_| ())?;
-        return Ok(Attachment::Text { label, contents });
+        return Some((path, (label, false)));
     }
-    Err(())
+    None
+}
+
+fn has_nul_prefix(path: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return true;
+    };
+    let mut buf = [0u8; 1024];
+    let Ok(n) = file.read(&mut buf) else {
+        return true;
+    };
+    buf[..n].contains(&0)
+}
+
+fn read_attachment(root: &Path, token: &str) -> Result<Attachment, ()> {
+    let (path, (label, is_image)) = resolve_attachment_meta(root, token).ok_or(())?;
+    if is_image {
+        let mime = image_mime(&path).ok_or(())?;
+        let bytes = fs::read(&path).map_err(|_| ())?;
+        return Ok(Attachment::Image { path, mime, bytes });
+    }
+    let bytes = fs::read(&path).map_err(|_| ())?;
+    if bytes.contains(&0) {
+        return Err(());
+    }
+    let contents = String::from_utf8(bytes).map_err(|_| ())?;
+    Ok(Attachment::Text {
+        path,
+        label,
+        contents,
+    })
 }
 
 fn image_mime(path: &Path) -> Option<&'static str> {
@@ -339,6 +382,51 @@ fn find_unique(root: &Path, name: &str) -> Option<PathBuf> {
     found
 }
 
+fn join_git_rel(root: &Path, rel: &str) -> PathBuf {
+    rel.split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .fold(root.to_path_buf(), |path, part| path.join(part))
+}
+
+fn git_ls_files(root: &Path) -> Option<Vec<PathBuf>> {
+    if !root.join(".git").exists() {
+        return None;
+    }
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for entry in output.stdout.split(|b| *b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let Ok(rel) = std::str::from_utf8(entry) else {
+            continue;
+        };
+        let candidate = join_git_rel(root, rel);
+        if candidate.is_file() {
+            out.push(candidate);
+            if out.len() >= MAX_FILES {
+                break;
+            }
+        }
+    }
+    out.sort();
+    Some(out)
+}
+
 fn list_files(root: &Path) -> Vec<PathBuf> {
     let mut index = INDEX
         .lock()
@@ -348,15 +436,18 @@ fn list_files(root: &Path) -> Vec<PathBuf> {
             return files.clone();
         }
     }
-    let mut out = Vec::new();
-    visit(root, 0, &mut out);
-    out.sort();
+    let out = git_ls_files(root).unwrap_or_else(|| {
+        let mut walked = Vec::new();
+        visit(root, 0, &mut walked);
+        walked.sort();
+        walked
+    });
     *index = Some((root.to_path_buf(), Instant::now(), out.clone()));
     out
 }
 
 fn visit(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    if out.len() >= MAX_FILES || depth > 6 {
+    if out.len() >= MAX_FILES || depth > 8 {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
@@ -482,5 +573,33 @@ mod tests {
         let missing = unresolved_mentions("read @nope.txt", &folder);
         assert_eq!(missing, vec!["@nope.txt".to_string()]);
         let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn expand_user_deduplicates_repeated_mentions() {
+        let folder = std::env::temp_dir().join(format!("tender-dedup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("dup.txt"), "payload").unwrap();
+
+        let expanded = expand_user("compare @dup.txt and @dup.txt", &folder);
+        assert_eq!(expanded.matches("<file path=\"dup.txt\">").count(), 1);
+
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn join_git_rel_normalizes_separators() {
+        let root = Path::new("repo");
+        let joined = join_git_rel(root, "./src/ui/markdown.rs");
+        assert_eq!(joined, root.join("src").join("ui").join("markdown.rs"));
+        assert_eq!(
+            joined
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/"),
+            "src/ui/markdown.rs"
+        );
     }
 }

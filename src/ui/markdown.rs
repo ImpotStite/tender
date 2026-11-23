@@ -4,7 +4,7 @@ mod latex;
 
 #[cfg(test)]
 pub(super) use code::highlight_code_line;
-use code::push_code_line;
+use code::{push_code_line, BlockComment};
 pub(super) use inline::inline_spans;
 use inline::inline_with_links;
 pub(super) use latex::clean_latex_math;
@@ -101,6 +101,45 @@ pub(super) fn fence_sizes(body: &str) -> Vec<usize> {
     sizes
 }
 
+pub(crate) fn matching_folded_fences(body: &str, query: &str) -> Vec<usize> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut matched = Vec::new();
+    let mut in_code = false;
+    let mut fence_idx = 0usize;
+    let mut count = 0usize;
+    let mut buf = String::new();
+    for raw in body.split('\n') {
+        if raw.trim_start().starts_with("```") {
+            if in_code {
+                if count > FOLD_CODE_LINES && text::find_ignore_case(&buf, query).is_some() {
+                    matched.push(fence_idx);
+                }
+                fence_idx += 1;
+                in_code = false;
+                count = 0;
+                buf.clear();
+            } else {
+                in_code = true;
+                count = 0;
+                buf.clear();
+            }
+            continue;
+        }
+        if in_code {
+            count += 1;
+            buf.push_str(raw);
+            buf.push('\n');
+        }
+    }
+    if in_code && count > FOLD_CODE_LINES && text::find_ignore_case(&buf, query).is_some() {
+        matched.push(fence_idx);
+    }
+    matched
+}
+
 #[cfg(test)]
 pub(super) fn push_markdown(
     lines: &mut Vec<Line<'static>>,
@@ -122,6 +161,7 @@ pub(super) fn push_markdown_folded(
     let mut code_lang = String::new();
     let mut code_line_num = 1usize;
     let mut code_header = 0usize;
+    let mut code_comment_state = BlockComment::None;
     let mut code_body: Vec<String> = Vec::new();
     let mut code_blocks = Vec::new();
     let mut links = Vec::new();
@@ -150,6 +190,7 @@ pub(super) fn push_markdown_folded(
                 let collapse = n > FOLD_CODE_LINES && folded_fences.contains(&fence_idx);
                 code_line_num = 1;
                 code_header = lines.len();
+                code_comment_state = BlockComment::None;
                 code_body.clear();
                 lines.push(code_header_line(
                     width,
@@ -180,7 +221,14 @@ pub(super) fn push_markdown_folded(
 
         if in_code {
             code_body.push(raw.to_string());
-            push_code_line(lines, raw, width, &code_lang, code_line_num);
+            push_code_line(
+                lines,
+                raw,
+                width,
+                &code_lang,
+                code_line_num,
+                &mut code_comment_state,
+            );
             code_line_num += 1;
             i += 1;
             continue;
@@ -499,6 +547,58 @@ pub(super) fn is_table_separator(row: &[String]) -> bool {
         })
 }
 
+fn cell_spans(cell: &str, is_header: bool) -> Vec<Span<'static>> {
+    if is_header {
+        inline_spans(cell, paint().cyan)
+            .into_iter()
+            .map(|span| Span::styled(span.content, span.style.add_modifier(Modifier::BOLD)))
+            .collect()
+    } else {
+        inline_spans(cell, paint().fg)
+    }
+}
+
+fn spans_display_width(spans: &[Span<'_>]) -> usize {
+    spans
+        .iter()
+        .map(|span| display_width(span.content.as_ref()))
+        .sum()
+}
+
+fn clip_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    if spans_display_width(&spans) <= width {
+        return spans;
+    }
+    let mut out = Vec::new();
+    let mut col = 0usize;
+    let limit = width.saturating_sub(1);
+    for span in spans {
+        let mut taken = String::new();
+        let mut cut = false;
+        for ch in span.content.chars() {
+            let cw = text::char_width(ch);
+            if col + cw > limit {
+                cut = true;
+                break;
+            }
+            taken.push(ch);
+            col += cw;
+        }
+        if cut {
+            taken.push('…');
+            out.push(Span::styled(taken, span.style));
+            return out;
+        }
+        if !taken.is_empty() {
+            out.push(Span::styled(taken, span.style));
+        }
+    }
+    out
+}
+
 fn render_table(lines: &mut Vec<Line<'static>>, table_rows: &[Vec<String>], width: usize) {
     if table_rows.is_empty() {
         return;
@@ -509,15 +609,29 @@ fn render_table(lines: &mut Vec<Line<'static>>, table_rows: &[Vec<String>], widt
         return;
     }
 
-    let mut col_widths = vec![3usize; col_count];
-    for (row_idx, row) in table_rows.iter().enumerate() {
-        if has_sep && row_idx == 1 {
-            continue;
-        }
-        for (col_idx, cell) in row.iter().enumerate() {
-            if col_idx < col_count {
-                col_widths[col_idx] = col_widths[col_idx].max(display_width(cell));
+    let rendered_rows: Vec<Option<Vec<Vec<Span<'static>>>>> = table_rows
+        .iter()
+        .enumerate()
+        .map(|(row_idx, row)| {
+            if has_sep && row_idx == 1 {
+                return None;
             }
+            let is_header = has_sep && row_idx == 0;
+            Some(
+                (0..col_count)
+                    .map(|col_idx| {
+                        let cell = row.get(col_idx).map(|s| s.as_str()).unwrap_or("");
+                        cell_spans(cell, is_header)
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+
+    let mut col_widths = vec![3usize; col_count];
+    for rendered in rendered_rows.iter().flatten() {
+        for (col_idx, spans) in rendered.iter().enumerate() {
+            col_widths[col_idx] = col_widths[col_idx].max(spans_display_width(spans));
         }
     }
 
@@ -532,34 +646,22 @@ fn render_table(lines: &mut Vec<Line<'static>>, table_rows: &[Vec<String>], widt
 
     lines.push(table_border(&col_widths, '┌', '┬', '┐'));
 
-    for (row_idx, row) in table_rows.iter().enumerate() {
-        if has_sep && row_idx == 1 {
+    for rendered in rendered_rows {
+        let Some(cells) = rendered else {
             lines.push(table_border(&col_widths, '├', '┼', '┤'));
             continue;
-        }
+        };
 
-        let is_header = has_sep && row_idx == 0;
         let mut row_spans = vec![Span::styled("  │", Style::default().fg(paint().blue))];
 
         for (col_idx, w) in col_widths.iter().enumerate() {
-            let cell = row.get(col_idx).map(|s| s.as_str()).unwrap_or("");
-            let clipped = clip(cell, *w);
-            let cell_w = display_width(&clipped);
+            let raw_spans = cells.get(col_idx).cloned().unwrap_or_default();
+            let clipped_spans = clip_spans(raw_spans, *w);
+            let cell_w = spans_display_width(&clipped_spans);
             let padding = w.saturating_sub(cell_w);
 
-            let cell_spans = if is_header {
-                vec![Span::styled(
-                    clipped,
-                    Style::default()
-                        .fg(paint().cyan)
-                        .add_modifier(Modifier::BOLD),
-                )]
-            } else {
-                inline_spans(&clipped, paint().fg)
-            };
-
             row_spans.push(Span::styled(" ", Style::default()));
-            row_spans.extend(cell_spans);
+            row_spans.extend(clipped_spans);
             row_spans.push(Span::styled(" ".repeat(padding + 1), Style::default()));
             row_spans.push(Span::styled("│", Style::default().fg(paint().blue)));
         }
@@ -568,6 +670,19 @@ fn render_table(lines: &mut Vec<Line<'static>>, table_rows: &[Vec<String>], widt
     }
 
     lines.push(table_border(&col_widths, '└', '┴', '┘'));
+}
+
+pub(crate) fn line_matches_search(line: &Line<'_>, query: &str) -> bool {
+    let query = query.trim();
+    if query.is_empty() {
+        return false;
+    }
+    let combined: String = line
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    text::find_ignore_case(&combined, query).is_some()
 }
 
 pub(super) fn apply_search_highlight(spans: Vec<Span<'static>>, query: &str) -> Vec<Span<'static>> {

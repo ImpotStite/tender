@@ -1058,13 +1058,15 @@ impl App {
                 KeyCode::Backspace => {
                     self.search_query.pop();
                     self.search_hit = None;
-                    self.cache_width = 0;
+                    let query = self.search_query.clone();
+                    self.expand_matching_search_folds(&query);
                 }
                 KeyCode::Char('c') if ctrl => self.close_search(),
                 KeyCode::Char(ch) if !ctrl => {
                     self.search_query.push(ch);
                     self.search_hit = None;
-                    self.cache_width = 0;
+                    let query = self.search_query.clone();
+                    self.expand_matching_search_folds(&query);
                 }
                 _ => {}
             }

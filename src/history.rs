@@ -83,6 +83,9 @@ pub struct Entry {
     pub content: String,
     pub partial: bool,
     pub reasoning: String,
+    pub tokens_in: Option<u32>,
+    pub tokens_out: Option<u32>,
+    pub tokens_cached: Option<u32>,
 }
 
 impl Entry {
@@ -92,6 +95,9 @@ impl Entry {
             content: content.into(),
             partial: false,
             reasoning: String::new(),
+            tokens_in: None,
+            tokens_out: None,
+            tokens_cached: None,
         }
     }
 
@@ -101,6 +107,9 @@ impl Entry {
             content: content.into(),
             partial: false,
             reasoning: String::new(),
+            tokens_in: None,
+            tokens_out: None,
+            tokens_cached: None,
         }
     }
 
@@ -110,6 +119,9 @@ impl Entry {
             content: content.into(),
             partial,
             reasoning: String::new(),
+            tokens_in: None,
+            tokens_out: None,
+            tokens_cached: None,
         }
     }
 }
@@ -399,6 +411,15 @@ fn write_conversation(conv: &mut Conversation, folder: &Path) -> Result<(), Stri
         if !entry.reasoning.is_empty() {
             item["reasoning"] = json!(entry.reasoning);
         }
+        if let Some(tokens_in) = entry.tokens_in {
+            item["tokens_in"] = json!(tokens_in);
+        }
+        if let Some(tokens_out) = entry.tokens_out {
+            item["tokens_out"] = json!(tokens_out);
+        }
+        if let Some(tokens_cached) = entry.tokens_cached {
+            item["tokens_cached"] = json!(tokens_cached);
+        }
         items.push(item);
     }
     let data = json!({
@@ -420,15 +441,41 @@ fn write_conversation(conv: &mut Conversation, folder: &Path) -> Result<(), Stri
     write_atomic(&path, &bytes)
 }
 
-/// Writes through a temporary file so a crash mid-write never leaves a truncated file behind.
+/// Writes through a temporary file with owner-only permissions on Unix so a crash mid-write
+/// never leaves a truncated file behind or exposes credentials.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, bytes)
-        .and_then(|()| fs::rename(&tmp, path))
-        .map_err(|err| {
-            let _ = fs::remove_file(&tmp);
-            format!("Could not save {}: {err}", path.display())
-        })
+    use std::io::Write;
+    let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stem = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("tender");
+    let tmp = path.with_file_name(format!(".{stem}.{}.{}.tmp", std::process::id(), seq));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+        fs::rename(&tmp, path)
+    })();
+
+    write_res.map_err(|err| {
+        let _ = fs::remove_file(&tmp);
+        format!("Could not save {}: {err}", path.display())
+    })
 }
 
 pub fn list() -> Vec<Listed> {
@@ -535,11 +582,19 @@ pub fn load(path: &Path) -> Option<Conversation> {
             if content.is_empty() && reasoning.is_empty() && !partial {
                 continue;
             }
+            let opt_u32 = |key: &str| {
+                item.get(key)
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+            };
             messages.push(Entry {
                 role,
                 content: content.to_string(),
                 partial,
                 reasoning,
+                tokens_in: opt_u32("tokens_in"),
+                tokens_out: opt_u32("tokens_out"),
+                tokens_cached: opt_u32("tokens_cached"),
             });
         }
     }
@@ -823,6 +878,9 @@ mod tests {
         conv.messages.push(Entry::user("hello"));
         let mut assistant = Entry::assistant("salut", false);
         assistant.reasoning = "private reasoning".to_string();
+        assistant.tokens_in = Some(1_200);
+        assistant.tokens_out = Some(340);
+        assistant.tokens_cached = Some(800);
         conv.messages.push(assistant);
         conv.title = "Chosen title".to_string();
         conv.title_custom = true;
@@ -831,10 +889,11 @@ mod tests {
         let loaded = load(&folder.join(format!("{}.json", conv.id))).unwrap();
         assert!(loaded.title_custom);
         assert_eq!(loaded.title, "Chosen title");
-        assert_eq!(
-            loaded.messages.last().unwrap().reasoning,
-            "private reasoning"
-        );
+        let last = loaded.messages.last().unwrap();
+        assert_eq!(last.reasoning, "private reasoning");
+        assert_eq!(last.tokens_in, Some(1_200));
+        assert_eq!(last.tokens_out, Some(340));
+        assert_eq!(last.tokens_cached, Some(800));
         conv.messages.push(Entry::user("suite"));
         write_conversation(&mut conv, &folder).unwrap();
         assert_eq!(conv.title, "Chosen title");

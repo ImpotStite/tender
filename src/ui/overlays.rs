@@ -602,16 +602,11 @@ pub(super) fn draw_footer(frame: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
     let left = if app.search_open {
-        let match_info = if !app.search_query.is_empty() {
-            let query = app.search_query.trim().to_lowercase();
+        let match_info = if !app.search_query.trim().is_empty() {
             let n = app
                 .cache_lines
                 .iter()
-                .filter(|line| {
-                    line.spans
-                        .iter()
-                        .any(|span| span.content.to_lowercase().contains(&query))
-                })
+                .filter(|line| crate::ui::line_matches_search(line, &app.search_query))
                 .count();
             app.search_matches = n;
             format!("({n} matches) ")
@@ -895,6 +890,68 @@ pub(super) fn draw_palette(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_widget(Paragraph::new(hint), chunks[3]);
 }
 
+pub(super) fn session_row_line(
+    width: usize,
+    title: &str,
+    count: usize,
+    is_active: bool,
+    is_selected: bool,
+    theme: Theme,
+) -> Line<'static> {
+    let cursor_span = if is_selected {
+        Span::styled(
+            "> ",
+            Style::default().fg(theme.cyan).add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::raw("  ")
+    };
+    let mut spans = vec![Span::raw("  "), cursor_span];
+
+    if is_active {
+        spans.push(Span::styled(
+            "[active] ",
+            Style::default()
+                .fg(theme.green)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    let msg_label = format!("{count} msg");
+    let msg_w = display_width(&msg_label);
+    let prefix_w = 4 + if is_active {
+        display_width("[active] ")
+    } else {
+        0
+    };
+    let max_title_w = width.saturating_sub(prefix_w + msg_w + 2).max(4);
+    let title_clipped = clip(title, max_title_w);
+
+    if is_selected {
+        spans.push(Span::styled(
+            title_clipped,
+            Style::default()
+                .fg(theme.cyan)
+                .bg(theme.surface_hi)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else {
+        spans.push(Span::styled(title_clipped, Style::default().fg(theme.fg)));
+    }
+
+    let used_w: usize = spans
+        .iter()
+        .map(|s| display_width(s.content.as_ref()))
+        .sum();
+    let remaining = width.saturating_sub(used_w + msg_w + 1);
+    if remaining >= 1 {
+        spans.push(Span::raw(" ".repeat(remaining)));
+        spans.push(Span::styled(msg_label, Style::default().fg(theme.muted)));
+    }
+
+    Line::from(spans)
+}
+
 pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = app.theme();
     let p_width = (area.width * 86 / 100)
@@ -1018,58 +1075,15 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
             }
             PickerRow::Item(index) => {
                 let i = index + 1;
-                let is_selected = i == selected;
-                let cursor_span = if is_selected {
-                    Span::styled(
-                        "> ",
-                        Style::default().fg(theme.cyan).add_modifier(Modifier::BOLD),
-                    )
-                } else {
-                    Span::raw("  ")
-                };
-                let mut spans = vec![Span::raw("  "), cursor_span];
                 let item = &sessions[index];
-                let is_active = item.id == app.conv.id;
-
-                if is_active {
-                    spans.push(Span::styled(
-                        "[actif] ",
-                        Style::default()
-                            .fg(theme.green)
-                            .add_modifier(Modifier::BOLD),
-                    ));
-                }
-
-                let max_title_w =
-                    (cols[0].width as usize).saturating_sub(if is_active { 18 } else { 10 });
-                let title_clipped = clip(&item.title, max_title_w);
-
-                if is_selected {
-                    spans.push(Span::styled(
-                        title_clipped,
-                        Style::default()
-                            .fg(theme.cyan)
-                            .bg(theme.surface_hi)
-                            .add_modifier(Modifier::BOLD),
-                    ));
-                } else {
-                    spans.push(Span::styled(title_clipped, Style::default().fg(theme.fg)));
-                }
-
-                let remaining = (cols[0].width as usize).saturating_sub(
-                    display_width(&item.title).min(max_title_w)
-                        + if is_active { 12 } else { 4 }
-                        + 6,
-                );
-                if remaining > 2 {
-                    spans.push(Span::raw(" ".repeat(remaining)));
-                    spans.push(Span::styled(
-                        format!("{} msg", item.count),
-                        Style::default().fg(theme.muted),
-                    ));
-                }
-
-                list_lines.push(Line::from(spans));
+                list_lines.push(session_row_line(
+                    cols[0].width as usize,
+                    &item.title,
+                    item.count,
+                    item.id == app.conv.id,
+                    i == selected,
+                    theme,
+                ));
                 app.list_hits.push(crate::app::ClickHit {
                     row: cols[0].y + vis as u16,
                     x: cols[0].x,
@@ -1101,13 +1115,13 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
         preview_lines.push(Line::from(vec![
             Span::styled("Model: ", Style::default().fg(theme.muted)),
             Span::styled(&conv.model, Style::default().fg(theme.cyan)),
-            Span::styled("  ID : ", Style::default().fg(theme.muted)),
+            Span::styled("  ID: ", Style::default().fg(theme.muted)),
             Span::styled(
                 conv.id.chars().take(8).collect::<String>(),
                 Style::default().fg(theme.muted),
             ),
             Span::styled(
-                format!("  Messages : {}", conv.messages.len()),
+                format!("  Messages: {}", conv.messages.len()),
                 Style::default().fg(theme.muted),
             ),
         ]));
@@ -1126,7 +1140,7 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
         let max_preview_w = (cols[2].width as usize).saturating_sub(2);
         for entry in conv.messages.iter().rev().take(6).rev() {
             let (role_label, role_color) = match entry.role {
-                crate::history::Role::User => ("Utilisateur", theme.yellow),
+                crate::history::Role::User => ("User", theme.yellow),
                 crate::history::Role::Assistant => ("Assistant", theme.blue),
                 _ => ("System", theme.muted),
             };

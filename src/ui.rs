@@ -24,6 +24,7 @@ use markdown::{
     clean_latex_math, highlight_code_line, inline_spans, is_table_row, is_table_separator,
     parse_ordered_list,
 };
+pub(crate) use markdown::{line_matches_search, matching_folded_fences};
 use overlays::*;
 
 thread_local! {
@@ -43,6 +44,12 @@ struct Rendered {
     lines: Vec<Line<'static>>,
     code_blocks: CodeBlocks,
     links: LinkHits,
+    queue: Vec<(usize, usize, usize)>,
+}
+
+pub(crate) fn sync_cache(app: &mut App, width: usize) {
+    bind_theme(app.theme());
+    refresh_cache(app, width);
 }
 
 const HELP_KEYS: [(&str, &str); 18] = [
@@ -110,11 +117,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         sug_n -= 1;
     }
     let more = usize::from(!app.help && suggestions.len() > sug_n && sug_n > 0 && sug_n < avail);
-    let attachments = if app.input.contains('@') {
-        crate::files::attached_labels(&app.input, &app.workspace)
-    } else {
-        Vec::new()
-    };
+    let attachments = app.cached_attached_labels();
     let attach_row = usize::from(!attachments.is_empty() && avail > sug_n + more);
     let max_input_scroll = input.lines.len().saturating_sub(input_rows);
     if app.input_view_scroll > max_input_scroll {
@@ -535,7 +538,7 @@ fn draw_header_meta(frame: &mut Frame, area: Rect, app: &mut App) {
         .iter()
         .rev()
         .find_map(|message| message.tokens_in)
-        .unwrap_or(app.session_in);
+        .unwrap_or(0);
     let limit = crate::app::model_context_limit(&app.model);
     let pct = ((last_tokens as f32 / limit as f32) * 100.0).clamp(0.0, 100.0) as u32;
     let bar_w = 18usize.min(width / 5).max(6);
@@ -644,6 +647,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
         lines: dynamic,
         code_blocks: pending_blocks,
         links: pending_links,
+        queue: pending_queue,
     } = pending_lines(app, text_width);
     let static_len = app.cache_lines.len();
     let total = static_len + dynamic.len();
@@ -760,8 +764,15 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 
     app.queue_hits.clear();
-    for (q_start, q_end, msg_index) in &app.cache_queue {
-        for line_idx in *q_start..*q_end {
+    let all_queue =
+        app.cache_queue
+            .iter()
+            .copied()
+            .chain(pending_queue.iter().map(|&(q_start, q_end, msg_index)| {
+                (static_len + q_start, static_len + q_end, msg_index)
+            }));
+    for (q_start, q_end, msg_index) in all_queue {
+        for line_idx in q_start..q_end {
             if line_idx >= app.scroll && line_idx < visible_end {
                 let vis = line_idx - app.scroll;
                 app.queue_hits.push(crate::app::ClickHit {
@@ -769,7 +780,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                     x: area.x,
                     width: area.width.saturating_sub(1),
                     kind: crate::app::ClickKind::Queue,
-                    index: *msg_index,
+                    index: msg_index,
                 });
             }
         }
@@ -824,13 +835,15 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 }
 
+fn stable_message_count(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .rposition(|message| message.kind == Kind::Assistant && message.pending)
+        .unwrap_or(messages.len())
+}
+
 fn refresh_cache(app: &mut App, width: usize) {
-    let stable = match app.messages.last() {
-        Some(message) if message.kind == Kind::Assistant && message.pending => {
-            app.messages.len().saturating_sub(1)
-        }
-        _ => app.messages.len(),
-    };
+    let stable = stable_message_count(&app.messages);
     if app.cache_width == width
         && app.cache_reasoning == app.show_reasoning
         && app.cache_theme == app.theme_id
@@ -873,7 +886,16 @@ fn refresh_cache(app: &mut App, width: usize) {
             }
         }
         let lines = &mut out.lines;
-        for (fence, (line_idx, _)) in out.code_blocks[code_at..].iter().enumerate() {
+        let copy_offset = usize::from(
+            message.kind == Kind::Assistant && !message.pending && !message.body.is_empty(),
+        );
+        for (fence, (line_idx, _)) in out
+            .code_blocks
+            .get(code_at + copy_offset..)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
             if sizes.get(fence).copied().unwrap_or(0) > FOLD_CODE_LINES {
                 folds.push((*line_idx, FoldKey::Code(msg_index, fence)));
             }
@@ -896,9 +918,14 @@ fn refresh_cache(app: &mut App, width: usize) {
 
 fn pending_lines(app: &App, width: usize) -> Rendered {
     let mut out = Rendered::default();
-    if let Some(message) = app.messages.last() {
-        if message.kind == Kind::Assistant && message.pending {
-            push_message(&mut out, message, width, app.show_reasoning, true, &[]);
+    let stable = stable_message_count(&app.messages);
+    for (offset, message) in app.messages[stable..].iter().enumerate() {
+        let msg_index = stable + offset;
+        let start = out.lines.len();
+        let animate = message.kind == Kind::Assistant && message.pending;
+        push_message(&mut out, message, width, app.show_reasoning, animate, &[]);
+        if message.kind == Kind::Queued {
+            out.queue.push((start, out.lines.len(), msg_index));
         }
     }
     out
@@ -916,6 +943,7 @@ fn push_message(
         lines,
         code_blocks,
         links,
+        ..
     } = out;
     let (label, color) = match message.kind {
         Kind::User => ("You", paint().purple),
@@ -1233,7 +1261,7 @@ mod tests {
     #[test]
     fn parses_inline_links() {
         let spans = inline_spans(
-            "Visit [Engine](https://engine.fortytwo.network) now",
+            "Visit [Engine](https://engine.fortytwo.network) and [Wiki](https://en.wikipedia.org/wiki/Rust_(programming_language)) now",
             paint().fg,
         );
         assert!(spans
@@ -1242,6 +1270,36 @@ mod tests {
         assert!(spans
             .iter()
             .any(|s| s.content == " (https://engine.fortytwo.network)"));
+        assert!(spans
+            .iter()
+            .any(|s| s.content == "Wiki" && s.style.add_modifier.contains(Modifier::UNDERLINED)));
+        assert!(spans
+            .iter()
+            .any(|s| s.content == " (https://en.wikipedia.org/wiki/Rust_(programming_language))"));
+    }
+
+    #[test]
+    fn renders_aligned_tables_with_inline_formatting() {
+        let md = "| **Key** | `Val` |\n| --- | --- |\n| **alpha** | `beta` |\n| x | y |";
+        let mut lines = Vec::new();
+        push_markdown(&mut lines, md, 60, paint().fg);
+        let widths: Vec<usize> = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| display_width(span.content.as_ref()))
+                    .sum::<usize>()
+            })
+            .collect();
+        assert!(!widths.is_empty());
+        assert!(widths.iter().all(|&w| w == widths[0]));
+        assert!(lines
+            .iter()
+            .any(|l| l.spans.iter().any(|s| s.content == "alpha")));
+        assert!(!lines
+            .iter()
+            .any(|l| l.spans.iter().any(|s| s.content.contains("**alpha**"))));
     }
 
     #[test]
@@ -1484,6 +1542,7 @@ Check: $5437 \times 1 + 453 \times (-12) = 5437 - 5436 = 1$ ✓
             tokens_in: None,
             tokens_out: None,
             tokens_cached: None,
+            api_content: None,
         };
         let mut out = Rendered::default();
         push_message(&mut out, &message, 60, false, false, &[]);
@@ -1553,5 +1612,101 @@ Check: $5437 \times 1 + 453 \times (-12) = 5437 - 5436 = 1$ ✓
             assert_ne!(theme.bg, theme.fg);
             assert_eq!(ThemeId::parse(id.as_str()), Some(id));
         }
+    }
+
+    #[test]
+    fn streaming_pending_lines_stay_live_with_queued_messages() {
+        let mut app = App::demo().expect("demo");
+        app.seed_streaming("first", "streaming part");
+        app.streaming = true;
+        let pending_idx = app.messages.len() - 1;
+        app.message_queue.push_back("queued follow-up".to_string());
+        app.messages.push(Message {
+            kind: Kind::Queued,
+            body: "queued follow-up".to_string(),
+            reasoning: String::new(),
+            pending: false,
+            partial: false,
+            tokens_in: None,
+            tokens_out: None,
+            tokens_cached: None,
+            api_content: None,
+        });
+
+        assert_eq!(stable_message_count(&app.messages), pending_idx);
+        refresh_cache(&mut app, 60);
+        let dyn_rendered = pending_lines(&app, 60);
+        let text: String = dyn_rendered
+            .lines
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
+            .collect();
+        assert!(text.contains("streaming part"));
+        assert!(text.contains("queued follow-up"));
+        assert_eq!(dyn_rendered.queue.len(), 1);
+        assert_eq!(dyn_rendered.queue[0].2, pending_idx + 1);
+    }
+
+    #[test]
+    fn highlights_sql_and_multiline_block_comments() {
+        let md = "```sql\n-- SQL comment\nSELECT 1; /* multi\nline */\n```";
+        let mut lines = Vec::new();
+        push_markdown(&mut lines, md, 60, paint().fg);
+        let muted = paint().muted;
+        assert!(lines.iter().any(|l| l
+            .spans
+            .iter()
+            .any(|s| s.content.contains("-- SQL comment") && s.style.fg == Some(muted))));
+        assert!(lines.iter().any(|l| l
+            .spans
+            .iter()
+            .any(|s| s.content.contains("line */") && s.style.fg == Some(muted))));
+    }
+
+    #[test]
+    fn assistant_folded_code_block_targets_fence_header_line() {
+        let mut app = App::demo().expect("demo");
+        let msg_idx = app.messages.len();
+        app.messages.push(Message {
+            kind: Kind::Assistant,
+            body: format!("Intro\n\n```rust\n{}```", "let x = 1;\n".repeat(20)),
+            reasoning: String::new(),
+            pending: false,
+            partial: false,
+            tokens_in: None,
+            tokens_out: None,
+            tokens_cached: None,
+            api_content: None,
+        });
+
+        sync_cache(&mut app, 60);
+        assert_eq!(app.cache_folds.len(), 1);
+        let (line_idx, key) = app.cache_folds[0];
+        assert_eq!(key, FoldKey::Code(msg_idx, 0));
+        let header_text: String = app.cache_lines[line_idx]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(
+            header_text.contains("rust"),
+            "fold hit should sit on fence header, got {header_text:?}"
+        );
+    }
+
+    #[test]
+    fn session_picker_row_keeps_count_label_with_long_titles() {
+        let line = session_row_line(
+            42,
+            "A very long conversation title that must be clipped cleanly",
+            17,
+            true,
+            true,
+            Theme::get(ThemeId::DEFAULT),
+        );
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(text.contains("[active] "));
+        assert!(text.contains("17 msg"));
+        assert!(display_width(&text) <= 42);
     }
 }
