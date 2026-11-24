@@ -1110,6 +1110,9 @@ impl App {
                 } else if !self.input.is_empty() {
                     self.push_input_undo();
                     self.clear_input();
+                } else if !self.stick {
+                    self.stick = true;
+                    self.notify_ready = false;
                 }
             }
             KeyCode::Enter if shift || alt || ctrl => self.insert("\n"),
@@ -1139,7 +1142,10 @@ impl App {
                 self.stick = false;
                 self.scroll = 0;
             }
-            KeyCode::End if ctrl => self.stick = true,
+            KeyCode::End if ctrl => {
+                self.stick = true;
+                self.notify_ready = false;
+            }
             KeyCode::Home => {
                 self.clear_input_selection();
                 self.cursor = 0;

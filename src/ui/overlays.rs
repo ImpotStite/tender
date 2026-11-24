@@ -615,7 +615,7 @@ pub(super) fn draw_footer(frame: &mut Frame, area: Rect, app: &mut App) {
             app.search_query
         )
     } else if !app.stick {
-        "  End or Esc to return to the bottom".to_string()
+        "  Ctrl+End or Esc to return to the bottom".to_string()
     } else {
         String::new()
     };
@@ -1144,10 +1144,25 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
                 format!("[{role_label}]"),
                 Style::default().fg(role_color).add_modifier(Modifier::BOLD),
             )));
-            let first_line = entry.content.lines().next().unwrap_or("");
+            let (preview_text, preview_style) = if entry.role == crate::history::Role::Assistant
+                && entry.content.trim().is_empty()
+                && !entry.reasoning.trim().is_empty()
+            {
+                (
+                    "(reasoning only)",
+                    Style::default()
+                        .fg(theme.muted)
+                        .add_modifier(Modifier::ITALIC),
+                )
+            } else {
+                (
+                    entry.content.lines().next().unwrap_or(""),
+                    Style::default().fg(theme.fg),
+                )
+            };
             preview_lines.push(Line::from(Span::styled(
-                format!("  {}", clip(first_line, max_preview_w)),
-                Style::default().fg(theme.fg),
+                format!("  {}", clip(preview_text, max_preview_w)),
+                preview_style,
             )));
             preview_lines.push(Line::from(""));
         }

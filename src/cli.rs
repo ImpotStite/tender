@@ -372,6 +372,9 @@ impl Repl {
             .conv
             .messages
             .iter()
+            .filter(|entry| {
+                entry.role != history::Role::Assistant || !entry.content.trim().is_empty()
+            })
             .map(|entry| {
                 let content = if entry.role == history::Role::User {
                     crate::files::user_content(&entry.content, &root)
@@ -414,7 +417,7 @@ impl Repl {
         };
         match ask(&self.rt, &self.client, request, self.show_reasoning) {
             Ok(turn) if turn.interrupted => {
-                if !turn.answer.is_empty() {
+                if !turn.answer.is_empty() || !turn.reasoning.is_empty() {
                     self.note_usage(turn.usage);
                     self.record(text, turn.answer, turn.reasoning, true);
                     println!("{DIM}The partial response was saved. You can continue the conversation at any time.{RESET}\n");
@@ -422,12 +425,12 @@ impl Repl {
                     println!("{DIM}No response received; nothing to save.{RESET}\n");
                 }
             }
-            Ok(turn) if turn.answer.is_empty() => {
+            Ok(turn) if turn.answer.is_empty() && turn.reasoning.is_empty() => {
                 println!("{YELLOW}The model returned no response.{RESET}\n");
             }
             Ok(turn) => {
                 self.note_usage(turn.usage);
-                self.record(text, turn.answer, turn.reasoning, false);
+                self.record(text, turn.answer, turn.reasoning, turn.truncated);
             }
             Err(err) => println!("{RED}{err}{RESET}\n"),
         }

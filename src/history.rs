@@ -10,6 +10,8 @@ use crate::theme::ThemeId;
 static ID_SEQ: AtomicU32 = AtomicU32::new(1);
 
 pub const TITLE_LIMIT: usize = 48;
+/// Default output token cap, leaving room for reasoning + final answer.
+pub const DEFAULT_MAX_TOKENS: u32 = 16_384;
 
 pub struct Prefs {
     pub model: Option<String>,
@@ -35,7 +37,7 @@ impl Prefs {
                 .get("max_tokens")
                 .and_then(Value::as_u64)
                 .filter(|value| (1..=u64::from(api::MAX_OUTPUT_TOKENS)).contains(value))
-                .map_or(2048, |value| value as u32),
+                .map_or(DEFAULT_MAX_TOKENS, |value| value as u32),
             show_reasoning: settings
                 .get("show_reasoning")
                 .and_then(Value::as_bool)
@@ -935,5 +937,15 @@ mod tests {
             user_config_dir().file_name().and_then(|name| name.to_str()),
             Some("tender")
         );
+    }
+
+    #[test]
+    fn prefs_default_max_tokens_leaves_room_for_reasoning() {
+        let default_prefs = Prefs::from_settings(&json!({}));
+        assert_eq!(default_prefs.max_tokens, DEFAULT_MAX_TOKENS);
+        assert!(default_prefs.max_tokens >= 16_384);
+
+        let custom = Prefs::from_settings(&json!({ "max_tokens": 4096 }));
+        assert_eq!(custom.max_tokens, 4096);
     }
 }
