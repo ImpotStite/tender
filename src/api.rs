@@ -215,6 +215,7 @@ pub enum Delta {
     Content(String),
     Reasoning(String),
     Usage(UsageStats),
+    Truncated,
     Done,
     Failed(String),
 }
@@ -516,7 +517,11 @@ fn parse_chat_value(value: &Value, streaming: bool) -> Vec<Delta> {
         }
     }
     if let Some(choices) = value.get("choices").and_then(|v| v.as_array()) {
+        let mut truncated = false;
         for choice in choices {
+            if choice.get("finish_reason").and_then(Value::as_str) == Some("length") {
+                truncated = true;
+            }
             let delta = if streaming {
                 choice.get("delta")
             } else {
@@ -539,6 +544,9 @@ fn parse_chat_value(value: &Value, streaming: bool) -> Vec<Delta> {
                     out.push(Delta::Content(content));
                 }
             }
+        }
+        if truncated {
+            out.push(Delta::Truncated);
         }
     }
     out
@@ -636,6 +644,24 @@ mod tests {
             deltas,
             vec![Delta::Reasoning("I am thinking...".to_string())]
         );
+    }
+
+    #[test]
+    fn parses_sse_finish_reason_length() {
+        let truncated_empty = r#"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#;
+        assert_eq!(parse_sse_line(truncated_empty), vec![Delta::Truncated]);
+
+        let truncated_with_reasoning = r#"data: {"choices":[{"delta":{"reasoning":"still thinking"},"finish_reason":"length"}]}"#;
+        assert_eq!(
+            parse_sse_line(truncated_with_reasoning),
+            vec![
+                Delta::Reasoning("still thinking".to_string()),
+                Delta::Truncated
+            ]
+        );
+
+        let stopped = r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#;
+        assert!(parse_sse_line(stopped).is_empty());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 mod code;
 mod inline;
 mod latex;
+mod wrap;
 
 #[cfg(test)]
 pub(super) use code::highlight_code_line;
@@ -8,6 +9,7 @@ use code::{push_code_line, BlockComment};
 pub(super) use inline::inline_spans;
 use inline::inline_with_links;
 pub(super) use latex::clean_latex_math;
+use wrap::wrap_styled_spans;
 
 use super::*;
 
@@ -19,25 +21,45 @@ pub(super) type CodeBlocks = Vec<(usize, String)>;
 /// Line index, start column, end column and target of each rendered link.
 pub(super) type LinkHits = Vec<(usize, u16, u16, String)>;
 
-fn push_inline_line(
+fn push_wrapped_inline(
     lines: &mut Vec<Line<'static>>,
-    prefix: Vec<Span<'static>>,
+    first_prefix: Vec<Span<'static>>,
+    cont_prefix: Vec<Span<'static>>,
     text: &str,
+    wrap_width: usize,
     color: Color,
     links: &mut LinkHits,
 ) {
-    let prefix_w = prefix
+    let (inline, found) = inline_with_links(text, color);
+    let wrapped = wrap_styled_spans(inline, &found, wrap_width.max(1));
+    let first_w = first_prefix
         .iter()
         .map(|span| display_width(span.content.as_ref()))
         .sum::<usize>();
-    let (inline, found) = inline_with_links(text, color);
-    let mut spans = prefix;
-    spans.extend(inline);
-    let idx = lines.len();
-    for (start, end, url) in found {
-        links.push((idx, (prefix_w + start) as u16, (prefix_w + end) as u16, url));
+    let cont_w = cont_prefix
+        .iter()
+        .map(|span| display_width(span.content.as_ref()))
+        .sum::<usize>();
+
+    for (row_idx, row) in wrapped.into_iter().enumerate() {
+        let (prefix, prefix_w) = if row_idx == 0 {
+            (first_prefix.clone(), first_w)
+        } else {
+            (cont_prefix.clone(), cont_w)
+        };
+        let line_idx = lines.len();
+        for (start, end, url) in row.links {
+            links.push((
+                line_idx,
+                (prefix_w as u16).saturating_add(start),
+                (prefix_w as u16).saturating_add(end),
+                url,
+            ));
+        }
+        let mut spans = prefix;
+        spans.extend(row.spans);
+        lines.push(Line::from(spans));
     }
-    lines.push(Line::from(spans));
 }
 
 fn push_math(lines: &mut Vec<Line<'static>>, formula: &str, width: usize) {
@@ -336,15 +358,16 @@ pub(super) fn push_markdown_folded(
 
         // Block quotes (> quote)
         if let Some(quote) = trimmed.strip_prefix("> ") {
-            for row in text::wrap_words(quote, width.saturating_sub(4)) {
-                push_inline_line(
-                    lines,
-                    vec![Span::styled("  ▎ ", Style::default().fg(paint().yellow))],
-                    &row,
-                    paint().muted,
-                    &mut links,
-                );
-            }
+            let rail = vec![Span::styled("  ▎ ", Style::default().fg(paint().yellow))];
+            push_wrapped_inline(
+                lines,
+                rail.clone(),
+                rail,
+                quote,
+                width.saturating_sub(4),
+                paint().muted,
+                &mut links,
+            );
             i += 1;
             continue;
         }
@@ -361,19 +384,15 @@ pub(super) fn push_markdown_folded(
             } else {
                 ("  ☐ ", Style::default().fg(paint().muted))
             };
-            for (idx, row) in text::wrap_words(rest, width.saturating_sub(4))
-                .iter()
-                .enumerate()
-            {
-                let prefix = if idx == 0 { icon } else { "    " };
-                push_inline_line(
-                    lines,
-                    vec![Span::styled(prefix, style)],
-                    row,
-                    color,
-                    &mut links,
-                );
-            }
+            push_wrapped_inline(
+                lines,
+                vec![Span::styled(icon, style)],
+                vec![Span::styled("    ", style)],
+                rest,
+                width.saturating_sub(4),
+                color,
+                &mut links,
+            );
             i += 1;
             continue;
         }
@@ -382,22 +401,20 @@ pub(super) fn push_markdown_folded(
         if let Some((num_dot, rest)) = parse_ordered_list(trimmed) {
             let pfx_str = format!("  {num_dot} ");
             let pfx_w = display_width(&pfx_str);
-            for (idx, row) in text::wrap_words(rest, width.saturating_sub(pfx_w))
-                .iter()
-                .enumerate()
-            {
-                let prefix = if idx == 0 {
-                    Span::styled(
-                        pfx_str.clone(),
-                        Style::default()
-                            .fg(paint().yellow)
-                            .add_modifier(Modifier::BOLD),
-                    )
-                } else {
-                    Span::styled(" ".repeat(pfx_w), Style::default())
-                };
-                push_inline_line(lines, vec![prefix], row, color, &mut links);
-            }
+            push_wrapped_inline(
+                lines,
+                vec![Span::styled(
+                    pfx_str,
+                    Style::default()
+                        .fg(paint().yellow)
+                        .add_modifier(Modifier::BOLD),
+                )],
+                vec![Span::styled(" ".repeat(pfx_w), Style::default())],
+                rest,
+                width.saturating_sub(pfx_w),
+                color,
+                &mut links,
+            );
             i += 1;
             continue;
         }
@@ -408,22 +425,21 @@ pub(super) fn push_markdown_folded(
             .or_else(|| trimmed.strip_prefix("* "))
             .or_else(|| trimmed.strip_prefix("+ "))
         {
-            for (index, row) in text::wrap_words(rest, width.saturating_sub(4))
-                .iter()
-                .enumerate()
-            {
-                let prefix = if index == 0 { "  • " } else { "    " };
-                push_inline_line(
-                    lines,
-                    vec![Span::styled(
-                        prefix.to_string(),
-                        Style::default().fg(paint().blue),
-                    )],
-                    row,
-                    color,
-                    &mut links,
-                );
-            }
+            push_wrapped_inline(
+                lines,
+                vec![Span::styled(
+                    "  • ".to_string(),
+                    Style::default().fg(paint().blue),
+                )],
+                vec![Span::styled(
+                    "    ".to_string(),
+                    Style::default().fg(paint().blue),
+                )],
+                rest,
+                width.saturating_sub(4),
+                color,
+                &mut links,
+            );
             i += 1;
             continue;
         }
@@ -432,15 +448,8 @@ pub(super) fn push_markdown_folded(
         if trimmed.is_empty() {
             lines.push(Line::from(""));
         } else {
-            for row in text::wrap_words(raw, width) {
-                push_inline_line(
-                    lines,
-                    vec![Span::styled("  ".to_string(), Style::default())],
-                    &row,
-                    color,
-                    &mut links,
-                );
-            }
+            let indent = vec![Span::styled("  ".to_string(), Style::default())];
+            push_wrapped_inline(lines, indent.clone(), indent, raw, width, color, &mut links);
         }
         i += 1;
     }

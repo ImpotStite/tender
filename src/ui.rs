@@ -98,7 +98,7 @@ const HELP_KEYS: [(&str, &str); 18] = [
     ("/copy", "copy the response (or /copy code)"),
     (
         "esc",
-        "clear the selection, stop generation, or clear the input",
+        "clear selection, stop generation, clear input, or return to the bottom",
     ),
     ("ctrl+z", "undo the last change in the input"),
     (
@@ -884,7 +884,11 @@ fn refresh_cache(app: &mut App, width: usize) {
     let mut folds = Vec::new();
     let mut edits = Vec::new();
     for (msg_index, message) in app.messages[..stable].iter().enumerate() {
-        let sizes = fence_sizes(&message.body);
+        let sizes = if message.kind == Kind::Assistant {
+            fence_sizes(&message.body)
+        } else {
+            Vec::new()
+        };
         let folded: Vec<usize> = sizes
             .iter()
             .enumerate()
@@ -911,7 +915,7 @@ fn refresh_cache(app: &mut App, width: usize) {
         }
         let lines = &mut out.lines;
         let copy_offset = usize::from(
-            message.kind == Kind::Assistant && !message.pending && !message.body.is_empty(),
+            message.kind == Kind::Assistant && !message.pending && !message.body.trim().is_empty(),
         );
         for (fence, (line_idx, _)) in out
             .code_blocks
@@ -1001,7 +1005,8 @@ fn push_message(
     } else {
         paint().bg
     };
-    let copyable = message.kind == Kind::Assistant && !message.pending && !message.body.is_empty();
+    let copyable =
+        message.kind == Kind::Assistant && !message.pending && !message.body.trim().is_empty();
     let editable = message.kind == Kind::User && !message.body.is_empty();
     let row_idx = lines.len();
     lines.push(role_row(label, color, chip_fg, &meta, copyable, editable));
@@ -1041,9 +1046,37 @@ fn push_message(
         _ => paint().fg,
     };
     let inner = width.saturating_sub(2).max(8);
-    if body.is_empty() {
-        lines.push(with_rail(Line::from(""), color));
-    } else if matches!(message.kind, Kind::User | Kind::Assistant) {
+    if body.is_empty() || (!message.pending && body.trim().is_empty()) {
+        if message.kind == Kind::Assistant
+            && !message.pending
+            && !message.reasoning.trim().is_empty()
+        {
+            let notice = if show_reasoning {
+                if message.partial {
+                    Some("(stopped during reasoning — raise /max-tokens if it hit the limit)")
+                } else {
+                    None
+                }
+            } else if message.partial {
+                Some("(no final answer — press Ctrl+T to inspect reasoning or raise /max-tokens)")
+            } else {
+                Some("(reasoning only — press Ctrl+T to inspect)")
+            };
+            if let Some(notice) = notice {
+                let notice_style = Style::default()
+                    .fg(paint().muted)
+                    .add_modifier(Modifier::ITALIC);
+                for row in text::wrap_words(notice, inner) {
+                    lines.push(with_rail(
+                        Line::from(vec![Span::raw("  "), Span::styled(row, notice_style)]),
+                        color,
+                    ));
+                }
+            }
+        } else {
+            lines.push(with_rail(Line::from(""), color));
+        }
+    } else if message.kind == Kind::Assistant {
         let mut body_lines = Vec::new();
         let (blocks, md_links) =
             push_markdown_folded(&mut body_lines, &body, inner, body_color, folded_fences);
@@ -1060,6 +1093,16 @@ fn push_message(
                 col_start.saturating_add(2),
                 col_end.saturating_add(2),
                 url,
+            ));
+        }
+    } else if message.kind == Kind::User {
+        for row in text::wrap_words(&body, inner) {
+            lines.push(with_rail(
+                Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(row, Style::default().fg(body_color)),
+                ]),
+                color,
             ));
         }
     } else {
@@ -1793,5 +1836,243 @@ Check: $5437 \times 1 + 453 \times (-12) = 5437 - 5436 = 1$ ✓
             .spans
             .iter()
             .any(|s| s.content.contains("/* keep_muted */") && s.style.fg == Some(muted))));
+    }
+
+    #[test]
+    fn unclosed_emphasis_markers_stay_literal() {
+        for sample in [
+            "returns m**e % n",
+            "returns c**d % n",
+            "a**b + c**d",
+            "(a + b)**2 + (c + d)**2",
+            "m**(e) + c**(d)",
+            "2 * 3 * 4",
+            "foo_bar_baz",
+            "**unclosed bold",
+            "~~unclosed strike",
+        ] {
+            let spans = inline_spans(sample, paint().fg);
+            let joined: String = spans.iter().map(|s| s.content.as_ref()).collect();
+            assert_eq!(joined, sample, "sample should stay literal: {sample}");
+            assert!(
+                spans.iter().all(|s| {
+                    !s.style
+                        .add_modifier
+                        .intersects(Modifier::BOLD | Modifier::ITALIC | Modifier::CROSSED_OUT)
+                }),
+                "unexpected emphasis styling on {sample:?}"
+            );
+        }
+
+        // Valid intraword bold (with space before opener), dunders inside bold, and nested emphasis still work.
+        let intraword = inline_spans("Here is **bo**ld text", paint().fg);
+        assert!(intraword
+            .iter()
+            .any(|s| s.content == "bo" && s.style.add_modifier.contains(Modifier::BOLD)));
+        assert!(intraword.iter().any(|s| s.content == "ld text"));
+
+        let dunder = inline_spans("**Python __main__ module**", paint().fg);
+        assert_eq!(dunder.len(), 1);
+        assert_eq!(dunder[0].content, "Python __main__ module");
+        assert!(dunder[0].style.add_modifier.contains(Modifier::BOLD));
+
+        let nested = inline_spans("**bold *and italic***", paint().fg);
+        assert!(nested.iter().any(|s| s.content == "and italic"
+            && s.style.add_modifier.contains(Modifier::BOLD)
+            && s.style.add_modifier.contains(Modifier::ITALIC)));
+
+        let split_bold = inline_spans("***bold** and italic*", paint().fg);
+        assert!(split_bold.iter().any(|s| s.content == "bold"
+            && s.style.add_modifier.contains(Modifier::BOLD)
+            && s.style.add_modifier.contains(Modifier::ITALIC)));
+        assert!(split_bold.iter().any(|s| s.content == " and italic"
+            && !s.style.add_modifier.contains(Modifier::BOLD)
+            && s.style.add_modifier.contains(Modifier::ITALIC)));
+
+        let split_italic = inline_spans("***italic* and bold**", paint().fg);
+        assert!(split_italic.iter().any(|s| s.content == "italic"
+            && s.style.add_modifier.contains(Modifier::BOLD)
+            && s.style.add_modifier.contains(Modifier::ITALIC)));
+        assert!(split_italic.iter().any(|s| s.content == " and bold"
+            && s.style.add_modifier.contains(Modifier::BOLD)
+            && !s.style.add_modifier.contains(Modifier::ITALIC)));
+
+        let adjacent = inline_spans("*italic***bold**", paint().fg);
+        assert!(adjacent.iter().any(|s| s.content == "italic"
+            && !s.style.add_modifier.contains(Modifier::BOLD)
+            && s.style.add_modifier.contains(Modifier::ITALIC)));
+        assert!(adjacent.iter().any(|s| s.content == "bold"
+            && s.style.add_modifier.contains(Modifier::BOLD)
+            && !s.style.add_modifier.contains(Modifier::ITALIC)));
+    }
+
+    #[test]
+    fn wrapped_inline_code_and_links_keep_styles_without_inverting() {
+        let text = "For signature we use `s = (h(m))^d mod n`, called signature not encryption. Denote `e` as exponent.";
+        let mut lines = Vec::new();
+        push_markdown(&mut lines, text, 34, paint().fg);
+        assert!(lines.len() >= 3, "expected paragraph to wrap across lines");
+        let full_text: String = lines
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
+            .collect();
+        assert!(
+            !full_text.contains('`'),
+            "backticks should not leak when inline code wraps: {full_text:?}"
+        );
+        // The first inline code span wraps across lines 0 and 1, keeping its background on both.
+        let code_bg = Some(paint().surface);
+        assert!(lines[0].spans.iter().any(|s| s.style.bg == code_bg));
+        assert!(lines[1].spans.iter().any(|s| s.style.bg == code_bg));
+        // Prose between the two inline code spans must NOT get code background styling.
+        for line in &lines {
+            for span in &line.spans {
+                if span.content.contains("called") || span.content.contains("Denote") {
+                    assert_ne!(
+                        span.style.bg, code_bg,
+                        "prose was inverted into inline code: {:?}",
+                        span.content
+                    );
+                }
+            }
+        }
+
+        // Exact-width boundary and leading indentation must never produce blank lines or leading spaces.
+        let mut exact = Vec::new();
+        push_markdown(&mut exact, "hello world", 5, paint().fg);
+        let exact_rows: Vec<String> = exact
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert_eq!(exact_rows, vec!["  hello", "  world"]);
+
+        let mut leading = Vec::new();
+        push_markdown(&mut leading, "  superlongword", 8, paint().fg);
+        let leading_rows: Vec<String> = leading
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert_eq!(leading_rows, vec!["    superl", "  ongword"]);
+
+        // Wrapped markdown links remain clickable with exact columns on each wrapped line.
+        let mut link_lines = Vec::new();
+        let (_, links) = push_markdown(
+            &mut link_lines,
+            "Read [the comprehensive documentation guide](https://example.com/docs) today.",
+            28,
+            paint().fg,
+        );
+        assert!(link_lines.len() >= 2);
+        assert_eq!(
+            links,
+            vec![
+                (0, 7, 23, "https://example.com/docs".to_string()),
+                (1, 2, 20, "https://example.com/docs".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn user_messages_render_plain_text_without_markdown_code_pills() {
+        let message = Message {
+            kind: Kind::User,
+            body: "le 26 `eme et le 1000 `eme `a 101 et m**e % n".into(),
+            reasoning: String::new(),
+            pending: false,
+            partial: false,
+            tokens_in: None,
+            tokens_out: None,
+            tokens_cached: None,
+            api_content: None,
+        };
+        let mut out = Rendered::default();
+        push_message(&mut out, &message, 80, false, false, &[]);
+        let body_lines = &out.lines[1..out.lines.len() - 1];
+        let joined: String = body_lines
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
+            .collect();
+        assert!(joined.contains("`eme et le 1000 `eme"));
+        assert!(joined.contains("m**e % n"));
+        let code_bg = Some(paint().surface);
+        for line in body_lines {
+            for span in line.spans.iter().skip(2) {
+                assert_ne!(span.style.bg, code_bg);
+                assert!(!span.style.add_modifier.contains(Modifier::BOLD));
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_reasoning_only_renders_hint_and_survives_narrow_viewports() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let render_screen = |app: &mut App, w: u16, h: u16| -> String {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).expect("test terminal");
+            terminal.draw(|frame| draw(frame, app)).expect("draw");
+            let buf = terminal.backend().buffer();
+            let mut out = String::new();
+            for y in 0..h {
+                for x in 0..w {
+                    out.push_str(buf[(x, y)].symbol());
+                }
+                out.push('\n');
+            }
+            out
+        };
+
+        let mut app = App::demo().expect("demo");
+        app.input.clear();
+        app.cursor = 0;
+        app.show_reasoning = false;
+        app.messages.push(Message {
+            kind: Kind::User,
+            body: "Texte avec `a et `eme".into(),
+            reasoning: String::new(),
+            pending: false,
+            partial: false,
+            tokens_in: None,
+            tokens_out: None,
+            tokens_cached: None,
+            api_content: None,
+        });
+        app.messages.push(Message {
+            kind: Kind::Assistant,
+            body: String::new(),
+            reasoning: "SECRET_INTERNAL_CHAIN_OF_THOUGHT".into(),
+            pending: false,
+            partial: true,
+            tokens_in: Some(120),
+            tokens_out: Some(2048),
+            tokens_cached: None,
+            api_content: None,
+        });
+
+        // Guard + narrow + standard viewports must never panic.
+        let guard = render_screen(&mut app, 24, 8);
+        assert!(guard.contains("Enlarge"));
+        let _ = render_screen(&mut app, 40, 14);
+        let _ = render_screen(&mut app, 70, 20);
+        let hidden = render_screen(&mut app, 104, 36);
+        assert!(hidden.contains("Ctrl+T"));
+        assert!(!hidden.contains("SECRET_INTERNAL_CHAIN_OF_THOUGHT"));
+
+        // Toggling show_reasoning reveals the reasoning rail cleanly.
+        app.show_reasoning = true;
+        let shown = render_screen(&mut app, 104, 36);
+        assert!(shown.contains("reasoning"));
+        assert!(shown.contains("SECRET_INTERNAL_CHAIN_OF_THOUGHT"));
+
+        // Scrolled-up footer advertises the real shortcut when transcript overflows viewport.
+        app.messages.last_mut().unwrap().reasoning = format!(
+            "SECRET_INTERNAL_CHAIN_OF_THOUGHT\n{}",
+            "extra reasoning line\n".repeat(30)
+        );
+        app.cache_width = 0;
+        app.stick = false;
+        app.scroll = 0;
+        let scrolled = render_screen(&mut app, 104, 20);
+        assert!(scrolled.contains("Ctrl+End or Esc to return to the bottom"));
     }
 }

@@ -42,6 +42,7 @@ impl App {
         self.chat_rx = None;
         self.streaming = false;
         self.interrupt_pending = false;
+        self.stream_truncated = false;
         self.think.reset();
     }
 
@@ -157,6 +158,7 @@ impl App {
         self.stream_ttft_ms = None;
         self.reasoning_start = None;
         self.reasoning_elapsed_secs = None;
+        self.stream_truncated = false;
         self.think.reset();
         let request = api::ChatRequest {
             key,
@@ -185,7 +187,7 @@ impl App {
                         "content": content
                     }));
                 }
-                Kind::Assistant if !message.body.is_empty() && !message.pending => {
+                Kind::Assistant if !message.body.trim().is_empty() && !message.pending => {
                     out.push(serde_json::json!({ "role": "assistant", "content": message.body }));
                 }
                 _ => {}
@@ -321,18 +323,25 @@ impl App {
                 }
                 self.cache_stable = usize::MAX;
             }
+            Delta::Truncated => {
+                self.stream_truncated = true;
+            }
             Delta::Done => self.finish_stream(),
             Delta::Failed(message) => {
                 self.streaming = false;
                 self.interrupt_pending = false;
+                self.stream_truncated = false;
                 self.think.reset();
                 self.record(true);
                 if let Some(message_slot) = self.pending_assistant() {
                     message_slot.pending = false;
-                    if message_slot.body.trim().is_empty() {
+                    if message_slot.body.trim().is_empty()
+                        && message_slot.reasoning.trim().is_empty()
+                    {
                         message_slot.kind = Kind::Error;
                         message_slot.body = message;
                     } else {
+                        message_slot.partial = true;
                         self.push(Message::error(message));
                     }
                 } else {
@@ -346,6 +355,8 @@ impl App {
     pub(super) fn finish_stream(&mut self) {
         self.streaming = false;
         self.interrupt_pending = false;
+        let truncated = self.stream_truncated;
+        self.stream_truncated = false;
         if let Some(start) = self.stream_start {
             if start.elapsed().as_secs() >= 3 {
                 use std::io::Write;
@@ -359,20 +370,43 @@ impl App {
             }
         }
         let (visible, hidden) = self.think.finish();
+        let mut toast_note: Option<String> = None;
+        let mut record_partial = false;
         if let Some(message) = self.pending_assistant() {
             message.pending = false;
             message.body.push_str(&visible);
             message.reasoning.push_str(&hidden);
+            if truncated {
+                message.partial = true;
+                record_partial = true;
+            }
             if message.body.trim().is_empty() {
+                message.body.clear();
                 if !message.reasoning.trim().is_empty() {
-                    message.body = std::mem::take(&mut message.reasoning);
+                    toast_note = Some(if truncated {
+                        format!(
+                            "Response hit max_tokens ({}) during reasoning. Press Ctrl+T to inspect it or raise /max-tokens.",
+                            self.max_tokens
+                        )
+                    } else {
+                        "Model returned reasoning without a final answer. Press Ctrl+T to view it."
+                            .into()
+                    });
                 } else {
                     message.kind = Kind::Note;
                     message.body = "The model returned no response.".into();
                 }
+            } else if truncated {
+                toast_note = Some(format!(
+                    "Response reached max_tokens ({}). Use /max-tokens to raise the limit.",
+                    self.max_tokens
+                ));
             }
         }
-        self.record(false);
+        self.record(record_partial);
+        if let Some(note) = toast_note {
+            self.push(Message::note(note));
+        }
         if !self.stick {
             self.notify_ready = true;
         }
@@ -438,7 +472,7 @@ impl App {
         self.abort_chat();
         if let Some(message) = self.pending_assistant() {
             message.pending = false;
-            if message.body.trim().is_empty() {
+            if message.body.trim().is_empty() && message.reasoning.trim().is_empty() {
                 message.kind = Kind::Note;
                 message.body = "Interrupted.".into();
             } else {

@@ -215,7 +215,16 @@ impl Repl {
                     if self.show_reasoning && !entry.reasoning.trim().is_empty() {
                         println!("{DIM}{}{RESET}\n", entry.reasoning.trim());
                     }
-                    println!("{CYAN}{} >{RESET} {}\n", crate::APP_NAME, entry.content);
+                    if entry.content.trim().is_empty() && !entry.reasoning.trim().is_empty() {
+                        if !self.show_reasoning {
+                            println!(
+                                "{CYAN}{} >{RESET} {DIM}(reasoning only — use /reasoning to view it){RESET}\n",
+                                crate::APP_NAME
+                            );
+                        }
+                    } else {
+                        println!("{CYAN}{} >{RESET} {}\n", crate::APP_NAME, entry.content);
+                    }
                 }
             }
         }
@@ -306,13 +315,9 @@ impl Repl {
     }
 
     pub(super) fn copy_last(&self, code_only: bool) {
-        let Some(entry) = self
-            .conv
-            .messages
-            .iter()
-            .rev()
-            .find(|entry| entry.role == history::Role::Assistant)
-        else {
+        let Some(entry) = self.conv.messages.iter().rev().find(|entry| {
+            entry.role == history::Role::Assistant && !entry.content.trim().is_empty()
+        }) else {
             println!("{YELLOW}No response to copy.{RESET}\n");
             return;
         };

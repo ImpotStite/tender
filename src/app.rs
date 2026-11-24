@@ -529,6 +529,7 @@ pub struct App {
     pub stream_ttft_ms: Option<u128>,
     pub reasoning_start: Option<std::time::Instant>,
     pub reasoning_elapsed_secs: Option<f32>,
+    pub(super) stream_truncated: bool,
     pub(crate) cache_width: usize,
     pub(crate) cache_theme: ThemeId,
     pub(crate) cache_reasoning: bool,
@@ -743,6 +744,7 @@ impl App {
             stream_ttft_ms: None,
             reasoning_start: None,
             reasoning_elapsed_secs: None,
+            stream_truncated: false,
             cache_width: 0,
             cache_theme: theme_id,
             cache_reasoning: false,
@@ -1106,7 +1108,9 @@ impl App {
         let Some(last) = self.messages.iter().rev().find(|m| m.kind != Kind::Queued) else {
             return;
         };
-        if last.kind != Kind::Assistant || last.body.trim().is_empty() {
+        if last.kind != Kind::Assistant
+            || (last.body.trim().is_empty() && last.reasoning.trim().is_empty())
+        {
             return;
         }
         let body = last.body.clone();
@@ -1262,7 +1266,7 @@ impl App {
             .messages
             .iter()
             .rev()
-            .find(|m| m.kind == Kind::Assistant && !m.pending)
+            .find(|m| m.kind == Kind::Assistant && !m.pending && !m.body.trim().is_empty())
             .map(|m| m.body.clone())
         else {
             self.push(Message::error("No response to copy."));
@@ -1354,7 +1358,7 @@ impl App {
     pub(super) fn expand_matching_search_folds(&mut self, query: &str) {
         let mut changed = false;
         for (msg_index, message) in self.messages.iter().enumerate() {
-            if !matches!(message.kind, Kind::User | Kind::Assistant) {
+            if message.kind != Kind::Assistant {
                 continue;
             }
             for fence in crate::ui::matching_folded_fences(&message.body, query) {
@@ -2743,5 +2747,99 @@ mod tests {
         app.scroll_to_search_match(1);
         assert!(app.expanded_code.contains(&(1, 0)));
         assert_eq!(app.search_matches, 1);
+    }
+
+    #[test]
+    fn truncated_reasoning_stays_in_reasoning_and_warns_user() {
+        let mut app = chat_app();
+        app.max_tokens = 2048;
+        app.pending_user = Some("Solve exercise".to_string());
+        app.messages.push(Message::user("Solve exercise"));
+        app.messages.push(Message::assistant());
+        app.streaming = true;
+
+        app.on_delta(Delta::Reasoning("internal thought cut off".to_string()));
+        app.on_delta(Delta::Content("  \n".to_string()));
+        app.on_delta(Delta::Truncated);
+        app.on_delta(Delta::Done);
+
+        let reply = app
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.kind == Kind::Assistant)
+            .expect("assistant message");
+        assert!(!reply.pending);
+        assert!(reply.partial);
+        assert!(reply.body.is_empty());
+        assert_eq!(reply.reasoning, "internal thought cut off");
+
+        let toast = app.toast_text().unwrap_or("");
+        assert!(toast.contains("max_tokens"));
+        assert!(toast.contains("Ctrl+T"));
+
+        let saved = app.conv.messages.last().expect("saved assistant entry");
+        assert_eq!(saved.role, history::Role::Assistant);
+        assert!(saved.partial);
+        assert!(saved.content.is_empty());
+        assert_eq!(saved.reasoning, "internal thought cut off");
+
+        let transcript = app.transcript();
+        assert!(
+            transcript
+                .iter()
+                .all(|item| item.get("role").and_then(|v| v.as_str()) != Some("assistant")),
+            "empty-body reasoning-only turns must not be replayed as assistant content"
+        );
+
+        // Copying when only reasoning was produced must not copy an empty body.
+        app.copy_last_response(false);
+        assert!(app
+            .messages
+            .iter()
+            .any(|m| m.kind == Kind::Error && m.body == "No response to copy."));
+    }
+
+    #[test]
+    fn truncated_content_marks_partial_and_warns_user() {
+        let mut app = chat_app();
+        app.max_tokens = 1024;
+        app.pending_user = Some("Write essay".to_string());
+        app.messages.push(Message::user("Write essay"));
+        app.messages.push(Message::assistant());
+        app.streaming = true;
+
+        app.on_delta(Delta::Content("Partial reply".to_string()));
+        app.on_delta(Delta::Truncated);
+        app.on_delta(Delta::Done);
+
+        let reply = app
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.kind == Kind::Assistant)
+            .expect("assistant message");
+        assert!(reply.partial);
+        assert_eq!(reply.body, "Partial reply");
+        assert!(app.toast_text().unwrap_or("").contains("max_tokens"));
+    }
+
+    #[test]
+    fn escape_returns_to_bottom_when_scrolled_up_and_input_empty() {
+        let mut app = chat_app();
+        app.stick = false;
+        app.notify_ready = true;
+        app.input = "draft".to_string();
+        app.cursor = 5;
+
+        // First Esc clears the non-empty input without moving scroll.
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.input.is_empty());
+        assert!(!app.stick);
+
+        // Second Esc with empty input jumps back to the bottom.
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.stick);
+        assert!(!app.notify_ready);
     }
 }

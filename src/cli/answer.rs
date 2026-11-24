@@ -5,7 +5,7 @@ use tokio::sync::mpsc::unbounded_channel;
 use crate::api::{self, Delta};
 use crate::text::ThinkFilter;
 
-use super::{CYAN, DIM, RESET};
+use super::{CYAN, DIM, RESET, YELLOW};
 
 struct AnswerDisplay {
     status: bool,
@@ -14,6 +14,7 @@ struct AnswerDisplay {
     visible: String,
     pub(super) reasoning: String,
     hidden: String,
+    pub(super) truncated: bool,
     pub(super) usage: Option<api::UsageStats>,
     think: ThinkFilter,
 }
@@ -29,6 +30,7 @@ impl AnswerDisplay {
             visible: String::new(),
             reasoning: String::new(),
             hidden: String::new(),
+            truncated: false,
             usage: None,
             think: ThinkFilter::new(),
         }
@@ -102,17 +104,22 @@ impl AnswerDisplay {
         if self.started {
             println!();
         }
-        let mut answer = self.visible.trim().to_string();
-        if answer.is_empty() {
-            answer = if !self.reasoning.trim().is_empty() {
-                self.reasoning.trim().to_string()
+        let answer = self.visible.trim().to_string();
+        let has_reasoning = !self.reasoning.trim().is_empty() || !self.hidden.trim().is_empty();
+        if self.truncated {
+            if answer.is_empty() && has_reasoning {
+                println!(
+                    "{YELLOW}Response hit max_tokens during reasoning before producing a final answer. Use /max-tokens to raise the limit (or /reasoning to view it).{RESET}"
+                );
             } else {
-                self.hidden.trim().to_string()
-            };
-            if !answer.is_empty() && !self.started {
-                self.begin();
-                println!("{answer}");
+                println!(
+                    "{YELLOW}Response reached max_tokens and may be truncated. Use /max-tokens to raise the limit.{RESET}"
+                );
             }
+        } else if answer.is_empty() && has_reasoning {
+            println!(
+                "{YELLOW}The model returned reasoning without a final answer. Use /reasoning to view it.{RESET}"
+            );
         }
         if let Some(stats) = self.usage {
             let prompt = stats.prompt;
@@ -163,6 +170,7 @@ pub(super) struct Turn {
     pub(super) answer: String,
     pub(super) reasoning: String,
     pub(super) interrupted: bool,
+    pub(super) truncated: bool,
     pub(super) usage: Option<api::UsageStats>,
 }
 
@@ -197,6 +205,7 @@ pub(super) fn ask(
                         Some(Delta::Content(text)) => output.push_content(&text),
                         Some(Delta::Reasoning(text)) => output.push_reasoning(&text, show_reasoning),
                         Some(Delta::Usage(stats)) => output.usage = Some(stats),
+                        Some(Delta::Truncated) => output.truncated = true,
                         Some(Delta::Done) => {
                             let answer = output.finish(show_reasoning);
                             let reasoning = stored_reasoning(&output, &answer);
@@ -204,6 +213,7 @@ pub(super) fn ask(
                                 answer,
                                 reasoning,
                                 interrupted: false,
+                                truncated: output.truncated,
                                 usage: output.usage,
                             });
                         }
@@ -222,6 +232,7 @@ pub(super) fn ask(
                                 answer,
                                 reasoning,
                                 interrupted: true,
+                                truncated: output.truncated,
                                 usage: output.usage,
                             });
                         }
