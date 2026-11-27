@@ -59,8 +59,9 @@ impl App {
             items.push(PaletteItem {
                 label: format!("Open conversation: {}", hist_item.title),
                 description: format!(
-                    "Created {} · {} messages",
-                    hist_item.created, hist_item.count
+                    "Created {} · {}",
+                    hist_item.created,
+                    crate::ui::plural(hist_item.count, "message", "messages")
                 ),
                 action: PaletteAction::OpenConversation(idx),
             });

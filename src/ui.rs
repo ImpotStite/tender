@@ -10,8 +10,12 @@ use crate::app::{App, FoldKey, Kind, Message, COMMANDS};
 use crate::text::{self, clip, display_width};
 use crate::theme::{Theme, ThemeId};
 
+mod format;
 mod markdown;
 mod overlays;
+
+use format::{content_column, dim_backdrop, format_token_usage, meter_parts, reduced_motion};
+pub(crate) use format::{format_int, plural};
 
 #[cfg(test)]
 use markdown::push_markdown;
@@ -182,6 +186,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             input_scroll,
         },
     );
+    if app.modal_open() {
+        dim_backdrop(frame, area, theme.bg);
+    }
     if app.help {
         draw_help(frame, area, app);
     }
@@ -442,9 +449,9 @@ fn draw_header_brand(frame: &mut Frame, area: Rect, app: &mut App) {
         theme.green
     };
     let status = if app.streaming {
-        "generation"
+        "generating…"
     } else if app.booting {
-        "connection"
+        "connecting…"
     } else {
         "ready"
     };
@@ -454,7 +461,7 @@ fn draw_header_brand(frame: &mut Frame, area: Rect, app: &mut App) {
         clip(&app.model, (width / 2).max(8))
     };
     let effort = format!(" {} ", app.effort);
-    let right_w = display_width(&effort) + 1;
+    let right_w = display_width(&effort) + 2;
     let mut x = area.x;
     let mut spans = Vec::new();
     add_chrome_span(
@@ -462,7 +469,7 @@ fn draw_header_brand(frame: &mut Frame, area: Rect, app: &mut App) {
         &mut spans,
         &mut x,
         area.y,
-        " ".to_string(),
+        "  ".to_string(),
         Style::default().bg(theme.surface),
         None,
     );
@@ -504,7 +511,7 @@ fn draw_header_brand(frame: &mut Frame, area: Rect, app: &mut App) {
         &mut spans,
         &mut x,
         area.y,
-        format!(" {status}"),
+        format!("  {status}"),
         Style::default().fg(theme.muted).bg(theme.surface),
         None,
     );
@@ -526,8 +533,8 @@ fn draw_header_brand(frame: &mut Frame, area: Rect, app: &mut App) {
         area.y,
         effort,
         Style::default()
-            .fg(theme.bg)
-            .bg(theme.yellow)
+            .fg(theme.yellow)
+            .bg(theme.surface_hi)
             .add_modifier(Modifier::BOLD),
         Some(crate::app::ClickKind::HeaderEffort),
     );
@@ -536,7 +543,7 @@ fn draw_header_brand(frame: &mut Frame, area: Rect, app: &mut App) {
         &mut spans,
         &mut x,
         area.y,
-        " ".to_string(),
+        "  ".to_string(),
         Style::default().bg(theme.surface),
         None,
     );
@@ -549,7 +556,7 @@ fn draw_header_meta(frame: &mut Frame, area: Rect, app: &mut App) {
     if app.booting {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                "  connecting to model",
+                "  connecting to model…",
                 Style::default().fg(theme.muted).bg(theme.surface),
             )))
             .style(Style::default().bg(theme.surface)),
@@ -566,17 +573,16 @@ fn draw_header_meta(frame: &mut Frame, area: Rect, app: &mut App) {
     let limit = crate::app::model_context_limit(&app.model);
     let pct = ((last_tokens as f32 / limit as f32) * 100.0).clamp(0.0, 100.0) as u32;
     let bar_w = 18usize.min(width / 5).max(6);
-    let filled = ((pct as usize * bar_w) / 100).min(bar_w);
-    let bar_fg: String = "█".repeat(filled);
-    let bar_bg: String = "░".repeat(bar_w - filled);
+    let (bar_fg, bar_bg, bar_color) = meter_parts(pct, bar_w, theme);
     let theme_name = app.theme_id.display_name();
     let left_tail = format!(
-        "  {pct}%  {} / {}",
+        "  {pct:>3}%  {} / {}",
         crate::app::format_tokens(last_tokens),
         crate::app::format_tokens(limit)
     );
     let right = format!(" {theme_name} ");
     let right_w = display_width(&right);
+    let right_pad = 2usize;
     let ws_name = app
         .workspace
         .file_name()
@@ -587,16 +593,19 @@ fn draw_header_meta(frame: &mut Frame, area: Rect, app: &mut App) {
     let ws_badge = format!(" {}/ ", clip(&ws_name, 22));
     let ws_w = display_width(&ws_badge);
     let left_used = display_width("  context ") + bar_w + display_width(&left_tail);
-    let show_ws = width >= left_used + ws_w + 1 + right_w + 2;
-    let used = left_used + right_w + if show_ws { ws_w + 1 } else { 0 };
+    let show_ws = width >= left_used + ws_w + 1 + right_w + right_pad + 2;
+    let used = left_used + right_w + right_pad + if show_ws { ws_w + 1 } else { 0 };
     let mut spans = vec![
         Span::styled(
             "  context ",
-            Style::default().fg(theme.blue).bg(theme.surface),
+            Style::default().fg(theme.muted).bg(theme.surface),
         ),
-        Span::styled(bar_fg, Style::default().fg(theme.green).bg(theme.surface)),
-        Span::styled(bar_bg, Style::default().fg(theme.muted).bg(theme.surface)),
-        Span::styled(left_tail, Style::default().fg(theme.blue).bg(theme.surface)),
+        Span::styled(bar_fg, Style::default().fg(bar_color).bg(theme.surface)),
+        Span::styled(bar_bg, Style::default().fg(theme.line).bg(theme.surface)),
+        Span::styled(
+            left_tail,
+            Style::default().fg(theme.muted).bg(theme.surface),
+        ),
     ];
     let gap = width.saturating_sub(used);
     spans.push(Span::styled(
@@ -606,7 +615,7 @@ fn draw_header_meta(frame: &mut Frame, area: Rect, app: &mut App) {
     if show_ws {
         let ws_x = area
             .x
-            .saturating_add((width.saturating_sub(right_w + 1 + ws_w)) as u16);
+            .saturating_add((width.saturating_sub(right_pad + right_w + 1 + ws_w)) as u16);
         push_chrome(
             app,
             area.y,
@@ -622,7 +631,7 @@ fn draw_header_meta(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     let theme_x = area
         .x
-        .saturating_add((width.saturating_sub(right_w)) as u16);
+        .saturating_add((width.saturating_sub(right_pad + right_w)) as u16);
     push_chrome(
         app,
         area.y,
@@ -632,11 +641,9 @@ fn draw_header_meta(frame: &mut Frame, area: Rect, app: &mut App) {
     );
     spans.push(Span::styled(
         right,
-        Style::default()
-            .fg(theme.cyan)
-            .bg(theme.surface_hi)
-            .add_modifier(Modifier::BOLD),
+        Style::default().fg(theme.fg).bg(theme.surface_hi),
     ));
+    spans.push(Span::styled("  ", Style::default().bg(theme.surface)));
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.surface)),
         area,
@@ -662,10 +669,16 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
         } else {
             draw_command_list(frame, area, app, &suggestions);
         }
+        draw_toast_stack(frame, area, app);
         app.view_rows = area.height as usize;
         return;
     }
-    let text_width = (area.width as usize).saturating_sub(4).max(8);
+    let text_area = Rect {
+        width: area.width.saturating_sub(1),
+        ..area
+    };
+    let content_area = content_column(text_area);
+    let text_width = (content_area.width as usize).saturating_sub(2).max(8);
     refresh_cache(app, text_width);
     let Rendered {
         lines: dynamic,
@@ -724,9 +737,9 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
         if flashing && copied.as_deref() == Some(content.as_str()) {
             flash_copy_icon(line);
         }
-        if let Some((col_start, col_end)) = copy_icon_columns(line, area.x) {
+        if let Some((col_start, col_end)) = copy_icon_columns(line, content_area.x) {
             app.code_hits.push(crate::app::CodeHit {
-                row: area.y + vis_i as u16,
+                row: content_area.y + vis_i as u16,
                 col_start,
                 col_end,
                 content,
@@ -735,7 +748,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     for (vis_i, _) in visible.iter().enumerate() {
         let index = app.scroll + vis_i;
-        let row = area.y + vis_i as u16;
+        let row = content_area.y + vis_i as u16;
         let from_cache = app
             .cache_links
             .iter()
@@ -746,20 +759,16 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
         for (_, start, end, url) in from_cache.chain(from_pending) {
             app.url_hits.push(crate::app::UrlHit {
                 row,
-                col_start: area.x.saturating_add(*start),
-                col_end: area.x.saturating_add(*end),
+                col_start: content_area.x.saturating_add(*start),
+                col_end: content_area.x.saturating_add(*end),
                 url: url.clone(),
             });
         }
     }
     let visible_end = app.scroll + visible.len();
-    let text_area = Rect {
-        width: area.width.saturating_sub(1),
-        ..area
-    };
     frame.render_widget(
         Paragraph::new(visible).style(Style::default().bg(theme.bg).fg(theme.fg)),
-        text_area,
+        content_area,
     );
     app.scroll_bar = Rect::new(
         area.x + area.width.saturating_sub(1),
@@ -778,9 +787,9 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
             let index = app.fold_keys.len();
             app.fold_keys.push(*key);
             app.fold_hits.push(crate::app::ClickHit {
-                row: area.y + vis as u16,
-                x: area.x,
-                width: area.width.saturating_sub(1),
+                row: content_area.y + vis as u16,
+                x: content_area.x,
+                width: content_area.width,
                 kind: crate::app::ClickKind::Fold,
                 index,
             });
@@ -800,9 +809,9 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
             if line_idx >= app.scroll && line_idx < visible_end {
                 let vis = line_idx - app.scroll;
                 app.queue_hits.push(crate::app::ClickHit {
-                    row: area.y + vis as u16,
-                    x: area.x,
-                    width: area.width.saturating_sub(1),
+                    row: content_area.y + vis as u16,
+                    x: content_area.x,
+                    width: content_area.width,
                     kind: crate::app::ClickKind::Queue,
                     index: msg_index,
                 });
@@ -815,8 +824,8 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
         if *line_idx >= app.scroll && *line_idx < visible_end {
             let vis = line_idx - app.scroll;
             app.edit_hits.push(crate::app::ClickHit {
-                row: area.y + vis as u16,
-                x: area.x.saturating_add(*col),
+                row: content_area.y + vis as u16,
+                x: content_area.x.saturating_add(*col),
                 width: *w,
                 kind: crate::app::ClickKind::EditMessage,
                 index: *msg_index,
@@ -830,12 +839,13 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
     if !app.stick && total > view {
         let lines_below = total.saturating_sub(app.scroll + view);
         if lines_below > 0 {
+            let count_str = plural(lines_below, "line", "lines");
             let pill_text = if app.notify_ready {
-                format!(" ▼ {lines_below} · response ready ")
+                format!(" ▼ {count_str} · response ready ")
             } else {
-                format!(" ▼ {lines_below} · click to jump ")
+                format!(" ▼ {count_str} · jump to bottom ")
             };
-            let pill_w = display_width(&pill_text) as u16 + 2;
+            let pill_w = (display_width(&pill_text) as u16 + 2).min(area.width.saturating_sub(2));
             let pill_x = area.x + area.width.saturating_sub(pill_w + 3);
             let pill_y = area.y + area.height.saturating_sub(2);
             let pill_rect = Rect::new(pill_x, pill_y, pill_w, 1);
@@ -843,11 +853,11 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
             frame.render_widget(Clear, pill_rect);
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
-                    Span::styled(" ", Style::default().bg(theme.surface_hi)),
+                    Span::styled("▎", Style::default().fg(theme.cyan).bg(theme.surface_hi)),
                     Span::styled(
-                        pill_text,
+                        clip(&pill_text, pill_w.saturating_sub(2) as usize),
                         Style::default()
-                            .fg(theme.cyan)
+                            .fg(theme.fg)
                             .bg(theme.surface_hi)
                             .add_modifier(Modifier::BOLD),
                     ),
@@ -984,10 +994,7 @@ fn push_message(
         "click to cancel".to_string()
     } else {
         match (message.tokens_in, message.tokens_out, message.tokens_cached) {
-            (Some(inn), Some(out), Some(cached)) if cached > 0 => {
-                format!("{inn} (cache: {cached}) → {out}")
-            }
-            (Some(inn), Some(out), _) => format!("{inn} → {out}"),
+            (Some(inn), Some(out), cached) => format_token_usage(inn, cached.unwrap_or(0), out),
             _ => String::new(),
         }
     };
@@ -1000,34 +1007,40 @@ fn push_message(
     } else {
         meta
     };
-    let chip_fg = if matches!(message.kind, Kind::Note) {
-        paint().fg
-    } else {
-        paint().bg
-    };
+    let filled_badge = matches!(message.kind, Kind::Error | Kind::Queued);
     let copyable =
         message.kind == Kind::Assistant && !message.pending && !message.body.trim().is_empty();
     let editable = message.kind == Kind::User && !message.body.is_empty();
     let row_idx = lines.len();
-    lines.push(role_row(label, color, chip_fg, &meta, copyable, editable));
+    lines.push(role_row(
+        label,
+        color,
+        filled_badge,
+        &meta,
+        copyable,
+        editable,
+    ));
     if copyable {
         code_blocks.push((row_idx, message.body.clone()));
     }
     if show_reasoning && !message.reasoning.trim().is_empty() {
-        lines.push(with_rail(
+        lines.push(with_subtle_rail(
             Line::from(Span::styled(
-                "reasoning",
+                "  reasoning",
                 Style::default()
-                    .fg(paint().purple)
-                    .add_modifier(Modifier::BOLD),
+                    .fg(paint().muted)
+                    .add_modifier(Modifier::BOLD | Modifier::ITALIC),
             )),
-            paint().purple,
+            paint().line,
         ));
-        let inner = width.saturating_sub(2).max(8);
+        let inner = width.saturating_sub(4).max(8);
         for row in text::wrap_words(message.reasoning.trim(), inner) {
-            lines.push(with_rail(
-                Line::from(Span::styled(row, Style::default().fg(paint().muted))),
-                paint().purple,
+            lines.push(with_subtle_rail(
+                Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(row, Style::default().fg(paint().muted)),
+                ]),
+                paint().line,
             ));
         }
         if !message.body.trim().is_empty() {
@@ -1119,18 +1132,30 @@ fn push_message(
 fn role_row(
     label: &str,
     accent: Color,
-    chip_fg: Color,
+    filled_badge: bool,
     meta: &str,
     copyable: bool,
     editable: bool,
 ) -> Line<'static> {
-    let mut spans = vec![Span::styled(
-        format!(" {label} "),
-        Style::default()
-            .fg(chip_fg)
-            .bg(accent)
-            .add_modifier(Modifier::BOLD),
-    )];
+    let mut spans = if filled_badge {
+        vec![Span::styled(
+            format!(" {label} "),
+            Style::default()
+                .fg(paint().bg)
+                .bg(accent)
+                .add_modifier(Modifier::BOLD),
+        )]
+    } else {
+        let label_fg = if label == "You" { paint().fg } else { accent };
+        vec![
+            Span::styled("▎", Style::default().fg(accent)),
+            Span::raw(" "),
+            Span::styled(
+                label.to_string(),
+                Style::default().fg(label_fg).add_modifier(Modifier::BOLD),
+            ),
+        ]
+    };
     if !meta.is_empty() {
         spans.push(Span::styled(
             format!("  {meta}"),
@@ -1152,45 +1177,52 @@ fn role_row(
 }
 
 fn draw_toast_stack(frame: &mut Frame, area: Rect, app: &mut App) {
-    if app.search_open || app.toasts.is_empty() || area.height == 0 {
+    if app.search_open || app.toasts.is_empty() || area.height < 3 {
         return;
     }
     const TOAST_ROWS: u16 = 3;
     let theme = app.theme();
     let reserve = if app.stick { 1 } else { 3 };
-    let max_n = (area.height.saturating_sub(reserve) / TOAST_ROWS).max(1) as usize;
+    let max_n = ((area.height.saturating_sub(reserve)) / TOAST_ROWS).clamp(1, 3) as usize;
     let n = app.toasts.len().min(max_n);
     let start = app.toasts.len() - n;
     let total_rows = n as u16 * TOAST_ROWS;
     let y0 = area.y + area.height.saturating_sub(total_rows + reserve);
-    let max_w = area.width.saturating_sub(8).max(16);
-    let style = Style::default()
-        .fg(theme.bg)
-        .bg(theme.cyan)
-        .add_modifier(Modifier::BOLD);
+    let max_w = area.width.saturating_sub(4).clamp(20, 52);
+    let card_bg = theme.surface;
+    let border_style = Style::default().fg(theme.line).bg(card_bg);
     for (i, (text, _)) in app.toasts.iter().enumerate().skip(start) {
         let vis = (i - start) as u16;
         let y = y0 + vis * TOAST_ROWS;
-        let inner_max = (max_w as usize).saturating_sub(6).max(4);
+        let inner_max = (max_w as usize).saturating_sub(8).max(6);
         let shown = clip(text, inner_max);
-        let bar_w = (display_width(&shown) as u16 + 6)
-            .clamp(16, max_w)
-            .min(area.width);
-        let x = area.x + area.width.saturating_sub(bar_w) / 2;
-        let rect = Rect::new(x, y, bar_w, TOAST_ROWS.min(area.y + area.height - y));
+        let bar_w = (display_width(&shown) as u16 + 8)
+            .clamp(20, max_w)
+            .min(area.width.saturating_sub(2));
+        let x = area.x + area.width.saturating_sub(bar_w + 2);
+        let h = TOAST_ROWS.min(area.y + area.height - y);
+        let rect = Rect::new(x, y, bar_w, h);
         frame.render_widget(Clear, rect);
-        let label = format!("  {shown}  ");
-        let pad = (bar_w as usize).saturating_sub(display_width(&label));
-        let left = pad / 2;
-        let line = format!("{}{label}{}", " ".repeat(left), " ".repeat(pad - left));
-        let blank = " ".repeat(bar_w as usize);
+        let inner_w = (bar_w as usize).saturating_sub(2);
+        let top = Line::from(Span::styled(
+            format!("╭{}╮", "─".repeat(inner_w)),
+            border_style,
+        ));
+        let body_pad = inner_w.saturating_sub(display_width(&shown) + 6);
+        let mid = Line::from(vec![
+            Span::styled("│", border_style),
+            Span::styled("▎ ", Style::default().fg(theme.cyan).bg(card_bg)),
+            Span::styled(shown, Style::default().fg(theme.fg).bg(card_bg)),
+            Span::styled(" ".repeat(body_pad + 2), Style::default().bg(card_bg)),
+            Span::styled("× ", Style::default().fg(theme.muted).bg(card_bg)),
+            Span::styled("│", border_style),
+        ]);
+        let bot = Line::from(Span::styled(
+            format!("╰{}╯", "─".repeat(inner_w)),
+            border_style,
+        ));
         frame.render_widget(
-            Paragraph::new(vec![
-                Line::from(Span::styled(blank.clone(), style)),
-                Line::from(Span::styled(line, style)),
-                Line::from(Span::styled(blank, style)),
-            ])
-            .style(Style::default().bg(theme.cyan)),
+            Paragraph::new(vec![top, mid, bot]).style(Style::default().bg(card_bg)),
             rect,
         );
         for row in 0..rect.height {
@@ -1207,7 +1239,15 @@ fn draw_toast_stack(frame: &mut Frame, area: Rect, app: &mut App) {
 
 fn with_rail(line: Line<'static>, accent: Color) -> Line<'static> {
     let mut spans = Vec::with_capacity(line.spans.len() + 2);
-    spans.push(Span::styled(" ", Style::default().bg(accent)));
+    spans.push(Span::styled("▎", Style::default().fg(accent)));
+    spans.push(Span::styled(" ", Style::default()));
+    spans.extend(line.spans);
+    Line::from(spans)
+}
+
+fn with_subtle_rail(line: Line<'static>, accent: Color) -> Line<'static> {
+    let mut spans = Vec::with_capacity(line.spans.len() + 2);
+    spans.push(Span::styled("│", Style::default().fg(accent)));
     spans.push(Span::styled(" ", Style::default()));
     spans.extend(line.spans);
     Line::from(spans)
@@ -1277,11 +1317,14 @@ pub fn anim_phase() -> (bool, u64) {
     if let Some(phase) = FROZEN_ANIM.with(|slot| slot.get()) {
         return phase;
     }
+    if reduced_motion() {
+        return (true, 0);
+    }
     let ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    ((ms / 520).is_multiple_of(2), ((ms / 280) % 4) as u64)
+    ((ms / 520).is_multiple_of(2), ((ms / 100) % 8) as u64)
 }
 
 fn blink() -> bool {
@@ -1289,12 +1332,11 @@ fn blink() -> bool {
 }
 
 fn pulse() -> String {
-    match anim_phase().1 {
-        0 => "·".to_string(),
-        1 => "··".to_string(),
-        2 => "···".to_string(),
-        _ => " ".to_string(),
+    if FROZEN_ANIM.with(|slot| slot.get()).is_none() && reduced_motion() {
+        return "●".to_string();
     }
+    const FRAMES: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
+    FRAMES[(anim_phase().1 as usize) % FRAMES.len()].to_string()
 }
 
 #[cfg(test)]
@@ -2074,5 +2116,146 @@ Check: $5437 \times 1 + 453 \times (-12) = 5437 - 5436 = 1$ ✓
         app.scroll = 0;
         let scrolled = render_screen(&mut app, 104, 20);
         assert!(scrolled.contains("Ctrl+End or Esc to return to the bottom"));
+    }
+
+    #[test]
+    fn all_themes_meet_wcag_aa_contrast() {
+        for &id in ThemeId::all() {
+            let theme = Theme::get(id);
+            let fg_bg = format::contrast_ratio(theme.fg, theme.bg);
+            let fg_surf = format::contrast_ratio(theme.fg, theme.surface);
+            let muted_bg = format::contrast_ratio(theme.muted, theme.bg);
+            let muted_surf = format::contrast_ratio(theme.muted, theme.surface);
+            assert!(fg_bg >= 7.0, "{id:?} fg/bg contrast too low: {fg_bg:.2}");
+            assert!(
+                fg_surf >= 7.0,
+                "{id:?} fg/surface contrast too low: {fg_surf:.2}"
+            );
+            assert!(
+                muted_bg >= 4.5,
+                "{id:?} muted/bg contrast below AA (4.5): {muted_bg:.2}"
+            );
+            assert!(
+                muted_surf >= 4.5,
+                "{id:?} muted/surface contrast below AA (4.5): {muted_surf:.2}"
+            );
+        }
+    }
+
+    #[test]
+    fn formats_integers_plurals_and_fixed_width_spinner() {
+        assert_eq!(format_int(0), "0");
+        assert_eq!(format_int(999), "999");
+        assert_eq!(format_int(1_284), "1,284");
+        assert_eq!(format_int(262_144), "262,144");
+        assert_eq!(format_int(1_048_576), "1,048,576");
+
+        assert_eq!(plural(0, "match", "matches"), "0 matches");
+        assert_eq!(plural(1, "match", "matches"), "1 match");
+        assert_eq!(plural(5, "match", "matches"), "5 matches");
+
+        assert_eq!(
+            format_token_usage(48_200, 12_400, 240),
+            "48,200 · 12,400 cached → 240"
+        );
+        assert_eq!(format_token_usage(1_500, 0, 80), "1,500 → 80");
+
+        // Every spinner frame has identical 1-column display width (zero horizontal jitter).
+        for step in 0..8 {
+            freeze_anim(Some((true, step)));
+            assert_eq!(display_width(&pulse()), 1);
+        }
+        freeze_anim(None);
+    }
+
+    #[test]
+    fn modals_dim_backdrop_suppress_input_cursor_and_survive_edge_viewports() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        freeze_anim(Some((true, 2)));
+        let mut app = App::demo().expect("demo");
+        app.seed_turn("Hello", "World from **Tender**.", "brief thought");
+        app.input = "draft".to_string();
+        app.cursor = 5;
+
+        // Baseline without modal: header text is full brightness.
+        let mut t_plain = Terminal::new(TestBackend::new(104, 36)).expect("terminal");
+        t_plain.draw(|frame| draw(frame, &mut app)).expect("draw");
+        let plain_fg = t_plain.backend().buffer()[(4, 0)].fg;
+
+        // With Action Palette open: backdrop is dimmed and input dock loses focus cursor.
+        app.palette_open = true;
+        let mut t_modal = Terminal::new(TestBackend::new(104, 36)).expect("terminal");
+        t_modal.draw(|frame| draw(frame, &mut app)).expect("draw");
+        let dimmed_fg = t_modal.backend().buffer()[(4, 0)].fg;
+        assert_ne!(
+            plain_fg, dimmed_fg,
+            "backdrop header should dim when a modal is open"
+        );
+
+        // No cyan cursor block should be painted in the unfocused input row while modal is open.
+        let input_y = app.input_rect.y;
+        let theme = app.theme();
+        let has_input_cursor =
+            (0..104u16).any(|x| t_modal.backend().buffer()[(x, input_y)].bg == theme.cyan);
+        assert!(
+            !has_input_cursor,
+            "unfocused input box must not render active cursor while modal is open"
+        );
+
+        // Narrow (40x14), medium (70x20), standard (104x36), and ultrawide (148x32) all render safely.
+        for (w, h) in [(24, 8), (40, 14), (70, 20), (104, 36), (148, 32)] {
+            for mode in 0..6 {
+                app.palette_open = mode == 0;
+                app.help = mode == 1;
+                app.stats_open = mode == 2;
+                app.setup_open = mode == 3;
+                app.search_open = mode == 4;
+                app.search_query = if mode == 4 {
+                    "World".into()
+                } else {
+                    String::new()
+                };
+                app.choice_menu = (mode == 5).then_some(crate::app::ChoiceMenu::Model);
+                let mut term = Terminal::new(TestBackend::new(w, h)).expect("terminal");
+                term.draw(|frame| draw(frame, &mut app)).expect("draw");
+            }
+        }
+        freeze_anim(None);
+    }
+
+    #[test]
+    fn ultrawide_transcript_centers_content_and_search_pluralizes_matches() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let wide = content_column(Rect::new(0, 0, 148, 30));
+        assert_eq!(wide.width, format::MAX_CONTENT_COLS as u16);
+        assert_eq!(wide.x, (148 - format::MAX_CONTENT_COLS as u16) / 2);
+
+        let mut app = App::demo().expect("demo");
+        app.seed_turn("Solidity question", "One unique needle here.", "");
+        app.search_open = true;
+        app.search_query = "needle".to_string();
+        let mut term = Terminal::new(TestBackend::new(104, 24)).expect("terminal");
+        term.draw(|frame| draw(frame, &mut app)).expect("draw");
+        let footer: String = (0..104u16)
+            .map(|x| term.backend().buffer()[(x, 23)].symbol())
+            .collect();
+        assert!(
+            footer.contains("1 match") && !footer.contains("1 matches"),
+            "expected singular '1 match' in footer, got {footer:?}"
+        );
+
+        app.search_query = "zzz_missing_term".to_string();
+        term.draw(|frame| draw(frame, &mut app)).expect("draw");
+        let empty_footer: String = (0..104u16)
+            .map(|x| term.backend().buffer()[(x, 23)].symbol())
+            .collect();
+        assert!(
+            empty_footer.contains("no matches"),
+            "expected 'no matches' in footer, got {empty_footer:?}"
+        );
     }
 }

@@ -1283,7 +1283,8 @@ impl App {
         }
         let len = text.chars().count();
         self.push(Message::note(format!(
-            "Copied {len} characters to the clipboard."
+            "Copied {} to the clipboard.",
+            crate::ui::plural(len, "character", "characters")
         )));
     }
 

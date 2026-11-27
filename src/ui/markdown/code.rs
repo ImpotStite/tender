@@ -311,7 +311,7 @@ pub(super) fn push_code_line(
         };
         let mut line_spans = vec![
             Span::raw("  "),
-            Span::styled("│ ", on_surface(paint().blue)),
+            Span::styled("│ ", on_surface(paint().line)),
             Span::styled(gutter_text, on_surface(paint().muted)),
         ];
         if is_diff {
@@ -340,7 +340,7 @@ pub(super) fn push_code_line(
                 Style::default().bg(paint().surface),
             ));
         }
-        line_spans.push(Span::styled("│", on_surface(paint().blue)));
+        line_spans.push(Span::styled("│", on_surface(paint().line)));
         lines.push(Line::from(line_spans));
     }
 }

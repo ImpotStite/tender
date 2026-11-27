@@ -79,7 +79,7 @@ fn push_code_footer(lines: &mut Vec<Line<'static>>, width: usize) {
     let bar_len = (width + 2).saturating_sub(4).max(4);
     lines.push(Line::from(Span::styled(
         format!("  └{}┘", "─".repeat(bar_len)),
-        Style::default().fg(paint().blue),
+        Style::default().fg(paint().line),
     )));
 }
 
@@ -472,7 +472,7 @@ fn code_header_line(
     } else {
         format!(" {lang} ")
     };
-    let fold = folded.map(|n| format!(" +{n} "));
+    let fold = folded.map(|n| format!(" ▸ +{} ", plural(n, "line", "lines")));
     let badge_w = display_width(&badge);
     let fold_w = fold.as_ref().map(|text| display_width(text)).unwrap_or(0);
     let icon = if copied {
@@ -485,7 +485,7 @@ fn code_header_line(
         .saturating_sub(4 + badge_w + fold_w + 1 + icon_w + 2)
         .max(2);
     let mut spans = vec![
-        Span::styled("  ┌─", Style::default().fg(paint().blue)),
+        Span::styled("  ┌─", Style::default().fg(paint().line)),
         Span::styled(
             badge,
             Style::default()
@@ -503,16 +503,16 @@ fn code_header_line(
     }
     spans.push(Span::styled(
         "─".repeat(bar_len),
-        Style::default().fg(paint().blue),
+        Style::default().fg(paint().line),
     ));
-    spans.push(Span::styled(" ", Style::default().fg(paint().blue)));
+    spans.push(Span::styled(" ", Style::default().fg(paint().line)));
     spans.push(Span::styled(
         icon.to_string(),
         Style::default()
-            .fg(if copied { paint().green } else { paint().cyan })
+            .fg(if copied { paint().green } else { paint().muted })
             .add_modifier(Modifier::BOLD),
     ));
-    spans.push(Span::styled(" ┐", Style::default().fg(paint().blue)));
+    spans.push(Span::styled(" ┐", Style::default().fg(paint().line)));
     Line::from(spans)
 }
 
@@ -544,7 +544,7 @@ fn table_border(widths: &[usize], left: char, join: char, right: char) -> Line<'
     let segments: Vec<String> = widths.iter().map(|w| "─".repeat(w + 2)).collect();
     Line::from(Span::styled(
         format!("  {left}{}{right}", segments.join(&join.to_string())),
-        Style::default().fg(paint().blue),
+        Style::default().fg(paint().line),
     ))
 }
 
@@ -661,24 +661,39 @@ fn render_table(lines: &mut Vec<Line<'static>>, table_rows: &[Vec<String>], widt
 
     lines.push(table_border(&col_widths, '┌', '┬', '┐'));
 
-    for rendered in rendered_rows {
+    for (row_idx, rendered) in rendered_rows.into_iter().enumerate() {
         let Some(cells) = rendered else {
             lines.push(table_border(&col_widths, '├', '┼', '┤'));
             continue;
         };
+        let is_header = has_sep && row_idx == 0;
+        let cell_bg = if is_header {
+            Some(paint().surface)
+        } else {
+            None
+        };
 
-        let mut row_spans = vec![Span::styled("  │", Style::default().fg(paint().blue))];
+        let mut row_spans = vec![Span::styled("  │", Style::default().fg(paint().line))];
 
         for (col_idx, w) in col_widths.iter().enumerate() {
             let raw_spans = cells.get(col_idx).cloned().unwrap_or_default();
             let clipped_spans = clip_spans(raw_spans, *w);
             let cell_w = spans_display_width(&clipped_spans);
             let padding = w.saturating_sub(cell_w);
+            let pad_style = cell_bg
+                .map(|bg| Style::default().bg(bg))
+                .unwrap_or_default();
 
-            row_spans.push(Span::styled(" ", Style::default()));
-            row_spans.extend(clipped_spans);
-            row_spans.push(Span::styled(" ".repeat(padding + 1), Style::default()));
-            row_spans.push(Span::styled("│", Style::default().fg(paint().blue)));
+            row_spans.push(Span::styled(" ", pad_style));
+            for span in clipped_spans {
+                let style = match (cell_bg, span.style.bg) {
+                    (Some(bg), None) => span.style.bg(bg),
+                    _ => span.style,
+                };
+                row_spans.push(Span::styled(span.content, style));
+            }
+            row_spans.push(Span::styled(" ".repeat(padding + 1), pad_style));
+            row_spans.push(Span::styled("│", Style::default().fg(paint().line)));
         }
 
         lines.push(Line::from(row_spans));

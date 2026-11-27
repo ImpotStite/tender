@@ -39,8 +39,9 @@ impl App {
                 let count = item.count;
                 if self.load_listed(&item) {
                     self.push(Message::note(format!(
-                        "Resumed “{}” ({} messages).",
-                        self.conv.title, count
+                        "Resumed “{}” ({}).",
+                        self.conv.title,
+                        crate::ui::plural(count, "message", "messages")
                     )));
                 } else {
                     self.push(Message::error(format!(

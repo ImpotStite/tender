@@ -353,7 +353,17 @@ foreach ($row in $data.rows) {
             $code = [int][char]$text[0]
             switch ($code) {
                 0x2500 { $g.DrawLine($pen, $x0, $my, $x1, $my) }
+                0x2501 {
+                    $heavy = New-Object System.Drawing.Pen $fg, 3
+                    $g.DrawLine($heavy, $x0, $my, $x1, $my)
+                    $heavy.Dispose()
+                }
                 0x2502 { $g.DrawLine($pen, $mx, $y0, $mx, $y1) }
+                0x258E {
+                    $bar = New-Object System.Drawing.SolidBrush $fg
+                    $g.FillRectangle($bar, $x0, $y0, 3, $cellH)
+                    $bar.Dispose()
+                }
                 0x250C { $g.DrawLine($pen, $mx, $my, $x1, $my); $g.DrawLine($pen, $mx, $my, $mx, $y1) }
                 0x2510 { $g.DrawLine($pen, $x0, $my, $mx, $my); $g.DrawLine($pen, $mx, $my, $mx, $y1) }
                 0x2514 { $g.DrawLine($pen, $mx, $y0, $mx, $my); $g.DrawLine($pen, $mx, $my, $x1, $my) }
@@ -418,5 +428,245 @@ $fontBold.Dispose()
             "PNG rendering failed ({})",
             status.code().unwrap_or(-1)
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{ChoiceMenu, Kind, Message};
+    use crate::history::{self, Conversation, Entry};
+
+    fn render_grid(app: &mut App, cols: u16, rows: u16) -> Value {
+        ui::freeze_anim(Some((true, 2)));
+        let backend = TestBackend::new(cols, rows);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal.draw(|frame| ui::draw(frame, app)).expect("draw");
+        let buffer = terminal.backend().buffer();
+        let out_rows: Vec<Value> = (0..rows)
+            .map(|y| {
+                let mut skip = 0usize;
+                let cells: Vec<Value> = (0..cols)
+                    .map(|x| {
+                        let cell = &buffer[(x, y)];
+                        let symbol = if skip > 0 {
+                            skip -= 1;
+                            String::new()
+                        } else {
+                            let s = cell.symbol();
+                            skip = UnicodeWidthStr::width(s).saturating_sub(1);
+                            s.replace(|c: char| c.is_control(), " ")
+                        };
+                        json!({
+                            "t": symbol,
+                            "f": to_rgb(cell.fg),
+                            "b": to_rgb(cell.bg),
+                            "bo": cell.modifier.contains(Modifier::BOLD),
+                            "it": cell.modifier.contains(Modifier::ITALIC),
+                            "ul": cell.modifier.contains(Modifier::UNDERLINED),
+                            "dm": cell.modifier.contains(Modifier::DIM),
+                        })
+                    })
+                    .collect();
+                Value::Array(cells)
+            })
+            .collect();
+        ui::freeze_anim(None);
+        json!({ "w": cols, "h": rows, "rows": out_rows })
+    }
+
+    fn rich_chat_app() -> App {
+        let mut app = App::demo().expect("demo");
+        app.theme_id = ThemeId::Engine;
+        app.model = "deepseek/deepseek-v4.1-flash-1017".to_string();
+        app.effort = "high".to_string();
+        app.show_reasoning = true;
+        app.seed_turn(
+            "Briefly explain a for loop in Solidity and compare gas usage.",
+            "A `for` loop repeats a block while its condition holds.\n\n```solidity\nuint sum = 0;\nfor (uint i = 0; i < 10; i++) {\n    sum += i;\n}\n```\n\n| Pattern | Gas profile | Safety |\n| --- | --- | --- |\n| Bounded loop | Predictable | Safe |\n| Unbounded loop | Grows linearly | Block limit risk |\n\nGas costs grow with each iteration. Keep the bound fixed.",
+            "Keep it concise with a bounded Solidity example and a compact gas comparison table.",
+        );
+        app.input = "What about storage arrays?".to_string();
+        app.cursor = app.input.chars().count();
+        app
+    }
+
+    fn build_showcase_scenes() -> Vec<(&'static str, u16, u16, App)> {
+        let mut out = Vec::new();
+
+        // 01: Welcome
+        let mut welcome = App::demo().expect("demo");
+        welcome.theme_id = ThemeId::Engine;
+        welcome.model = "deepseek/deepseek-v4.1-flash-1017".to_string();
+        welcome.effort = "high".to_string();
+        welcome.input.clear();
+        welcome.cursor = 0;
+        out.push(("01-welcome", COLS, ROWS, welcome));
+
+        // 02: Conversation (standard 104x36)
+        out.push(("02-conversation", COLS, ROWS, rich_chat_app()));
+
+        // 03: Conversation ultrawide (148x32)
+        out.push(("03-ultrawide", 148, 32, rich_chat_app()));
+
+        // 04: Streaming + queued message
+        let mut streaming = App::demo().expect("demo");
+        streaming.theme_id = ThemeId::Engine;
+        streaming.model = "deepseek/deepseek-v4.1-flash-1017".to_string();
+        streaming.effort = "high".to_string();
+        streaming.seed_streaming(
+            "What happens if the loop bound is unbounded?",
+            "Unbounded loops consume gas on every iteration until the transaction hits the block gas limit and reverts.",
+        );
+        streaming.messages.push(Message {
+            kind: Kind::Queued,
+            body: "Show a safe pagination pattern next.".to_string(),
+            reasoning: String::new(),
+            pending: false,
+            partial: false,
+            tokens_in: None,
+            tokens_out: None,
+            tokens_cached: None,
+            api_content: None,
+        });
+        streaming.input.clear();
+        streaming.cursor = 0;
+        out.push(("04-streaming", COLS, ROWS, streaming));
+
+        // 05: Action Palette over active conversation
+        let mut palette = rich_chat_app();
+        palette.models = vec![
+            "deepseek/deepseek-v4.1-flash-1017".to_string(),
+            "qwen/qwen3.8-27b".to_string(),
+            "nvidia/nemotron-3.5-super-vl".to_string(),
+        ];
+        palette.palette_open = true;
+        palette.palette_input.clear();
+        palette.palette_selected = 1;
+        out.push(("05-palette", COLS, ROWS, palette));
+
+        // 06: API Usage & Costs over active conversation
+        let mut stats = rich_chat_app();
+        stats.stats_open = true;
+        stats.stream_tok_per_sec = Some(42.6);
+        stats.stream_ttft_ms = None;
+        stats.stream_rate_estimated = false;
+        out.push(("06-stats", COLS, ROWS, stats));
+
+        // 07: Session Picker with preview + saved sessions
+        let mut s1 = Conversation::new("deepseek/deepseek-v4.1-flash-1017");
+        s1.title = "Solidity gas bounds & pagination".to_string();
+        s1.title_custom = true;
+        s1.messages
+            .push(Entry::user("Briefly explain a for loop in Solidity."));
+        s1.messages.push(Entry::assistant(
+            "A for loop repeats a block while its condition holds. Keep bounds fixed to cap gas.",
+            false,
+        ));
+        let _ = history::save(&mut s1);
+
+        let mut s2 = Conversation::new("qwen/qwen3.8-27b");
+        s2.title = "Refactor SSE stream parser".to_string();
+        s2.title_custom = true;
+        s2.messages.push(Entry::user(
+            "How should we handle partial UTF-8 chunks in SSE?",
+        ));
+        s2.messages.push(Entry::assistant(
+            "Buffer raw bytes until a newline delimiter before decoding UTF-8 lines.",
+            false,
+        ));
+        let _ = history::save(&mut s2);
+
+        let mut sessions = rich_chat_app();
+        sessions.open_session_picker();
+        let target_idx = sessions
+            .sessions()
+            .iter()
+            .position(|item| item.title == "Refactor SSE stream parser")
+            .map(|i| i + 1)
+            .unwrap_or(1);
+        sessions.session_picker_selected = target_idx;
+        sessions.update_session_preview();
+        out.push(("07-sessions", COLS, ROWS, sessions));
+
+        // 08: Choice Menu (Model picker with filter)
+        let mut choice = rich_chat_app();
+        choice.models = vec![
+            "deepseek/deepseek-v4.1-flash-1017".to_string(),
+            "qwen/qwen3.8-27b".to_string(),
+            "qwen/qwen3-coder".to_string(),
+            "nvidia/nemotron-3.5-super-vl".to_string(),
+            "nvidia/nemotron-3.5-super-vl:free".to_string(),
+        ];
+        choice.choice_menu = Some(ChoiceMenu::Model);
+        choice.choice_filter = "qwen".to_string();
+        choice.choice_selected = 0;
+        out.push(("08-choice", COLS, ROWS, choice));
+
+        // 09: Setup modal with inline validation error
+        let mut setup = rich_chat_app();
+        setup.setup_open = true;
+        setup.setup_can_cancel = true;
+        setup.setup_field = 0;
+        setup.setup_key.clear();
+        setup.setup_key_cursor = 0;
+        setup.setup_endpoint = "https://api.fortytwo.network/v1".to_string();
+        setup.setup_endpoint_cursor = setup.setup_endpoint.chars().count();
+        setup.setup_error = "Enter an API key to continue.".to_string();
+        out.push(("09-setup", COLS, ROWS, setup));
+
+        // 10: Toasts + scrolled-up Jump Pill
+        let mut toasts = rich_chat_app();
+        toasts.seed_turn(
+            "Show how to chunk an array safely.",
+            "Process items in fixed windows using `start` and `end` indices so each transaction stays well under the gas limit.\n\n```solidity\nfunction processBatch(uint start, uint count) external {\n    uint end = start + count;\n    if (end > items.length) end = items.length;\n    for (uint i = start; i < end; i++) {\n        // process items[i]\n    }\n}\n```",
+            "Demonstrate cursor-based batching.",
+        );
+        toasts.stick = false;
+        toasts.scroll = 0;
+        toasts.notify_ready = true;
+        toasts.toast("Copied 248 characters to the clipboard.");
+        toasts.toast("Theme: Engine.");
+        out.push(("10-toasts", COLS, ROWS, toasts));
+
+        // 11: Conversation Search (match count, highlight, focus isolation)
+        let mut search = rich_chat_app();
+        search.search_open = true;
+        search.search_query = "Solidity".to_string();
+        out.push(("11-search", COLS, ROWS, search));
+
+        // 12: Help modal + TokyoNight theme (shows WCAG AA muted contrast too)
+        let mut help = rich_chat_app();
+        help.theme_id = ThemeId::TokyoNight;
+        help.help = true;
+        out.push(("12-help-tokyo", COLS, ROWS, help));
+
+        // 13: Commands list (when typing / on empty chat)
+        let mut commands = App::demo().expect("demo");
+        commands.theme_id = ThemeId::Engine;
+        commands.input = "/".to_string();
+        commands.cursor = 1;
+        commands.sug_i = 15;
+        out.push(("13-commands", COLS, ROWS, commands));
+
+        out
+    }
+
+    #[test]
+    fn showcase_scenes_render_cleanly_and_optionally_dump_json() {
+        let dump_dir = std::env::var_os("TENDER_DUMP_SCENES").map(PathBuf::from);
+        if let Some(ref dir) = dump_dir {
+            fs::create_dir_all(dir).expect("create dump dir");
+        }
+        let scenes = build_showcase_scenes();
+        for (name, cols, rows, mut app) in scenes {
+            let grid = render_grid(&mut app, cols, rows);
+            assert_eq!(grid["w"].as_u64(), Some(u64::from(cols)));
+            assert_eq!(grid["h"].as_u64(), Some(u64::from(rows)));
+            if let Some(ref dir) = dump_dir {
+                let path = dir.join(format!("{name}.json"));
+                fs::write(&path, grid.to_string()).expect("write scene json");
+            }
+        }
     }
 }

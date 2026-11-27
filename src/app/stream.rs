@@ -141,8 +141,9 @@ impl App {
         );
         if removed > 0 {
             self.push(Message::note(format!(
-                "{removed} older message(s) omitted to fit within the {}-token context window.",
-                api::context_window_for(&self.model)
+                "{} omitted to fit within the {}-token context window.",
+                crate::ui::plural(removed, "older message", "older messages"),
+                crate::ui::format_int(api::context_window_for(&self.model))
             )));
         }
 
