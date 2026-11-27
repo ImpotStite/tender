@@ -14,7 +14,7 @@ mod format;
 mod markdown;
 mod overlays;
 
-use format::{content_column, dim_backdrop, format_token_usage, meter_parts, reduced_motion};
+use format::{dim_backdrop, format_token_usage, meter_parts, reduced_motion};
 pub(crate) use format::{format_int, plural};
 
 #[cfg(test)]
@@ -673,12 +673,11 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
         app.view_rows = area.height as usize;
         return;
     }
-    let text_area = Rect {
+    let content_area = Rect {
         width: area.width.saturating_sub(1),
         ..area
     };
-    let content_area = content_column(text_area);
-    let text_width = (content_area.width as usize).saturating_sub(2).max(8);
+    let text_width = (area.width as usize).saturating_sub(4).max(8);
     refresh_cache(app, text_width);
     let Rendered {
         lines: dynamic,
@@ -2226,16 +2225,16 @@ Check: $5437 \times 1 + 453 \times (-12) = 5437 - 5436 = 1$ ✓
     }
 
     #[test]
-    fn ultrawide_transcript_centers_content_and_search_pluralizes_matches() {
+    fn wide_transcript_uses_full_width_and_search_pluralizes_matches() {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
 
-        let wide = content_column(Rect::new(0, 0, 148, 30));
-        assert_eq!(wide.width, format::MAX_CONTENT_COLS as u16);
-        assert_eq!(wide.x, (148 - format::MAX_CONTENT_COLS as u16) / 2);
-
         let mut app = App::demo().expect("demo");
         app.seed_turn("Solidity question", "One unique needle here.", "");
+        let mut wide_term = Terminal::new(TestBackend::new(148, 24)).expect("terminal");
+        wide_term.draw(|frame| draw(frame, &mut app)).expect("draw");
+        assert_eq!(app.cache_width, 144);
+
         app.search_open = true;
         app.search_query = "needle".to_string();
         let mut term = Terminal::new(TestBackend::new(104, 24)).expect("terminal");

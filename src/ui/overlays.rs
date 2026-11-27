@@ -165,10 +165,10 @@ pub(super) fn draw_command_list(
 ) {
     let theme = app.theme();
     fill(frame, area, theme.bg);
-    let col_area = content_column(Rect {
+    let col_area = Rect {
         width: area.width.saturating_sub(1),
         ..area
-    });
+    };
     if col_area.width < 12 || col_area.height < 5 {
         return;
     }

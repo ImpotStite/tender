@@ -4,9 +4,6 @@ use ratatui::Frame;
 
 use crate::theme::Theme;
 
-/// Maximum readable content column width on wide/ultrawide terminals.
-pub(super) const MAX_CONTENT_COLS: usize = 96;
-
 /// Formats an unsigned integer with comma thousands separators (`48,200`, `262,144`).
 pub(crate) fn format_int(n: u32) -> String {
     let raw = n.to_string();
@@ -45,22 +42,6 @@ pub(crate) fn format_token_usage(tokens_in: u32, cached: u32, tokens_out: u32) -
     } else {
         format!("{} → {}", format_int(tokens_in), format_int(tokens_out))
     }
-}
-
-/// Returns a symmetrically inset content column, capped for comfortable reading on wide screens.
-pub(super) fn content_column(area: Rect) -> Rect {
-    let max_w = MAX_CONTENT_COLS as u16;
-    if area.width > max_w + 4 {
-        let margin = (area.width - max_w) / 2;
-        return Rect::new(area.x + margin, area.y, max_w, area.height);
-    }
-    if area.width >= 60 {
-        return Rect::new(area.x + 2, area.y, area.width - 4, area.height);
-    }
-    if area.width >= 44 {
-        return Rect::new(area.x + 1, area.y, area.width - 2, area.height);
-    }
-    area
 }
 
 /// Builds a thin horizontal progress meter (`━`/`─`) with threshold-based semantic color.
