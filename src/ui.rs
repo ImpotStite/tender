@@ -10,8 +10,8 @@ use crate::app::{App, FoldKey, Kind, Message, COMMANDS};
 use crate::text::{self, clip, display_width};
 use crate::theme::{Theme, ThemeId};
 
-mod agent;
-mod agent_overlays;
+pub mod agent;
+pub mod agent_overlays;
 mod format;
 mod markdown;
 mod overlays;

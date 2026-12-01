@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use ratatui::layout::Margin;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
