@@ -18,16 +18,137 @@ impl App {
         match name.as_str() {
             "/help" | "/aide" => self.open_help(),
             "/quit" | "/q" | "/exit" => self.quit(),
-            "/clear" | "/new" | "/nouveau" => {
-                self.start_new_conversation();
+            "/agent" => {
+                let lower = arg.to_ascii_lowercase();
+                if lower == "plan" {
+                    self.enter_agent_mode(crate::harness::types::AgentMode::Plan);
+                } else if lower.is_empty() || lower == "build" {
+                    self.enter_agent_mode(crate::harness::types::AgentMode::Build);
+                } else {
+                    self.enter_agent_mode(crate::harness::types::AgentMode::Build);
+                    if self.agent.mode.is_agent() {
+                        self.send(arg.to_string());
+                    }
+                }
+            }
+            "/chat" => self.enter_chat_mode(),
+            "/build" => self.enter_agent_mode(crate::harness::types::AgentMode::Build),
+            "/plan" => self.enter_agent_mode(crate::harness::types::AgentMode::Plan),
+            "/permissions" => {
+                if arg.is_empty() {
+                    self.push(Message::note(format!(
+                        "Permission policy: {} (options: strict, ask, auto).",
+                        self.agent.policy.as_str()
+                    )));
+                    return;
+                }
+                let Some(policy) = crate::harness::types::PermissionPolicy::parse(arg) else {
+                    self.push(Message::error("Usage: /permissions [strict|ask|auto]"));
+                    return;
+                };
+                self.agent.policy = policy;
+                if let Err(err) = history::save_settings(&serde_json::json!({
+                    "permission_policy": policy.as_str(),
+                })) {
+                    self.push(Message::error(format!(
+                        "Could not save permission policy: {err}"
+                    )));
+                    return;
+                }
+                let has_proc = self
+                    .agent_rt
+                    .as_ref()
+                    .is_some_and(|rt| rt.process.is_some());
+                if has_proc {
+                    if self.streaming {
+                        self.push(Message::note(format!(
+                            "Permission policy set to {}. Run /harness restart once the turn finishes.",
+                            policy.as_str()
+                        )));
+                    } else {
+                        self.restart_agent_harness();
+                    }
+                } else {
+                    self.push(Message::note(format!(
+                        "Permission policy set to {}.",
+                        policy.as_str()
+                    )));
+                }
+            }
+            "/harness" => {
+                let sub = arg.to_ascii_lowercase();
+                match sub.as_str() {
+                    "" | "status" => {
+                        let status = match &self.agent.status {
+                            crate::harness::types::HarnessStatus::Stopped => "stopped".to_string(),
+                            crate::harness::types::HarnessStatus::Starting => {
+                                "starting".to_string()
+                            }
+                            crate::harness::types::HarnessStatus::Ready { version } => {
+                                format!("ready ({version})")
+                            }
+                            crate::harness::types::HarnessStatus::Busy => "busy".to_string(),
+                            crate::harness::types::HarnessStatus::Compacting => {
+                                "compacting".to_string()
+                            }
+                            crate::harness::types::HarnessStatus::Error(err) => {
+                                format!("error: {err}")
+                            }
+                        };
+                        let sid = self.agent.session_id.as_deref().unwrap_or("(none)");
+                        self.push(Message::note(format!(
+                            "Mode: {} · Status: {status} · Policy: {} · Session: {sid}",
+                            self.agent.mode.badge(),
+                            self.agent.policy.as_str()
+                        )));
+                    }
+                    "logs" => {
+                        let logs = self.agent_logs_snapshot();
+                        if logs.is_empty() {
+                            self.push(Message::note("No OpenCode harness logs yet."));
+                        } else {
+                            let start = logs.len().saturating_sub(20);
+                            self.push(Message::note(format!(
+                                "OpenCode logs (last {}):\n{}",
+                                logs.len() - start,
+                                logs[start..].join("\n")
+                            )));
+                        }
+                    }
+                    "restart" => self.restart_agent_harness(),
+                    _ => self.push(Message::error("Usage: /harness [status|logs|restart]")),
+                }
+            }
+            "/handoff" => {
                 self.push(Message::note(
-                    "Started a new conversation. The previous one is still in history.",
+                    "Use /new for now; /handoff activates once Wave 3A lands.",
                 ));
+            }
+            "/clear" | "/new" | "/nouveau" => {
+                if self.agent.mode.is_agent() {
+                    self.new_agent_session();
+                } else {
+                    self.start_new_conversation();
+                    self.push(Message::note(
+                        "Started a new conversation. The previous one is still in history.",
+                    ));
+                }
             }
             "/history" | "/hist" | "/historique" | "/sessions" => {
                 self.open_session_picker();
             }
             "/open" | "/ouvrir" => {
+                if self.agent.mode.is_agent() {
+                    let Some(index) = pick_index(arg, self.agent.sessions.len()) else {
+                        self.push(Message::error(
+                            "Invalid number. Use /sessions to list Agent sessions.",
+                        ));
+                        return;
+                    };
+                    let id = self.agent.sessions[index].id.clone();
+                    self.open_agent_session(id);
+                    return;
+                }
                 let items = self.sessions();
                 let Some(index) = pick_index(arg, items.len()) else {
                     self.push(Message::error(
@@ -51,6 +172,17 @@ impl App {
                 }
             }
             "/delete" | "/supprimer" | "/suppr" | "/del" => {
+                if self.agent.mode.is_agent() {
+                    let Some(index) = pick_index(arg, self.agent.sessions.len()) else {
+                        self.push(Message::error(
+                            "Invalid number. Use /sessions to list Agent sessions.",
+                        ));
+                        return;
+                    };
+                    let id = self.agent.sessions[index].id.clone();
+                    self.delete_agent_session(id);
+                    return;
+                }
                 let items = self.sessions();
                 let Some(index) = pick_index(arg, items.len()) else {
                     self.push(Message::error(
@@ -176,6 +308,10 @@ impl App {
             "/search" | "/recherche" | "/cherche" => self.open_search(arg),
             "/regen" | "/retry" | "/regenerate" => self.regenerate(),
             "/undo" | "/rewind" => {
+                if self.agent.mode.is_agent() {
+                    self.revert_agent_turn();
+                    return;
+                }
                 self.stop();
                 let Some(pos) = self.messages.iter().rposition(|msg| msg.kind == Kind::User) else {
                     self.push(Message::error("There is no message to undo."));
@@ -220,6 +356,10 @@ impl App {
                 }
             }
             "/fork" => {
+                if self.agent.mode.is_agent() {
+                    self.fork_agent_session();
+                    return;
+                }
                 let mut forked =
                     Conversation::new_with_system_prompt(&self.model, self.conv.system_prompt());
                 forked.messages = self.conv.messages.clone();

@@ -1106,12 +1106,26 @@ pub(super) fn draw_palette(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 }
 
+#[cfg(test)]
 pub(super) fn session_row_line(
     width: usize,
     title: &str,
     count: usize,
     is_active: bool,
     is_selected: bool,
+    theme: Theme,
+) -> Line<'static> {
+    let label = format!("{count} msg");
+    session_row_line_with_badge(width, title, &label, is_active, is_selected, None, theme)
+}
+
+pub(super) fn session_row_line_with_badge(
+    width: usize,
+    title: &str,
+    right_label: &str,
+    is_active: bool,
+    is_selected: bool,
+    badge: Option<(&str, Color)>,
     theme: Theme,
 ) -> Line<'static> {
     let row_bg = if is_selected {
@@ -1132,6 +1146,13 @@ pub(super) fn session_row_line(
     };
     let mut spans = vec![Span::styled(" ", Style::default().bg(row_bg)), cursor_span];
 
+    if let Some((badge_text, badge_color)) = badge {
+        spans.push(Span::styled(
+            badge_text.to_string(),
+            Style::default().fg(badge_color).bg(row_bg),
+        ));
+    }
+
     if is_active {
         spans.push(Span::styled(
             "[active] ",
@@ -1142,13 +1163,14 @@ pub(super) fn session_row_line(
         ));
     }
 
-    let msg_label = format!("{count} msg");
-    let msg_w = display_width(&msg_label);
-    let prefix_w = 3 + if is_active {
-        display_width("[active] ")
-    } else {
-        0
-    };
+    let msg_w = display_width(right_label);
+    let prefix_w = 3
+        + badge.map_or(0, |(b, _)| display_width(b))
+        + if is_active {
+            display_width("[active] ")
+        } else {
+            0
+        };
     let max_title_w = width.saturating_sub(prefix_w + msg_w + 2).max(4);
     let title_clipped = clip(title, max_title_w);
 
@@ -1178,7 +1200,7 @@ pub(super) fn session_row_line(
             Style::default().bg(row_bg),
         ));
         spans.push(Span::styled(
-            msg_label,
+            right_label.to_string(),
             Style::default().fg(theme.muted).bg(row_bg),
         ));
         let final_used = used_w + remaining + msg_w;
@@ -1208,12 +1230,23 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
         .min(area.height.saturating_sub(4).max(1));
     let modal_rect = centered(area, p_width, p_height);
     app.modal_rect = modal_rect;
+    let agent_mode = app.agent.mode.is_agent();
+    let picker_title = if agent_mode {
+        " Agent Sessions "
+    } else {
+        " Recent Conversations "
+    };
+    let picker_hint = if agent_mode {
+        " ↑/↓ · Enter Load · n New · d Delete · Esc "
+    } else {
+        " ↑/↓ · Enter Load · n New · r Rename · e Export · d Delete · Esc "
+    };
     let inner = modal(
         frame,
         modal_rect,
         theme.cyan,
-        " Recent Conversations ".into(),
-        " ↑/↓ · Enter Load · n New · r Rename · e Export · d Delete · Esc ",
+        picker_title.into(),
+        picker_hint,
     )
     .inner(Margin::new(1, 0));
     if inner.width < 20 || inner.height < 4 {
@@ -1227,8 +1260,21 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
     ])
     .split(inner);
 
-    let sessions = app.sessions();
-    let count = sessions.len() + 1;
+    let agent_sessions = if agent_mode {
+        app.agent.sessions.clone()
+    } else {
+        Vec::new()
+    };
+    let sessions = if agent_mode {
+        Vec::new()
+    } else {
+        app.sessions()
+    };
+    let count = if agent_mode {
+        agent_sessions.len() + 1
+    } else {
+        sessions.len() + 1
+    };
     let selected = app.session_picker_selected.min(count.saturating_sub(1));
     enum PickerRow {
         New,
@@ -1236,14 +1282,20 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
         Item(usize),
     }
     let mut rows = vec![PickerRow::New];
-    let mut last_group = None;
-    for (index, item) in sessions.iter().enumerate() {
-        let group = crate::history::recency(&item.updated);
-        if last_group != Some(group) {
-            rows.push(PickerRow::Head(group.label()));
-            last_group = Some(group);
+    if agent_mode {
+        for index in 0..agent_sessions.len() {
+            rows.push(PickerRow::Item(index));
         }
-        rows.push(PickerRow::Item(index));
+    } else {
+        let mut last_group = None;
+        for (index, item) in sessions.iter().enumerate() {
+            let group = crate::history::recency(&item.updated);
+            if last_group != Some(group) {
+                rows.push(PickerRow::Head(group.label()));
+                last_group = Some(group);
+            }
+            rows.push(PickerRow::Item(index));
+        }
     }
     let selected_vis = rows
         .iter()
@@ -1295,7 +1347,11 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
                     theme.surface
                 };
                 let marker = if is_selected { "❯ " } else { "  " };
-                let label = "+ New conversation";
+                let label = if agent_mode {
+                    "+ New agent session"
+                } else {
+                    "+ New conversation"
+                };
                 let used = 1 + display_width(marker) + display_width(label);
                 let trail = (list_col.width as usize).saturating_sub(used);
                 list_lines.push(Line::from(vec![
@@ -1327,15 +1383,42 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
             }
             PickerRow::Item(index) => {
                 let i = index + 1;
-                let item = &sessions[index];
-                list_lines.push(session_row_line(
-                    list_col.width as usize,
-                    &item.title,
-                    item.count,
-                    item.id == app.conv.id,
-                    i == selected,
-                    theme,
-                ));
+                if agent_mode {
+                    let s = &agent_sessions[index];
+                    let right = if s.tokens_in > 0 || s.tokens_out > 0 {
+                        format!(
+                            "{} tok",
+                            crate::app::format_tokens(s.tokens_in + s.tokens_out)
+                        )
+                    } else {
+                        s.id.chars().take(8).collect()
+                    };
+                    list_lines.push(session_row_line_with_badge(
+                        list_col.width as usize,
+                        if s.title.trim().is_empty() {
+                            &s.id
+                        } else {
+                            &s.title
+                        },
+                        &right,
+                        app.agent.session_id.as_deref() == Some(s.id.as_str()),
+                        i == selected,
+                        Some(("[agent] ", theme.green)),
+                        theme,
+                    ));
+                } else {
+                    let item = &sessions[index];
+                    let right = format!("{} msg", item.count);
+                    list_lines.push(session_row_line_with_badge(
+                        list_col.width as usize,
+                        &item.title,
+                        &right,
+                        item.id == app.conv.id,
+                        i == selected,
+                        Some(("[chat] ", theme.muted)),
+                        theme,
+                    ));
+                }
                 app.list_hits.push(crate::app::ClickHit {
                     row: list_col.y + vis as u16,
                     x: list_col.x,
@@ -1460,6 +1543,54 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
             }
             preview_lines.push(Line::from(""));
         }
+    } else if agent_mode && selected == 0 {
+        preview_lines.push(Line::from(Span::styled(
+            "New agent session",
+            Style::default()
+                .fg(theme.green)
+                .add_modifier(Modifier::BOLD),
+        )));
+        preview_lines.push(Line::from(""));
+        for row in text::wrap_words(
+            "Start a fresh isolated OpenCode session in the current workspace.",
+            preview_area.width.max(8) as usize,
+        ) {
+            preview_lines.push(Line::from(Span::styled(row, Style::default().fg(theme.fg))));
+        }
+    } else if agent_mode {
+        if let Some(s) = selected
+            .checked_sub(1)
+            .and_then(|idx| agent_sessions.get(idx))
+        {
+            preview_lines.push(Line::from(Span::styled(
+                clip(
+                    if s.title.trim().is_empty() {
+                        &s.id
+                    } else {
+                        &s.title
+                    },
+                    preview_area.width as usize,
+                ),
+                Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+            )));
+            preview_lines.push(Line::from(vec![
+                Span::styled(s.id.clone(), Style::default().fg(theme.cyan)),
+                Span::styled("  ·  ", Style::default().fg(theme.line)),
+                Span::styled(format!("${:.4}", s.cost), Style::default().fg(theme.muted)),
+            ]));
+            if !s.directory.is_empty() {
+                let max_ws = (preview_area.width as usize).saturating_sub(11);
+                preview_lines.push(Line::from(vec![
+                    Span::styled("Workspace  ", Style::default().fg(theme.muted)),
+                    Span::styled(clip(&s.directory, max_ws), Style::default().fg(theme.fg)),
+                ]));
+            }
+        } else {
+            preview_lines.push(Line::from(Span::styled(
+                "Select an Agent session to resume.",
+                Style::default().fg(theme.muted),
+            )));
+        }
     } else if app.session_picker_selected == 0 {
         preview_lines.push(Line::from(Span::styled(
             "New conversation",
@@ -1511,11 +1642,19 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
     }
 
     if let Some(ref confirm_id) = app.session_delete_confirm {
-        let title = sessions
-            .iter()
-            .find(|item| &item.id == confirm_id)
-            .map(|item| item.title.as_str())
-            .unwrap_or("conversation");
+        let title = if agent_mode {
+            agent_sessions
+                .iter()
+                .find(|item| &item.id == confirm_id)
+                .map(|item| item.title.as_str())
+                .unwrap_or("agent session")
+        } else {
+            sessions
+                .iter()
+                .find(|item| &item.id == confirm_id)
+                .map(|item| item.title.as_str())
+                .unwrap_or("conversation")
+        };
         let box_w = inner.width.clamp(32, 68);
         let rect = Rect::new(
             modal_rect.x + (modal_rect.width.saturating_sub(box_w)) / 2,

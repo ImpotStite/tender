@@ -216,9 +216,23 @@ impl App {
                     self.expanded_code.insert(pair);
                 }
             }
-            crate::app::FoldKey::Reasoning(_)
-            | crate::app::FoldKey::Tool(_, _)
-            | crate::app::FoldKey::Diff(_, _) => return false,
+            crate::app::FoldKey::Tool(msg, idx) => {
+                let pair = (msg, idx);
+                if !self.expanded_tools.remove(&pair) {
+                    self.expanded_tools.insert(pair);
+                }
+            }
+            crate::app::FoldKey::Diff(msg, idx) => {
+                let pair = (msg, idx);
+                if !self.expanded_diffs.remove(&pair) {
+                    self.expanded_diffs.insert(pair);
+                }
+            }
+            crate::app::FoldKey::Reasoning(msg) => {
+                if !self.expanded_reasoning.remove(&msg) {
+                    self.expanded_reasoning.insert(msg);
+                }
+            }
         }
         self.cache_width = 0;
         true
@@ -470,6 +484,19 @@ impl App {
     }
 
     fn confirm_session(&mut self) {
+        if self.agent.mode.is_agent() {
+            if self.session_picker_selected == 0 {
+                self.new_agent_session();
+            } else {
+                let idx = self.session_picker_selected - 1;
+                if let Some(session) = self.agent.sessions.get(idx) {
+                    self.open_agent_session(session.id.clone());
+                }
+            }
+            self.session_picker_open = false;
+            self.session_picker_preview = None;
+            return;
+        }
         if self.session_picker_selected == 0 {
             self.execute_palette_action(PaletteAction::NewConversation);
         } else {
@@ -872,6 +899,15 @@ impl App {
             return;
         }
 
+        if !self.agent.pending_permissions.is_empty() {
+            self.handle_permission_key(key);
+            return;
+        }
+        if self.agent.active_question.is_some() {
+            self.handle_question_key(key, ctrl);
+            return;
+        }
+
         if self.setup_open {
             self.on_setup_key(key);
             return;
@@ -917,19 +953,26 @@ impl App {
         }
 
         if self.session_picker_open {
-            if let Some(title) = self.session_rename.as_mut() {
-                match key.code {
-                    KeyCode::Esc => self.session_rename = None,
-                    KeyCode::Enter => self.apply_session_rename(),
-                    KeyCode::Backspace => {
-                        title.pop();
+            if !self.agent.mode.is_agent() {
+                if let Some(title) = self.session_rename.as_mut() {
+                    match key.code {
+                        KeyCode::Esc => self.session_rename = None,
+                        KeyCode::Enter => self.apply_session_rename(),
+                        KeyCode::Backspace => {
+                            title.pop();
+                        }
+                        KeyCode::Char(ch) if !ctrl => title.push(ch),
+                        _ => {}
                     }
-                    KeyCode::Char(ch) if !ctrl => title.push(ch),
-                    _ => {}
+                    return;
                 }
-                return;
             }
-            let items = self.sessions();
+            let agent_mode = self.agent.mode.is_agent();
+            let items = if agent_mode {
+                Vec::new()
+            } else {
+                self.sessions()
+            };
             if let Some(ref confirm_id) = self.session_delete_confirm.clone() {
                 match key.code {
                     KeyCode::Enter
@@ -939,7 +982,14 @@ impl App {
                     | KeyCode::Char('D')
                     | KeyCode::Delete => {
                         self.session_delete_confirm = None;
-                        if let Some(item) = items.iter().find(|item| &item.id == confirm_id) {
+                        if agent_mode {
+                            self.delete_agent_session(confirm_id.clone());
+                            let new_count = self.agent.sessions.len() + 1;
+                            if self.session_picker_selected >= new_count {
+                                self.session_picker_selected = new_count.saturating_sub(1);
+                            }
+                        } else if let Some(item) = items.iter().find(|item| &item.id == confirm_id)
+                        {
                             if self.delete_session(item) {
                                 self.push(Message::note(format!(
                                     "Session deleted: {}.",
@@ -959,7 +1009,11 @@ impl App {
                 }
                 return;
             }
-            let count = items.len() + 1;
+            let count = if agent_mode {
+                self.agent.sessions.len() + 1
+            } else {
+                items.len() + 1
+            };
             match key.code {
                 KeyCode::Esc | KeyCode::Right => {
                     self.session_picker_open = false;
@@ -970,13 +1024,17 @@ impl App {
                 KeyCode::Up => {
                     if self.session_picker_selected > 0 {
                         self.session_picker_selected -= 1;
-                        self.update_session_preview();
+                        if !agent_mode {
+                            self.update_session_preview();
+                        }
                     }
                 }
                 KeyCode::Down => {
                     if self.session_picker_selected + 1 < count {
                         self.session_picker_selected += 1;
-                        self.update_session_preview();
+                        if !agent_mode {
+                            self.update_session_preview();
+                        }
                     }
                 }
                 KeyCode::Enter => self.confirm_session(),
@@ -984,7 +1042,7 @@ impl App {
                     self.session_picker_selected = 0;
                     self.confirm_session();
                 }
-                KeyCode::Char('r') | KeyCode::Char('R') => {
+                KeyCode::Char('r') | KeyCode::Char('R') if !agent_mode => {
                     if self.session_picker_selected == 0 {
                         return;
                     }
@@ -992,14 +1050,18 @@ impl App {
                         self.session_rename = Some(item.title.clone());
                     }
                 }
-                KeyCode::Char('e') | KeyCode::Char('E') => {
+                KeyCode::Char('e') | KeyCode::Char('E') if !agent_mode => {
                     self.export_selected_session();
                 }
                 KeyCode::Char('d') | KeyCode::Delete => {
                     if self.session_picker_selected == 0 {
                         return;
                     }
-                    if let Some(item) = items.get(self.session_picker_selected - 1) {
+                    if agent_mode {
+                        if let Some(s) = self.agent.sessions.get(self.session_picker_selected - 1) {
+                            self.session_delete_confirm = Some(s.id.clone());
+                        }
+                    } else if let Some(item) = items.get(self.session_picker_selected - 1) {
                         self.session_delete_confirm = Some(item.id.clone());
                     }
                 }
@@ -1645,5 +1707,64 @@ impl App {
         *cursor = text.chars().count();
         *value = text;
         self.setup_error.clear();
+    }
+
+    fn handle_permission_key(&mut self, key: KeyEvent) {
+        use crate::harness::types::PermissionDecision;
+        match key.code {
+            KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
+                self.reply_agent_permission(PermissionDecision::Once);
+            }
+            KeyCode::Char('a' | 'A') => {
+                self.reply_agent_permission(PermissionDecision::Always);
+            }
+            KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                self.reply_agent_permission(PermissionDecision::Reject);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_question_key(&mut self, key: KeyEvent, ctrl: bool) {
+        let (opt_count, allow_custom) = {
+            let Some(ref req) = self.agent.active_question else {
+                return;
+            };
+            let q = req.questions.get(self.agent.question_state.question_index);
+            (
+                q.map(|q| q.options.len()).unwrap_or(0),
+                q.is_some_and(|q| q.custom),
+            )
+        };
+        match key.code {
+            KeyCode::Esc => self.reject_agent_question(),
+            KeyCode::Tab if allow_custom && opt_count > 0 => {
+                self.agent.question_state.custom_mode = !self.agent.question_state.custom_mode;
+            }
+            KeyCode::Up if !self.agent.question_state.custom_mode && opt_count > 0 => {
+                let sel = self.agent.question_state.selected_option;
+                self.agent.question_state.selected_option =
+                    if sel == 0 { opt_count - 1 } else { sel - 1 };
+            }
+            KeyCode::Down if !self.agent.question_state.custom_mode && opt_count > 0 => {
+                self.agent.question_state.selected_option =
+                    (self.agent.question_state.selected_option + 1) % opt_count;
+            }
+            KeyCode::Backspace
+                if (self.agent.question_state.custom_mode || opt_count == 0) && allow_custom =>
+            {
+                self.agent.question_state.custom_input.pop();
+            }
+            KeyCode::Char(ch)
+                if !ctrl
+                    && !ch.is_control()
+                    && (self.agent.question_state.custom_mode || opt_count == 0)
+                    && allow_custom =>
+            {
+                self.agent.question_state.custom_input.push(ch);
+            }
+            KeyCode::Enter => self.submit_agent_question_answer(),
+            _ => {}
+        }
     }
 }

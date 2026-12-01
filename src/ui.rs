@@ -51,6 +51,15 @@ struct Rendered {
     code_blocks: CodeBlocks,
     links: LinkHits,
     queue: Vec<(usize, usize, usize)>,
+    folds: Vec<(usize, FoldKey)>,
+}
+
+fn has_transcript_content(app: &App) -> bool {
+    !app.messages.is_empty()
+        || (app.agent.mode.is_agent()
+            && (!app.agent.tools.is_empty()
+                || !app.agent.subagents.is_empty()
+                || !app.agent.diffs.is_empty()))
 }
 
 pub(crate) fn sync_cache(app: &mut App, width: usize) {
@@ -82,11 +91,17 @@ pub(crate) fn search_match_lines(app: &App, query: &str) -> Vec<usize> {
     matches
 }
 
-const HELP_KEYS: [(&str, &str); 18] = [
+const HELP_KEYS: [(&str, &str); 21] = [
     (
         "enter",
         "send a message or queue it while a response is streaming",
     ),
+    (
+        "/agent",
+        "enter Agent mode (/build or /plan; /chat returns)",
+    ),
+    ("/permissions", "set Agent policy (strict | ask | auto)"),
+    ("y / a / n", "approve once, always, or deny tool permission"),
     (
         "left arrow",
         "open recent conversations (when the input is empty)",
@@ -137,7 +152,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let mut input_rows = input.lines.len().clamp(1, max_input_rows);
     input_rows = input_rows.min(extra + 1).max(1);
     let avail = extra.saturating_sub(input_rows - 1);
-    let command_list = app.messages.is_empty() && !suggestions.is_empty();
+    let command_list = !has_transcript_content(app) && !suggestions.is_empty();
     let mut sug_n = if app.help || command_list {
         0
     } else {
@@ -208,6 +223,25 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     if app.setup_open {
         draw_setup(frame, area, app);
+    }
+    if let Some(ref req) = app.agent.active_question {
+        app.modal_rect = crate::ui::agent_overlays::draw_question_modal(
+            frame,
+            area,
+            req,
+            &app.agent.question_state,
+            &theme,
+        );
+    }
+    if let Some(req) = app.agent.pending_permissions.front() {
+        app.modal_rect = crate::ui::agent_overlays::draw_permission_modal(
+            frame,
+            area,
+            req,
+            0,
+            app.agent.pending_permissions.len(),
+            &theme,
+        );
     }
     cache_screen(frame, app);
     cache_url_hits(app);
@@ -443,24 +477,51 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &mut App) {
 fn draw_header_brand(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = app.theme();
     let width = area.width as usize;
-    let dot_color = if app.streaming {
-        theme.yellow
+    let is_agent = app.agent.mode.is_agent();
+    let (dot_color, status) = if is_agent {
+        match &app.agent.status {
+            crate::harness::types::HarnessStatus::Starting => (theme.yellow, "agent starting…"),
+            crate::harness::types::HarnessStatus::Ready { .. } => (theme.green, "agent ready"),
+            crate::harness::types::HarnessStatus::Busy => (theme.yellow, "agent running…"),
+            crate::harness::types::HarnessStatus::Compacting => (theme.yellow, "agent compacting…"),
+            crate::harness::types::HarnessStatus::Error(_) => (theme.red, "harness error"),
+            crate::harness::types::HarnessStatus::Stopped => (theme.muted, "agent stopped"),
+        }
+    } else if app.streaming {
+        (theme.yellow, "generating…")
     } else if app.booting {
-        theme.muted
+        (theme.muted, "connecting…")
     } else {
-        theme.green
+        (theme.green, "ready")
     };
-    let status = if app.streaming {
-        "generating…"
-    } else if app.booting {
-        "connecting…"
+    let (badge_text, badge_fg) = if width >= 56 {
+        (
+            format!(" [{}] ", app.agent.mode.badge()),
+            match app.agent.mode {
+                crate::harness::types::AgentMode::Chat => theme.muted,
+                crate::harness::types::AgentMode::Build => theme.green,
+                crate::harness::types::AgentMode::Plan => theme.yellow,
+            },
+        )
     } else {
-        "ready"
+        let short = match app.agent.mode {
+            crate::harness::types::AgentMode::Chat => "[CHAT]",
+            crate::harness::types::AgentMode::Build => "[BUILD]",
+            crate::harness::types::AgentMode::Plan => "[PLAN]",
+        };
+        (
+            format!(" {short} "),
+            match app.agent.mode {
+                crate::harness::types::AgentMode::Chat => theme.muted,
+                crate::harness::types::AgentMode::Build => theme.green,
+                crate::harness::types::AgentMode::Plan => theme.yellow,
+            },
+        )
     };
-    let model = if app.booting {
+    let model = if app.booting && !is_agent {
         "…".to_string()
     } else {
-        clip(&app.model, (width / 2).max(8))
+        clip(&app.model, (width / 3).max(8))
     };
     let effort = format!(" {} ", app.effort);
     let right_w = display_width(&effort) + 2;
@@ -489,9 +550,21 @@ fn draw_header_brand(frame: &mut Frame, area: Rect, app: &mut App) {
         &mut spans,
         &mut x,
         area.y,
-        " Tender ".to_string(),
+        " Tender".to_string(),
         Style::default()
             .fg(theme.fg)
+            .bg(theme.surface)
+            .add_modifier(Modifier::BOLD),
+        None,
+    );
+    add_chrome_span(
+        app,
+        &mut spans,
+        &mut x,
+        area.y,
+        badge_text,
+        Style::default()
+            .fg(badge_fg)
             .bg(theme.surface)
             .add_modifier(Modifier::BOLD),
         None,
@@ -566,22 +639,8 @@ fn draw_header_meta(frame: &mut Frame, area: Rect, app: &mut App) {
         );
         return;
     }
-    let last_tokens = app
-        .messages
-        .iter()
-        .rev()
-        .find_map(|message| message.tokens_in)
-        .unwrap_or(0);
-    let limit = crate::app::model_context_limit(&app.model);
-    let pct = ((last_tokens as f32 / limit as f32) * 100.0).clamp(0.0, 100.0) as u32;
     let bar_w = 18usize.min(width / 5).max(6);
-    let (bar_fg, bar_bg, bar_color) = meter_parts(pct, bar_w, theme);
     let theme_name = app.theme_id.display_name();
-    let left_tail = format!(
-        "  {pct:>3}%  {} / {}",
-        crate::app::format_tokens(last_tokens),
-        crate::app::format_tokens(limit)
-    );
     let right = format!(" {theme_name} ");
     let right_w = display_width(&right);
     let right_pad = 2usize;
@@ -594,21 +653,62 @@ fn draw_header_meta(frame: &mut Frame, area: Rect, app: &mut App) {
         .unwrap_or_else(|| app.workspace.to_string_lossy().into_owned());
     let ws_badge = format!(" {}/ ", clip(&ws_name, 22));
     let ws_w = display_width(&ws_badge);
-    let left_used = display_width("  context ") + bar_w + display_width(&left_tail);
+    let mut spans = if app.agent.mode.is_agent() {
+        let mut gauge = app.agent.gauge;
+        if gauge.window_tokens == 0 {
+            gauge.window_tokens = crate::app::model_context_limit(&app.model);
+        }
+        let pct = gauge.percent();
+        let (bar_fg, bar_bg, bar_color) = meter_parts(pct, bar_w, theme);
+        let mut line = crate::ui::agent::render_context_gauge(gauge, app.agent.compacting, &theme);
+        for span in &mut line.spans {
+            span.style = span.style.bg(theme.surface);
+        }
+        let mut s = vec![
+            Span::styled(
+                "  context ",
+                Style::default().fg(theme.muted).bg(theme.surface),
+            ),
+            Span::styled(bar_fg, Style::default().fg(bar_color).bg(theme.surface)),
+            Span::styled(bar_bg, Style::default().fg(theme.line).bg(theme.surface)),
+            Span::styled("  ", Style::default().bg(theme.surface)),
+        ];
+        s.extend(line.spans);
+        s
+    } else {
+        let last_tokens = app
+            .messages
+            .iter()
+            .rev()
+            .find_map(|message| message.tokens_in)
+            .unwrap_or(0);
+        let limit = crate::app::model_context_limit(&app.model);
+        let pct = ((last_tokens as f32 / limit as f32) * 100.0).clamp(0.0, 100.0) as u32;
+        let (bar_fg, bar_bg, bar_color) = meter_parts(pct, bar_w, theme);
+        let left_tail = format!(
+            "  {pct:>3}%  {} / {}",
+            crate::app::format_tokens(last_tokens),
+            crate::app::format_tokens(limit)
+        );
+        vec![
+            Span::styled(
+                "  context ",
+                Style::default().fg(theme.muted).bg(theme.surface),
+            ),
+            Span::styled(bar_fg, Style::default().fg(bar_color).bg(theme.surface)),
+            Span::styled(bar_bg, Style::default().fg(theme.line).bg(theme.surface)),
+            Span::styled(
+                left_tail,
+                Style::default().fg(theme.muted).bg(theme.surface),
+            ),
+        ]
+    };
+    let left_used: usize = spans
+        .iter()
+        .map(|s| display_width(s.content.as_ref()))
+        .sum();
     let show_ws = width >= left_used + ws_w + 1 + right_w + right_pad + 2;
     let used = left_used + right_w + right_pad + if show_ws { ws_w + 1 } else { 0 };
-    let mut spans = vec![
-        Span::styled(
-            "  context ",
-            Style::default().fg(theme.muted).bg(theme.surface),
-        ),
-        Span::styled(bar_fg, Style::default().fg(bar_color).bg(theme.surface)),
-        Span::styled(bar_bg, Style::default().fg(theme.line).bg(theme.surface)),
-        Span::styled(
-            left_tail,
-            Style::default().fg(theme.muted).bg(theme.surface),
-        ),
-    ];
     let gap = width.saturating_sub(used);
     spans.push(Span::styled(
         " ".repeat(gap),
@@ -655,7 +755,7 @@ fn draw_header_meta(frame: &mut Frame, area: Rect, app: &mut App) {
 fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = app.theme();
     fill(frame, area, theme.bg);
-    if app.messages.is_empty() {
+    if !has_transcript_content(app) {
         app.code_hits.clear();
         app.url_hits.clear();
         app.scroll_bar = Rect::default();
@@ -686,6 +786,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
         code_blocks: pending_blocks,
         links: pending_links,
         queue: pending_queue,
+        folds: pending_folds,
     } = pending_lines(app, text_width);
     let static_len = app.cache_lines.len();
     let total = static_len + dynamic.len();
@@ -782,11 +883,16 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
 
     app.fold_hits.clear();
     app.fold_keys.clear();
-    for (line_idx, key) in &app.cache_folds {
-        if *line_idx >= app.scroll && *line_idx < visible_end {
+    let all_folds = app.cache_folds.iter().copied().chain(
+        pending_folds
+            .iter()
+            .map(|&(line_idx, key)| (static_len + line_idx, key)),
+    );
+    for (line_idx, key) in all_folds {
+        if line_idx >= app.scroll && line_idx < visible_end {
             let vis = line_idx - app.scroll;
             let index = app.fold_keys.len();
-            app.fold_keys.push(*key);
+            app.fold_keys.push(key);
             app.fold_hits.push(crate::app::ClickHit {
                 row: content_area.y + vis as u16,
                 x: content_area.x,
@@ -965,6 +1071,33 @@ fn pending_lines(app: &App, width: usize) -> Rendered {
         push_message(&mut out, message, width, app.show_reasoning, animate, &[]);
         if message.kind == Kind::Queued {
             out.queue.push((start, out.lines.len(), msg_index));
+        }
+    }
+    if app.agent.mode.is_agent() {
+        let theme = app.theme();
+        if !app.agent.subagents.is_empty() {
+            out.lines.extend(crate::ui::agent::render_subagents(
+                &app.agent.subagents,
+                width,
+                &theme,
+            ));
+            out.lines.push(Line::from(""));
+        }
+        for (idx, tool) in app.agent.tools.iter().enumerate() {
+            let line_idx = out.lines.len();
+            out.folds.push((line_idx, FoldKey::Tool(0, idx)));
+            let expanded = app.expanded_tools.contains(&(0, idx));
+            out.lines.extend(crate::ui::agent::render_tool_card(
+                tool, expanded, width, &theme,
+            ));
+        }
+        for (idx, diff) in app.agent.diffs.iter().enumerate() {
+            let line_idx = out.lines.len();
+            out.folds.push((line_idx, FoldKey::Diff(0, idx)));
+            let expanded = app.expanded_diffs.contains(&(0, idx));
+            out.lines.extend(crate::ui::agent::render_diff_block(
+                diff, expanded, width, &theme,
+            ));
         }
     }
     out
@@ -2258,5 +2391,134 @@ Check: $5437 \times 1 + 453 \times (-12) = 5437 - 5436 = 1$ ✓
             empty_footer.contains("no matches"),
             "expected 'no matches' in footer, got {empty_footer:?}"
         );
+    }
+
+    #[test]
+    fn agent_mode_widgets_and_modals_draw_cleanly_across_terminal_sizes() {
+        use crate::harness::types::{
+            AgentMode, AgentSessionSummary, ContextGauge, FileDiff, HarnessStatus,
+            PermissionRequest, QuestionItem, QuestionOption, QuestionRequest, SubagentItem,
+            ToolCallItem, ToolCallStatus,
+        };
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = App::demo().expect("demo");
+        app.agent.mode = AgentMode::Build;
+        app.agent.status = HarnessStatus::Ready {
+            version: "1.19.5".into(),
+        };
+        app.agent.session_id = Some("ses_agent_1".into());
+        app.agent.sessions.push(AgentSessionSummary {
+            id: "ses_agent_1".into(),
+            title: "Agent Refactor".into(),
+            directory: ".".into(),
+            parent_id: None,
+            created_ms: 1,
+            updated_ms: 2,
+            cost: 0.01,
+            tokens_in: 12_000,
+            tokens_out: 800,
+            tokens_cached: 0,
+        });
+        app.agent.gauge = ContextGauge {
+            used_tokens: 42_000,
+            window_tokens: 262_144,
+        };
+        app.seed_turn(
+            "Inspect workspace",
+            "Found modular Rust files.",
+            "reasoning",
+        );
+        app.agent.subagents.push(SubagentItem {
+            id: "sub_1".into(),
+            agent: "explore".into(),
+            description: "Scanning src/".into(),
+            status: ToolCallStatus::Running,
+        });
+        app.agent.tools.push(ToolCallItem {
+            id: "call_1".into(),
+            message_id: "msg_1".into(),
+            tool: "edit".into(),
+            title: Some("src/lib.rs".into()),
+            status: ToolCallStatus::Completed,
+            input_summary: "src/lib.rs".into(),
+            input_detail: "{}".into(),
+            output: Some("updated".into()),
+            diff: Some("@@ -1 +1 @@\n-old\n+new".into()),
+            error: None,
+            started_ms: Some(1),
+            ended_ms: Some(2),
+        });
+        app.agent.diffs.push(FileDiff {
+            file: "src/lib.rs".into(),
+            patch: "@@ -1 +1 @@\n-old\n+new".into(),
+            additions: 1,
+            deletions: 1,
+            status: Some("modified".into()),
+        });
+
+        let mut term = Terminal::new(TestBackend::new(104, 36)).expect("terminal");
+        term.draw(|frame| draw(frame, &mut app)).expect("draw");
+        let full: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(full.contains("AGENT · BUILD"));
+        assert!(full.contains("@explore"));
+        assert!(full.contains("src/lib.rs"));
+        assert!(!app.fold_hits.is_empty());
+
+        app.agent.active_question = Some(QuestionRequest {
+            id: "que_1".into(),
+            session_id: "ses_agent_1".into(),
+            questions: vec![QuestionItem {
+                header: "Choice".into(),
+                question: "Continue?".into(),
+                options: vec![QuestionOption {
+                    label: "Yes".into(),
+                    description: "Proceed".into(),
+                }],
+                multiple: false,
+                custom: true,
+            }],
+            call_id: None,
+        });
+        app.agent.pending_permissions.push_back(PermissionRequest {
+            id: "per_1".into(),
+            session_id: "ses_agent_1".into(),
+            permission: "bash".into(),
+            patterns: vec!["cargo test".into()],
+            always: vec![],
+            filepath: None,
+            command: Some("cargo test".into()),
+            diff: None,
+            call_id: None,
+        });
+
+        for (w, h) in [(24, 8), (40, 14), (70, 20), (104, 36)] {
+            let mut t = Terminal::new(TestBackend::new(w, h)).expect("terminal");
+            t.draw(|frame| draw(frame, &mut app)).expect("draw");
+        }
+
+        // Session picker in Agent mode renders [agent] rows safely.
+        app.agent.active_question = None;
+        app.agent.pending_permissions.clear();
+        app.session_picker_open = true;
+        app.session_picker_selected = 1;
+        let mut t_pick = Terminal::new(TestBackend::new(104, 36)).expect("terminal");
+        t_pick.draw(|frame| draw(frame, &mut app)).expect("draw");
+        let picker_txt: String = t_pick
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(picker_txt.contains("Agent Sessions"));
+        assert!(picker_txt.contains("[agent]"));
     }
 }

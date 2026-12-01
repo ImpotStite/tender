@@ -9,6 +9,10 @@ impl App {
         if self.streaming {
             return;
         }
+        if self.agent.mode.is_agent() {
+            self.send_agent_prompt(text);
+            return;
+        }
         if self.history.last().map(String::as_str) != Some(text.as_str()) {
             self.history.push(text.clone());
         }
@@ -467,6 +471,12 @@ impl App {
     }
 
     pub fn stop(&mut self) {
+        if self.agent.mode.is_agent() {
+            if self.streaming {
+                self.abort_agent();
+            }
+            return;
+        }
         if !self.streaming {
             return;
         }
@@ -486,6 +496,7 @@ impl App {
 
     pub fn quit(&mut self) {
         self.stop();
+        self.shutdown_agent();
         self.should_quit = true;
     }
 

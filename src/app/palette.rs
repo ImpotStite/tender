@@ -99,6 +99,32 @@ impl App {
         });
 
         items.push(PaletteItem {
+            label: "Agent mode: Build (/build)".to_string(),
+            description: "Run autonomous OpenCode Build agent in workspace".to_string(),
+            action: PaletteAction::EnterAgentBuild,
+        });
+        items.push(PaletteItem {
+            label: "Agent mode: Plan (/plan)".to_string(),
+            description: "Run read-only OpenCode Plan agent".to_string(),
+            action: PaletteAction::EnterAgentPlan,
+        });
+        items.push(PaletteItem {
+            label: "Direct Chat mode (/chat)".to_string(),
+            description: "Return to fast standalone FortyTwo chat".to_string(),
+            action: PaletteAction::EnterChatMode,
+        });
+        items.push(PaletteItem {
+            label: "Harness status (/harness)".to_string(),
+            description: "Check OpenCode status, policy, and active session".to_string(),
+            action: PaletteAction::ShowHarnessStatus,
+        });
+        items.push(PaletteItem {
+            label: "Handoff Agent session (/handoff)".to_string(),
+            description: "Summarize current context into a fresh Agent session".to_string(),
+            action: PaletteAction::HandoffSession,
+        });
+
+        items.push(PaletteItem {
             label: "Keyboard shortcuts".to_string(),
             description: "View available commands and keyboard shortcuts".to_string(),
             action: PaletteAction::OpenHelp,
@@ -256,6 +282,11 @@ impl App {
             PaletteAction::UndoLastTurn => self.command("/undo"),
             PaletteAction::RegenerateLast => self.regenerate(),
             PaletteAction::OpenHelp => self.open_help(),
+            PaletteAction::EnterAgentBuild => self.command("/build"),
+            PaletteAction::EnterAgentPlan => self.command("/plan"),
+            PaletteAction::EnterChatMode => self.command("/chat"),
+            PaletteAction::ShowHarnessStatus => self.command("/harness status"),
+            PaletteAction::HandoffSession => self.command("/handoff"),
             PaletteAction::Quit => self.quit(),
         }
     }

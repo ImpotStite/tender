@@ -19,6 +19,7 @@ use crate::runtime;
 use crate::text::{one_line, ThinkFilter};
 use crate::theme::ThemeId;
 
+mod agent;
 mod commands;
 mod input;
 mod palette;
@@ -27,8 +28,18 @@ mod stream;
 const TOAST_TTL: Duration = Duration::from_secs(3);
 const TOAST_MAX: usize = 4;
 
-pub const COMMANDS: [(&str, &str); 22] = [
+pub const COMMANDS: [(&str, &str); 29] = [
     ("/help", "show help and available commands"),
+    ("/agent", "enter Agent mode (build or plan)"),
+    ("/chat", "return to direct Chat mode"),
+    ("/build", "switch Agent mode to Build"),
+    ("/plan", "switch Agent mode to read-only Plan"),
+    (
+        "/permissions",
+        "set Agent permission policy (strict|ask|auto)",
+    ),
+    ("/harness", "show harness status, logs, or restart"),
+    ("/handoff", "summarize session into a fresh Agent session"),
     ("/sessions", "open the session manager (Left or Ctrl+O)"),
     (
         "/workspace",
@@ -89,6 +100,11 @@ pub enum PaletteAction {
     UndoLastTurn,
     RegenerateLast,
     OpenHelp,
+    EnterAgentBuild,
+    EnterAgentPlan,
+    EnterChatMode,
+    ShowHarnessStatus,
+    HandoffSession,
     Quit,
 }
 
@@ -599,8 +615,11 @@ pub struct App {
     pub(crate) jump_bottom: Rect,
     /// Outer rectangle of the topmost dismissible panel drawn last frame (empty when none).
     pub(crate) modal_rect: Rect,
-    #[allow(dead_code)]
     pub agent: crate::harness::types::AgentState,
+    pub(crate) agent_rt: Option<agent::AgentRuntime>,
+    pub(crate) expanded_tools: HashSet<(usize, usize)>,
+    pub(crate) expanded_diffs: HashSet<(usize, usize)>,
+    pub(crate) expanded_reasoning: HashSet<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -819,7 +838,14 @@ impl App {
             dragging_scroll: false,
             jump_bottom: Rect::default(),
             modal_rect: Rect::default(),
-            agent: crate::harness::types::AgentState::default(),
+            agent: crate::harness::types::AgentState {
+                policy: agent::parse_permission_policy(&settings),
+                ..crate::harness::types::AgentState::default()
+            },
+            agent_rt: None,
+            expanded_tools: HashSet::new(),
+            expanded_diffs: HashSet::new(),
+            expanded_reasoning: HashSet::new(),
         };
         if api::api_key_from_settings(&settings).is_some() {
             app.spawn_models(false);
@@ -1031,6 +1057,17 @@ impl App {
         self.invalidate_sessions();
         self.session_picker_open = true;
         self.session_rename = None;
+        if self.agent.mode.is_agent() {
+            self.refresh_agent_sessions();
+            self.session_picker_selected = self
+                .agent
+                .session_id
+                .as_deref()
+                .and_then(|active| self.agent.sessions.iter().position(|s| s.id == active))
+                .map_or(0, |i| i + 1);
+            self.session_picker_preview = None;
+            return;
+        }
         self.session_picker_selected = self
             .sessions()
             .iter()
@@ -1426,7 +1463,12 @@ impl App {
     /// True when a dismissible panel is on screen and `pos` lies outside it.
     pub(super) fn click_outside_modal(&self, pos: (u16, u16)) -> bool {
         let r = self.modal_rect;
-        if self.setup_open || r.width == 0 || r.height == 0 {
+        if self.setup_open
+            || !self.agent.pending_permissions.is_empty()
+            || self.agent.active_question.is_some()
+            || r.width == 0
+            || r.height == 0
+        {
             return false;
         }
         pos.0 < r.x
@@ -1443,6 +1485,8 @@ impl App {
             || self.stats_open
             || self.session_picker_open
             || self.choice_menu.is_some()
+            || !self.agent.pending_permissions.is_empty()
+            || self.agent.active_question.is_some()
     }
 
     pub fn drain(&mut self) -> bool {
@@ -1453,6 +1497,9 @@ impl App {
         }
         while let Some(delta) = self.chat_rx.as_mut().and_then(|rx| rx.try_recv().ok()) {
             self.on_delta(delta);
+            any = true;
+        }
+        if self.drain_agent() {
             any = true;
         }
         any
@@ -1470,6 +1517,7 @@ fn clip_note(text: &str) -> String {
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.shutdown_agent();
         if let Some(job) = self.chat_job.take() {
             job.abort();
         }
