@@ -14,12 +14,15 @@ use crate::harness::types::wire::WireHealth;
 const MAX_LOG_LINES: usize = 500;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 const POLL_INTERVAL: Duration = Duration::from_millis(120);
+const DETECT_TIMEOUT: Duration = Duration::from_secs(8);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct SpawnOptions {
     pub binary_override: Option<PathBuf>,
     pub workspace: PathBuf,
     pub config_root: PathBuf,
+    pub xdg_config_override: Option<PathBuf>,
+    pub ephemeral_run_dir: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -29,13 +32,13 @@ pub struct HarnessProcess {
     child: Option<Child>,
     logs: Arc<Mutex<VecDeque<String>>>,
     log_tasks: Vec<JoinHandle<()>>,
+    ephemeral_run_dir: Option<PathBuf>,
     #[cfg(windows)]
     job: Option<WindowsJob>,
 }
 
-/// Resolves the `opencode` binary path and verifies its `--version`.
-pub fn detect_binary(override_path: Option<&Path>) -> Result<(PathBuf, String), String> {
-    let bin = match override_path {
+fn resolve_binary_path(override_path: Option<&Path>) -> Result<PathBuf, String> {
+    match override_path {
         Some(path) => {
             if !path.is_file() {
                 return Err(format!(
@@ -43,18 +46,76 @@ pub fn detect_binary(override_path: Option<&Path>) -> Result<(PathBuf, String), 
                     path.display()
                 ));
             }
-            path.to_path_buf()
+            Ok(path.to_path_buf())
         }
         None => find_in_path().ok_or_else(|| {
             "OpenCode CLI (`opencode`) was not found on PATH. Install OpenCode or set `opencode_path` in config.json (Chat mode works without it).".to_string()
-        })?,
-    };
+        }),
+    }
+}
 
-    let output = std::process::Command::new(&bin)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|err| format!("Could not execute {}: {err}", bin.display()))?;
+fn temp_probe_dir() -> (PathBuf, bool) {
+    let dir = std::env::temp_dir().join(format!(
+        "tender-oc-probe-{}-{}",
+        std::process::id(),
+        SystemTimeNano::now()
+    ));
+    let created = std::fs::create_dir_all(&dir).is_ok();
+    (dir, created)
+}
+
+struct SystemTimeNano;
+impl SystemTimeNano {
+    fn now() -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    }
+}
+
+fn apply_isolated_env_std(cmd: &mut std::process::Command, xdg_root: &Path) {
+    for var in [
+        "FORTYTWO_API_KEY",
+        "OPENCODE_SERVER_PASSWORD",
+        "OPENCODE_SERVER_USERNAME",
+        "OPENCODE_CONFIG",
+        "OPENCODE_CONFIG_DIR",
+        "OPENCODE_CONFIG_CONTENT",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd.env("OPENCODE_DISABLE_AUTOUPDATE", "true")
+        .env("OPENCODE_PURE", "1")
+        .env("XDG_CONFIG_HOME", xdg_config_dir(xdg_root))
+        .env("XDG_DATA_HOME", xdg_data_dir(xdg_root))
+        .env("XDG_CACHE_HOME", xdg_cache_dir(xdg_root))
+        .env("XDG_STATE_HOME", xdg_state_dir(xdg_root));
+}
+
+fn apply_isolated_env_tokio(cmd: &mut Command, xdg_cfg: &Path, xdg_root: &Path) {
+    for var in [
+        "FORTYTWO_API_KEY",
+        "OPENCODE_SERVER_PASSWORD",
+        "OPENCODE_SERVER_USERNAME",
+        "OPENCODE_CONFIG",
+        "OPENCODE_CONFIG_DIR",
+        "OPENCODE_CONFIG_CONTENT",
+    ] {
+        cmd.env_remove(var);
+    }
+    let no_proxy = merged_no_proxy();
+    cmd.env("OPENCODE_DISABLE_AUTOUPDATE", "true")
+        .env("OPENCODE_PURE", "1")
+        .env("NO_PROXY", &no_proxy)
+        .env("no_proxy", &no_proxy)
+        .env("XDG_CONFIG_HOME", xdg_cfg)
+        .env("XDG_DATA_HOME", xdg_data_dir(xdg_root))
+        .env("XDG_CACHE_HOME", xdg_cache_dir(xdg_root))
+        .env("XDG_STATE_HOME", xdg_state_dir(xdg_root));
+}
+
+fn parse_version_output(bin: &Path, output: std::process::Output) -> Result<String, String> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(format!(
@@ -72,25 +133,137 @@ pub fn detect_binary(override_path: Option<&Path>) -> Result<(PathBuf, String), 
             bin.display()
         ));
     }
+    Ok(version)
+}
+
+/// Resolves the `opencode` binary path and verifies its `--version` using isolated XDG env.
+pub fn detect_binary(override_path: Option<&Path>) -> Result<(PathBuf, String), String> {
+    detect_binary_isolated(override_path, None)
+}
+
+pub fn detect_binary_isolated(
+    override_path: Option<&Path>,
+    xdg_root: Option<&Path>,
+) -> Result<(PathBuf, String), String> {
+    let bin = resolve_binary_path(override_path)?;
+    let (probe_dir, cleanup) = match xdg_root {
+        Some(dir) => (dir.to_path_buf(), false),
+        None => temp_probe_dir(),
+    };
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.arg("--version").stdin(Stdio::null());
+    apply_isolated_env_std(&mut cmd, &probe_dir);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = cmd
+        .output()
+        .map_err(|err| format!("Could not execute {}: {err}", bin.display()));
+    if cleanup {
+        let _ = std::fs::remove_dir_all(&probe_dir);
+    }
+    let version = parse_version_output(&bin, output?)?;
     Ok((bin, version))
+}
+
+pub async fn detect_binary_async(
+    override_path: Option<&Path>,
+    xdg_root: Option<&Path>,
+) -> Result<(PathBuf, String), String> {
+    let bin = resolve_binary_path(override_path)?;
+    let (probe_dir, cleanup) = match xdg_root {
+        Some(dir) => (dir.to_path_buf(), false),
+        None => temp_probe_dir(),
+    };
+    let mut cmd = Command::new(&bin);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    apply_isolated_env_tokio(&mut cmd, &xdg_config_dir(&probe_dir), &probe_dir);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let res = tokio::time::timeout(DETECT_TIMEOUT, cmd.output()).await;
+    if cleanup {
+        let _ = std::fs::remove_dir_all(&probe_dir);
+    }
+    let output = match res {
+        Ok(Ok(out)) => out,
+        Ok(Err(err)) => return Err(format!("Could not execute {}: {err}", bin.display())),
+        Err(_) => return Err(format!("Timed out running {} --version.", bin.display())),
+    };
+    let version = parse_version_output(&bin, output)?;
+    Ok((bin, version))
+}
+
+fn is_executable(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|meta| meta.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 fn find_in_path() -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     let candidates: &[&str] = if cfg!(windows) {
-        &["opencode.exe", "opencode.cmd", "opencode.bat", "opencode"]
+        &["opencode.exe", "opencode.cmd", "opencode.bat"]
     } else {
         &["opencode"]
     };
     for dir in std::env::split_paths(&path_var) {
         for name in candidates {
             let full = dir.join(name);
-            if full.is_file() {
+            if is_executable(&full) {
                 return Some(full);
             }
         }
     }
     None
+}
+
+fn merged_no_proxy() -> String {
+    let existing = std::env::var("NO_PROXY")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("no_proxy")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        });
+    match existing {
+        Some(mut list) => {
+            for host in ["127.0.0.1", "localhost"] {
+                if !list
+                    .split(',')
+                    .any(|item| item.trim().eq_ignore_ascii_case(host))
+                {
+                    if !list.ends_with(',') && !list.is_empty() {
+                        list.push(',');
+                    }
+                    list.push_str(host);
+                }
+            }
+            list
+        }
+        None => "127.0.0.1,localhost".to_string(),
+    }
 }
 
 fn allocate_free_port() -> Result<u16, String> {
@@ -117,22 +290,83 @@ fn spawn_pipe_reader<R: AsyncRead + Unpin + Send + 'static>(
     logs: Arc<Mutex<VecDeque<String>>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut lines = BufReader::new(reader).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if !line.trim().is_empty() {
-                push_log(&logs, line);
+        let mut br = BufReader::new(reader);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match br.read_until(b'\n', &mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buf)
+                        .trim_end_matches(['\r', '\n'])
+                        .to_string();
+                    if !line.trim().is_empty() {
+                        push_log(&logs, line);
+                    }
+                }
             }
         }
     })
 }
 
+async fn drain_log_tasks(tasks: &mut Vec<JoinHandle<()>>) {
+    let handles = std::mem::take(tasks);
+    let _ = tokio::time::timeout(Duration::from_millis(400), async {
+        for handle in handles {
+            let _ = handle.await;
+        }
+    })
+    .await;
+}
+
 impl HarnessProcess {
     pub async fn spawn(options: SpawnOptions) -> Result<Self, String> {
-        let (bin, version) = detect_binary(options.binary_override.as_deref())?;
+        let (bin, version) = detect_binary_async(
+            options.binary_override.as_deref(),
+            Some(&options.config_root),
+        )
+        .await?;
+
+        let mut last_err = String::new();
+        for attempt in 0..3 {
+            match Self::spawn_attempt(&bin, &version, &options).await {
+                Ok(mut proc) => {
+                    proc.ephemeral_run_dir = options.ephemeral_run_dir.clone();
+                    return Ok(proc);
+                }
+                Err(err) => {
+                    let lower = err.to_ascii_lowercase();
+                    let retryable = attempt < 2
+                        && (lower.contains("eaddrinuse")
+                            || lower.contains("address already in use"));
+                    last_err = err;
+                    if retryable {
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(ref run_dir) = options.ephemeral_run_dir {
+            let _ = std::fs::remove_dir_all(run_dir);
+        }
+        Err(last_err)
+    }
+
+    async fn spawn_attempt(
+        bin: &Path,
+        version: &str,
+        options: &SpawnOptions,
+    ) -> Result<Self, String> {
         let port = allocate_free_port()?;
         let base_url = format!("http://127.0.0.1:{port}");
+        let xdg_cfg = options
+            .xdg_config_override
+            .clone()
+            .unwrap_or_else(|| xdg_config_dir(&options.config_root));
 
-        let mut cmd = Command::new(&bin);
+        let mut cmd = Command::new(bin);
         cmd.args([
             "serve",
             "--hostname",
@@ -148,12 +382,19 @@ impl HarnessProcess {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .env("XDG_CONFIG_HOME", xdg_config_dir(&options.config_root))
-        .env("XDG_DATA_HOME", xdg_data_dir(&options.config_root))
-        .env("XDG_CACHE_HOME", xdg_cache_dir(&options.config_root))
-        .env("XDG_STATE_HOME", xdg_state_dir(&options.config_root))
-        .env("OPENCODE_DISABLE_AUTOUPDATE", "true");
+        .kill_on_drop(true);
+        apply_isolated_env_tokio(&mut cmd, &xdg_cfg, &options.config_root);
+
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+        }
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
 
         let mut child = cmd
             .spawn()
@@ -179,10 +420,11 @@ impl HarnessProcess {
 
         let mut proc = Self {
             base_url: base_url.clone(),
-            version,
+            version: version.to_string(),
             child: Some(child),
             logs,
             log_tasks,
+            ephemeral_run_dir: None,
             #[cfg(windows)]
             job,
         };
@@ -190,6 +432,7 @@ impl HarnessProcess {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(2))
+            .no_proxy()
             .build()
             .map_err(|err| format!("Could not create healthcheck client: {err}"))?;
 
@@ -198,6 +441,7 @@ impl HarnessProcess {
         while start.elapsed() < STARTUP_TIMEOUT {
             if let Some(child) = proc.child.as_mut() {
                 if let Ok(Some(status)) = child.try_wait() {
+                    drain_log_tasks(&mut proc.log_tasks).await;
                     let tail = proc.logs().join("\n");
                     return Err(format!(
                         "opencode serve exited early ({status}). Logs:\n{tail}"
@@ -246,12 +490,37 @@ impl HarnessProcess {
             task.abort();
         }
         if let Some(mut child) = self.child.take() {
+            #[cfg(unix)]
+            if let Some(pid) = child
+                .id()
+                .and_then(|p| i32::try_from(p).ok())
+                .filter(|p| *p > 0)
+            {
+                extern "C" {
+                    fn kill(pid: i32, sig: i32) -> i32;
+                }
+                unsafe {
+                    kill(-pid, 9);
+                }
+            }
             let _ = child.start_kill();
-            let _ = child.try_wait();
+            #[cfg(windows)]
+            {
+                self.job.take();
+            }
+            for _ in 0..15 {
+                if child.try_wait().ok().flatten().is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
         #[cfg(windows)]
         {
             self.job.take();
+        }
+        if let Some(run_dir) = self.ephemeral_run_dir.take() {
+            let _ = std::fs::remove_dir_all(run_dir);
         }
     }
 }
@@ -405,6 +674,10 @@ mod tests {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
         let child = cmd.spawn().expect("spawn dummy sleep");
         let pid = child.id().expect("child pid");
         #[cfg(windows)]
@@ -416,6 +689,7 @@ mod tests {
             child: Some(child),
             logs: Arc::new(Mutex::new(VecDeque::new())),
             log_tasks: Vec::new(),
+            ephemeral_run_dir: None,
             #[cfg(windows)]
             job,
         };

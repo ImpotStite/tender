@@ -10,6 +10,7 @@ use tokio::sync::oneshot;
 
 use crate::api::{
     normalize_chat_request_body, parse_reasoning_delta, parse_sse_data, parse_usage_value,
+    UsageStats,
 };
 pub use crate::harness::types::{ProxyConfig, ProxyHandle, ProxyUsageEvent};
 
@@ -18,8 +19,8 @@ const MAX_HEADER_LINES: usize = 128;
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(300);
 
+#[cfg(test)]
 struct HttpRequest {
-    method: String,
     path: String,
     headers: HashMap<String, String>,
     body: Vec<u8>,
@@ -50,8 +51,12 @@ pub async fn spawn(
             tokio::select! {
                 _ = &mut shutdown_rx => break,
                 accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else {
-                        break;
+                    let (stream, _) = match accepted {
+                        Ok(pair) => pair,
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            continue;
+                        }
                     };
                     let cfg = config.clone();
                     let client = http.clone();
@@ -67,6 +72,28 @@ pub async fn spawn(
     Ok(ProxyHandle::new(port, local_token, shutdown_tx, task))
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for i in 0..max {
+        let x = *a.get(i).unwrap_or(&0);
+        let y = *b.get(i).unwrap_or(&0);
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
+}
+
+fn authorized_bearer(headers: &HashMap<String, String>, expected_token: &str) -> bool {
+    let Some(header) = headers.get("authorization") else {
+        return false;
+    };
+    let Some((scheme, token)) = header.split_once(' ') else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("bearer")
+        && constant_time_eq(token.as_bytes(), expected_token.as_bytes())
+}
+
 async fn handle_connection(
     stream: TcpStream,
     config: ProxyConfig,
@@ -75,39 +102,47 @@ async fn handle_connection(
 ) -> std::io::Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
-    let req = match read_request(&mut reader).await {
-        Ok(Some(req)) => req,
-        Ok(None) => return Ok(()),
-        Err((code, msg)) => {
-            return write_json_error(&mut write_half, code, &msg).await;
-        }
+    let Some((method, path, headers)) = (match read_request_head(&mut reader).await {
+        Ok(val) => val,
+        Err((code, msg)) => return write_json_error(&mut write_half, code, &msg).await,
+    }) else {
+        return Ok(());
     };
 
-    let expected_auth = format!("Bearer {}", config.local_token);
-    let provided_auth = req
-        .headers
-        .get("authorization")
-        .map(String::as_str)
-        .unwrap_or("");
-    if provided_auth != expected_auth {
+    if !authorized_bearer(&headers, &config.local_token) {
         return write_json_error(&mut write_half, 401, "Unauthorized").await;
     }
 
-    let path = req.path.split('?').next().unwrap_or(&req.path);
-    match (req.method.as_str(), path) {
+    if headers
+        .get("expect")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("100-continue"))
+    {
+        write_half
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .await?;
+        write_half.flush().await?;
+    }
+
+    let body = match read_request_body(&mut reader, &headers).await {
+        Ok(b) => b,
+        Err((code, msg)) => return write_json_error(&mut write_half, code, &msg).await,
+    };
+
+    let clean_path = path.split('?').next().unwrap_or(&path);
+    match (method.as_str(), clean_path) {
         ("GET", "/v1/models" | "/models") => {
             forward_models(&mut write_half, &config, &client).await
         }
         ("POST", "/v1/chat/completions" | "/chat/completions") => {
-            forward_chat(&mut write_half, &config, &client, &req.body, &usage_tx).await
+            forward_chat(&mut write_half, &config, &client, &body, &usage_tx).await
         }
         _ => write_json_error(&mut write_half, 404, "Not found").await,
     }
 }
 
-async fn read_request<R: AsyncBufRead + Unpin>(
+async fn read_request_head<R: AsyncBufRead + Unpin>(
     reader: &mut R,
-) -> Result<Option<HttpRequest>, (u16, String)> {
+) -> Result<Option<(String, String, HashMap<String, String>)>, (u16, String)> {
     let mut request_line = String::new();
     let bytes = reader
         .read_line(&mut request_line)
@@ -127,6 +162,7 @@ async fn read_request<R: AsyncBufRead + Unpin>(
     let path = parts[1].to_string();
 
     let mut headers = HashMap::new();
+    let mut finished_headers = false;
     for _ in 0..MAX_HEADER_LINES {
         let mut line = String::new();
         let n = reader
@@ -134,22 +170,34 @@ async fn read_request<R: AsyncBufRead + Unpin>(
             .await
             .map_err(|err| (400, format!("Failed to read header: {err}")))?;
         if n == 0 {
+            finished_headers = true;
             break;
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
+            finished_headers = true;
             break;
         }
         if let Some((name, value)) = trimmed.split_once(':') {
             headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
         }
     }
+    if !finished_headers {
+        return Err((431, "Too many request headers".to_string()));
+    }
 
+    Ok(Some((method, path, headers)))
+}
+
+async fn read_request_body<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    headers: &HashMap<String, String>,
+) -> Result<Vec<u8>, (u16, String)> {
     let is_chunked = headers
         .get("transfer-encoding")
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-    let body = if is_chunked {
-        read_chunked_body(reader).await?
+    if is_chunked {
+        read_chunked_body(reader).await
     } else if let Some(len_str) = headers.get("content-length") {
         let len = len_str
             .parse::<usize>()
@@ -162,13 +210,21 @@ async fn read_request<R: AsyncBufRead + Unpin>(
             .read_exact(&mut buf)
             .await
             .map_err(|err| (400, format!("Incomplete body: {err}")))?;
-        buf
+        Ok(buf)
     } else {
-        Vec::new()
-    };
+        Ok(Vec::new())
+    }
+}
 
+#[cfg(test)]
+async fn read_request<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<HttpRequest>, (u16, String)> {
+    let Some((_method, path, headers)) = read_request_head(reader).await? else {
+        return Ok(None);
+    };
+    let body = read_request_body(reader, &headers).await?;
     Ok(Some(HttpRequest {
-        method,
         path,
         headers,
         body,
@@ -244,8 +300,21 @@ async fn forward_models<W: AsyncWriteExt + Unpin>(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/json")
         .to_string();
-    let body = resp.bytes().await.unwrap_or_default();
-    write_raw_response(writer, status, &content_type, &body).await
+    let retry_after = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let body = match tokio::time::timeout(UPSTREAM_TIMEOUT, resp.bytes()).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => {
+            return write_json_error(writer, 502, &format!("Upstream response read error: {err}"))
+                .await;
+        }
+        Err(_) => return write_json_error(writer, 504, "Upstream timed out reading models").await,
+    };
+    write_raw_response_with_headers(writer, status, &content_type, &body, retry_after.as_deref())
+        .await
 }
 
 async fn forward_chat<W: AsyncWriteExt + Unpin>(
@@ -266,21 +335,16 @@ async fn forward_chat<W: AsyncWriteExt + Unpin>(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let is_stream = body.get("stream").and_then(Value::as_bool) == Some(true);
     normalize_chat_request_body(&mut body);
 
     let endpoint = config.upstream_endpoint.trim_end_matches('/');
     let url = format!("{endpoint}/chat/completions");
-    let resp = match tokio::time::timeout(
-        UPSTREAM_TIMEOUT,
-        client
-            .post(&url)
-            .bearer_auth(&config.upstream_api_key)
-            .header("Accept", "text/event-stream")
-            .json(&body)
-            .send(),
-    )
-    .await
-    {
+    let mut req_builder = client.post(&url).bearer_auth(&config.upstream_api_key);
+    if is_stream {
+        req_builder = req_builder.header("Accept", "text/event-stream");
+    }
+    let resp = match tokio::time::timeout(UPSTREAM_TIMEOUT, req_builder.json(&body).send()).await {
         Ok(Ok(resp)) => resp,
         Ok(Err(err)) => {
             return write_json_error(writer, 502, &format!("Upstream connection error: {err}"))
@@ -296,13 +360,31 @@ async fn forward_chat<W: AsyncWriteExt + Unpin>(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/json")
         .to_string();
+    let retry_after = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
 
     if !status.is_success()
         || !content_type
             .to_ascii_lowercase()
             .contains("text/event-stream")
     {
-        let bytes = resp.bytes().await.unwrap_or_default();
+        let bytes = match tokio::time::timeout(UPSTREAM_TIMEOUT, resp.bytes()).await {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(err)) => {
+                return write_json_error(
+                    writer,
+                    502,
+                    &format!("Upstream response read error: {err}"),
+                )
+                .await;
+            }
+            Err(_) => {
+                return write_json_error(writer, 504, "Upstream timed out reading response").await;
+            }
+        };
         if status.is_success() {
             if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
                 if let Some(stats) = val.get("usage").and_then(parse_usage_value) {
@@ -315,37 +397,62 @@ async fn forward_chat<W: AsyncWriteExt + Unpin>(
                 }
             }
         }
-        return write_raw_response(writer, status.as_u16(), &content_type, &bytes).await;
+        return write_raw_response_with_headers(
+            writer,
+            status.as_u16(),
+            &content_type,
+            &bytes,
+            retry_after.as_deref(),
+        )
+        .await;
     }
 
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
     writer.write_all(head.as_bytes()).await?;
     writer.flush().await?;
 
+    let mut last_usage: Option<UsageStats> = None;
     let mut stream = resp.bytes_stream();
     let mut line_buf = Vec::new();
-    while let Some(item) = tokio::time::timeout(UPSTREAM_TIMEOUT, stream.next())
-        .await
-        .ok()
-        .flatten()
-    {
-        let chunk = match item {
-            Ok(bytes) => bytes,
-            Err(_) => break,
-        };
-        line_buf.extend_from_slice(&chunk);
-        while let Some(pos) = line_buf.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = line_buf.drain(..=pos).collect();
-            let out_bytes =
-                process_sse_line(&line, &model, config.mirror_reasoning_content, usage_tx);
-            write_chunk(writer, &out_bytes).await?;
+    loop {
+        match tokio::time::timeout(UPSTREAM_TIMEOUT, stream.next()).await {
+            Ok(Some(Ok(bytes))) => {
+                line_buf.extend_from_slice(&bytes);
+                while let Some(pos) = line_buf.iter().position(|b| *b == b'\n') {
+                    let line: Vec<u8> = line_buf.drain(..=pos).collect();
+                    let out_bytes =
+                        process_sse_line(&line, config.mirror_reasoning_content, &mut last_usage);
+                    write_chunk(writer, &out_bytes).await?;
+                }
+                writer.flush().await?;
+            }
+            Ok(Some(Err(err))) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!("Upstream SSE read error: {err}"),
+                ));
+            }
+            Err(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "Upstream SSE stream timed out",
+                ));
+            }
+            Ok(None) => break,
         }
-        writer.flush().await?;
     }
     if !line_buf.is_empty() {
         let out_bytes =
-            process_sse_line(&line_buf, &model, config.mirror_reasoning_content, usage_tx);
+            process_sse_line(&line_buf, config.mirror_reasoning_content, &mut last_usage);
         write_chunk(writer, &out_bytes).await?;
+    }
+    if let Some(stats) = last_usage {
+        let _ = usage_tx.send(ProxyUsageEvent {
+            model,
+            prompt_tokens: stats.prompt,
+            completion_tokens: stats.completion,
+            cached_tokens: stats.cached,
+        });
     }
     writer.write_all(b"0\r\n\r\n").await?;
     writer.flush().await
@@ -353,9 +460,8 @@ async fn forward_chat<W: AsyncWriteExt + Unpin>(
 
 fn process_sse_line(
     raw_line: &[u8],
-    model: &str,
     mirror_reasoning: bool,
-    usage_tx: &UnboundedSender<ProxyUsageEvent>,
+    last_usage: &mut Option<UsageStats>,
 ) -> Vec<u8> {
     let text = String::from_utf8_lossy(raw_line);
     let Some(data) = parse_sse_data(&text) else {
@@ -365,12 +471,7 @@ fn process_sse_line(
         return raw_line.to_vec();
     };
     if let Some(stats) = val.get("usage").and_then(parse_usage_value) {
-        let _ = usage_tx.send(ProxyUsageEvent {
-            model: model.to_string(),
-            prompt_tokens: stats.prompt,
-            completion_tokens: stats.completion,
-            cached_tokens: stats.cached,
-        });
+        *last_usage = Some(stats);
     }
     if mirror_reasoning && mirror_reasoning_field(&mut val) {
         if let Ok(encoded) = serde_json::to_string(&val) {
@@ -398,7 +499,11 @@ fn mirror_reasoning_field(val: &mut Value) -> bool {
         };
         let reasoning = parse_reasoning_delta(delta).map(str::to_string);
         if let (Some(text), Some(obj)) = (reasoning, delta.as_object_mut()) {
-            if !obj.contains_key("reasoning_content") {
+            if obj
+                .get("reasoning_content")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+            {
                 obj.insert("reasoning_content".to_string(), Value::String(text));
                 changed = true;
             }
@@ -427,20 +532,38 @@ fn reason_phrase(status: u16) -> &'static str {
         401 => "Unauthorized",
         404 => "Not Found",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
         502 => "Bad Gateway",
+        503 => "Service Unavailable",
         504 => "Gateway Timeout",
         _ => "Error",
     }
 }
 
+#[cfg(test)]
 async fn write_raw_response<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     status: u16,
     content_type: &str,
     body: &[u8],
 ) -> std::io::Result<()> {
+    write_raw_response_with_headers(writer, status, content_type, body, None).await
+}
+
+async fn write_raw_response_with_headers<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+    retry_after: Option<&str>,
+) -> std::io::Result<()> {
+    let retry_line = retry_after
+        .filter(|v| !v.is_empty() && !v.contains(['\r', '\n']))
+        .map(|v| format!("Retry-After: {v}\r\n"))
+        .unwrap_or_default();
     let head = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{retry_line}Connection: close\r\n\r\n",
         reason_phrase(status),
         body.len()
     );
@@ -455,7 +578,7 @@ async fn write_json_error<W: AsyncWriteExt + Unpin>(
     message: &str,
 ) -> std::io::Result<()> {
     let body = serde_json::to_vec(&json!({ "error": { "message": message } })).unwrap_or_default();
-    write_raw_response(writer, status, "application/json", &body).await
+    write_raw_response_with_headers(writer, status, "application/json", &body, None).await
 }
 
 #[cfg(test)]
@@ -706,5 +829,110 @@ mod tests {
         assert!(out.contains("chunked ok"));
         assert_eq!(rx.recv().await.unwrap().prompt_tokens, 5);
         handle.stop();
+    }
+
+    #[tokio::test]
+    async fn interrupted_sse_omits_terminating_chunk_and_dedups_usage() {
+        let chunks = vec![
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\"first\",\"reasoning_content\":null}}]}\n\n".to_string(),
+            "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n".to_string(),
+            "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":9}}\n\n".to_string(),
+            "data: [DONE]\n\n".to_string(),
+        ];
+        let (upstream, _) = spawn_mock_fortytwo(chunks, None).await;
+        let (tx, mut rx) = unbounded_channel();
+        let mut handle = spawn(
+            ProxyConfig {
+                upstream_endpoint: upstream,
+                upstream_api_key: "real-key".to_string(),
+                local_token: "tok".to_string(),
+                mirror_reasoning_content: true,
+            },
+            tx,
+        )
+        .await
+        .unwrap();
+
+        let resp = reqwest::Client::new()
+            .post(format!("{}/chat/completions", handle.base_url()))
+            .bearer_auth("tok")
+            .json(&json!({ "model": "qwen/qwen3.8-27b", "stream": true, "messages": [] }))
+            .send()
+            .await
+            .unwrap();
+        let sse = resp.text().await.unwrap();
+        assert!(sse.contains("\"reasoning_content\":\"first\""));
+        let usage = rx.recv().await.expect("final usage");
+        assert_eq!(usage.completion_tokens, 9);
+        assert!(
+            rx.try_recv().is_err(),
+            "expected single usage emission per stream"
+        );
+        handle.stop();
+
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener2.accept().await else {
+                return;
+            };
+            let (r, mut w) = stream.into_split();
+            let mut reader = BufReader::new(r);
+            let _ = read_request(&mut reader).await;
+            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n";
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n",
+                sse.len(),
+                sse
+            );
+            let _ = w.write_all(head.as_bytes()).await;
+            let _ = w.flush().await;
+            // Drop socket abruptly without writing `0\r\n\r\n` terminating chunk.
+        });
+        let (tx2, _rx2) = unbounded_channel();
+        let mut handle2 = spawn(
+            ProxyConfig {
+                upstream_endpoint: format!("http://127.0.0.1:{port2}/v1"),
+                upstream_api_key: "real-key".to_string(),
+                local_token: "tok".to_string(),
+                mirror_reasoning_content: false,
+            },
+            tx2,
+        )
+        .await
+        .unwrap();
+
+        let mut sock = TcpStream::connect(format!("127.0.0.1:{}", handle2.port))
+            .await
+            .unwrap();
+        let payload = br#"{"model":"qwen/qwen3.8-27b","stream":true,"messages":[]}"#;
+        let req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok\r\nExpect: 100-continue\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            std::str::from_utf8(payload).unwrap()
+        );
+        sock.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        let _ = sock.read_to_string(&mut raw).await;
+        assert!(raw.contains("HTTP/1.1 100 Continue"));
+        assert!(raw.contains("200 OK"));
+        assert!(raw.contains("partial"));
+        assert!(!raw.contains("\r\n0\r\n\r\n"));
+        handle2.stop();
+    }
+
+    #[test]
+    fn mirror_reasoning_field_overwrites_null_and_empty_string() {
+        let mut v_null = json!({
+            "choices": [{ "delta": { "reasoning": "abc", "reasoning_content": null } }]
+        });
+        assert!(mirror_reasoning_field(&mut v_null));
+        assert_eq!(v_null["choices"][0]["delta"]["reasoning_content"], "abc");
+
+        let mut v_empty = json!({
+            "choices": [{ "delta": { "reasoning": "xyz", "reasoning_content": "" } }]
+        });
+        assert!(mirror_reasoning_field(&mut v_empty));
+        assert_eq!(v_empty["choices"][0]["delta"]["reasoning_content"], "xyz");
     }
 }

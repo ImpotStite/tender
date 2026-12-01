@@ -2,11 +2,17 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::harness::types::{ContextGauge, FileDiff, SubagentItem, ToolCallItem, ToolCallStatus};
-use crate::text::{clip, display_width, one_line, wrap_words};
+use crate::text::{clip, display_width, wrap_words};
 use crate::theme::Theme;
 
 const MAX_EXPANDED_OUTPUT_LINES: usize = 16;
 const MAX_EXPANDED_DIFF_LINES: usize = 24;
+
+fn sanitize_single_line(s: &str, max_w: usize) -> String {
+    let flat = s.replace('\t', "    ").replace(['\r', '\n'], " ");
+    let collapsed: String = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    clip(&collapsed, max_w)
+}
 
 fn status_glyph(status: ToolCallStatus, theme: &Theme) -> (&'static str, Color) {
     match status {
@@ -67,21 +73,21 @@ pub(crate) fn push_diff_lines(
 ) {
     let content_w = width.saturating_sub(display_width(indent)).max(1);
     let total = patch.lines().count();
-    for line in patch.lines().take(max_lines) {
-        let style = diff_line_style(line, theme);
+    let truncated = total > max_lines && max_lines >= 2;
+    let take_n = if truncated { max_lines - 1 } else { max_lines };
+    for line in patch.lines().take(take_n) {
+        let expanded = line.replace('\t', "    ");
+        let style = diff_line_style(&expanded, theme);
         out.push(Line::from(vec![
             Span::styled(indent.to_string(), Style::default().fg(theme.line)),
-            Span::styled(clip(line, content_w), style),
+            Span::styled(clip(&expanded, content_w), style),
         ]));
     }
-    if total > max_lines {
+    if total > take_n {
         out.push(Line::from(vec![
             Span::styled(indent.to_string(), Style::default().fg(theme.line)),
             Span::styled(
-                clip(
-                    &format!("… {} more diff lines", total - max_lines),
-                    content_w,
-                ),
+                clip(&format!("… {} more diff lines", total - take_n), content_w),
                 Style::default().fg(theme.muted),
             ),
         ]));
@@ -114,7 +120,7 @@ pub fn render_tool_card(
     let summary = if summary_src.is_empty() {
         String::new()
     } else {
-        format!(" {}", one_line(summary_src, avail))
+        format!(" {}", sanitize_single_line(summary_src, avail))
     };
 
     let header = Line::from(vec![
@@ -156,9 +162,10 @@ pub fn render_tool_card(
     } else if let Some(output) = item.output.as_deref().filter(|o| !o.trim().is_empty()) {
         let total = output.lines().count();
         for line in output.lines().take(MAX_EXPANDED_OUTPUT_LINES) {
+            let expanded = line.replace('\t', "    ");
             lines.push(Line::from(vec![
                 Span::styled("    │ ", Style::default().fg(theme.line)),
-                Span::styled(clip(line, body_w), Style::default().fg(theme.fg)),
+                Span::styled(clip(&expanded, body_w), Style::default().fg(theme.fg)),
             ]));
         }
         if total > MAX_EXPANDED_OUTPUT_LINES {
@@ -243,7 +250,8 @@ pub fn render_subagents(items: &[SubagentItem], width: usize, theme: &Theme) -> 
         .map(|sub| {
             let (glyph, glyph_color) = status_glyph(sub.status, theme);
             let prefix_w = 4 + display_width(&sub.agent) + 3;
-            let desc = one_line(&sub.description, safe_w.saturating_sub(prefix_w).max(4));
+            let desc =
+                sanitize_single_line(&sub.description, safe_w.saturating_sub(prefix_w).max(4));
             Line::from(vec![
                 Span::styled("  ", Style::default()),
                 Span::styled(format!("{glyph} "), Style::default().fg(glyph_color)),

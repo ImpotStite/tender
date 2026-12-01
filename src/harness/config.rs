@@ -6,13 +6,25 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-use crate::api::{context_window_for_with_overrides, EFFORTS, MAX_OUTPUT_TOKENS};
+use crate::api::{
+    context_window_for_with_overrides, rates_for_with_overrides, EFFORTS, MAX_OUTPUT_TOKENS,
+};
 use crate::harness::types::{ModelOverride, PermissionPolicy};
 
 static TMP_SEQ: AtomicU32 = AtomicU32::new(1);
 static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub fn generate_local_token() -> String {
+    let mut bytes = [0u8; 24];
+    if fill_os_random(&mut bytes) {
+        let mut hex = String::with_capacity(4 + bytes.len() * 2);
+        hex.push_str("tnd_");
+        for b in bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        return hex;
+    }
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -20,6 +32,43 @@ pub fn generate_local_token() -> String {
     let seq = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = u64::from(std::process::id());
     format!("tnd_{pid:08x}_{seq:08x}_{nanos:016x}")
+}
+
+fn fill_os_random(buf: &mut [u8]) -> bool {
+    #[cfg(windows)]
+    {
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        #[link(name = "bcrypt")]
+        extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut std::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        status == 0
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(buf))
+            .is_ok()
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = buf;
+        false
+    }
 }
 
 pub fn parse_mcp_servers(settings: &Value) -> BTreeMap<String, Value> {
@@ -49,7 +98,7 @@ pub fn parse_permission_policy(settings: &Value) -> PermissionPolicy {
         .get("permission_policy")
         .and_then(Value::as_str)
         .and_then(PermissionPolicy::parse)
-        .unwrap_or_default()
+        .unwrap_or(PermissionPolicy::Auto)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -58,6 +107,7 @@ pub struct OpenCodeConfigInput {
     pub local_token: String,
     pub policy: PermissionPolicy,
     pub default_model: String,
+    pub extra_models: Vec<String>,
     pub model_overrides: BTreeMap<String, ModelOverride>,
     pub mcp: BTreeMap<String, Value>,
 }
@@ -91,6 +141,7 @@ pub fn config_file_path(harness_root: &Path) -> PathBuf {
 fn permission_value(policy: PermissionPolicy) -> Value {
     match policy {
         PermissionPolicy::Strict => json!({
+            "*": "deny",
             "read": "allow",
             "list": "allow",
             "glob": "allow",
@@ -103,6 +154,7 @@ fn permission_value(policy: PermissionPolicy) -> Value {
             "external_directory": "deny",
         }),
         PermissionPolicy::Ask => json!({
+            "*": "ask",
             "read": "allow",
             "list": "allow",
             "glob": "allow",
@@ -118,6 +170,35 @@ fn permission_value(policy: PermissionPolicy) -> Value {
     }
 }
 
+pub fn configured_model_ids(input: &OpenCodeConfigInput) -> BTreeSet<String> {
+    let default_model = if input.default_model.trim().is_empty() {
+        crate::api::DEFAULT_MODEL
+    } else {
+        input.default_model.trim()
+    };
+    let mut model_ids = BTreeSet::new();
+    for known in [
+        "deepseek/deepseek-v4.1-flash-1017",
+        "qwen/qwen3.8-27b",
+        "nvidia/nemotron-3.5-super-vl",
+    ] {
+        model_ids.insert(known.to_string());
+        model_ids.insert(format!("{known}:free"));
+    }
+    model_ids.insert(default_model.to_string());
+    for id in &input.extra_models {
+        if !id.trim().is_empty() {
+            model_ids.insert(id.trim().to_string());
+        }
+    }
+    for key in input.model_overrides.keys() {
+        if !key.trim().is_empty() {
+            model_ids.insert(key.trim().to_string());
+        }
+    }
+    model_ids
+}
+
 pub fn build_opencode_config(input: &OpenCodeConfigInput) -> Value {
     let default_model = if input.default_model.trim().is_empty() {
         crate::api::DEFAULT_MODEL
@@ -130,20 +211,17 @@ pub fn build_opencode_config(input: &OpenCodeConfigInput) -> Value {
         variants.insert(effort.to_string(), json!({ "reasoningEffort": effort }));
     }
 
-    let mut model_ids = BTreeSet::new();
-    model_ids.insert("deepseek/deepseek-v4.1-flash-1017".to_string());
-    model_ids.insert("qwen/qwen3.8-27b".to_string());
-    model_ids.insert("nvidia/nemotron-3.5-super-vl".to_string());
-    model_ids.insert(default_model.to_string());
-    for key in input.model_overrides.keys() {
-        if !key.trim().is_empty() {
-            model_ids.insert(key.trim().to_string());
-        }
-    }
+    let model_ids = configured_model_ids(input);
 
     let mut models = serde_json::Map::new();
     for id in model_ids {
         let context = context_window_for_with_overrides(&id, &input.model_overrides);
+        let output_limit = if context <= MAX_OUTPUT_TOKENS {
+            context.saturating_sub(4_096).max(1)
+        } else {
+            MAX_OUTPUT_TOKENS
+        };
+        let rates = rates_for_with_overrides(&id, &input.model_overrides);
         models.insert(
             id.clone(),
             json!({
@@ -151,9 +229,15 @@ pub fn build_opencode_config(input: &OpenCodeConfigInput) -> Value {
                 "reasoning": true,
                 "tool_call": true,
                 "interleaved": { "field": "reasoning_content" },
+                "cost": {
+                    "input": rates.input,
+                    "output": rates.output,
+                    "cache_read": rates.cached,
+                    "cache_write": rates.input,
+                },
                 "limit": {
                     "context": context,
-                    "output": MAX_OUTPUT_TOKENS,
+                    "output": output_limit,
                 },
                 "variants": variants.clone(),
             }),
@@ -215,13 +299,39 @@ pub fn write_isolated_config(
     input: &OpenCodeConfigInput,
 ) -> Result<PathBuf, String> {
     let root = harness_root(base_dir);
-    let opencode_dir = xdg_config_dir(&root).join("opencode");
+    let xdg_cfg = xdg_config_dir(&root);
+    write_config_into(&root, &xdg_cfg, input)?;
+    Ok(root)
+}
+
+/// Writes `opencode.json` into a per-process `run/p<pid>-<seq>/xdg_config` directory so
+/// concurrent Tender instances share session data without clobbering each other's proxy config.
+pub fn write_process_config(
+    base_dir: &Path,
+    input: &OpenCodeConfigInput,
+) -> Result<(PathBuf, PathBuf), String> {
+    let root = harness_root(base_dir);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let run_dir = root
+        .join("run")
+        .join(format!("p{}-{seq}", std::process::id()));
+    let xdg_cfg = run_dir.join("xdg_config");
+    write_config_into(&root, &xdg_cfg, input)?;
+    Ok((root, run_dir))
+}
+
+fn write_config_into(
+    root: &Path,
+    xdg_cfg: &Path,
+    input: &OpenCodeConfigInput,
+) -> Result<(), String> {
+    let opencode_dir = xdg_cfg.join("opencode");
     let agents_dir = opencode_dir.join("agents");
     for dir in [
         &agents_dir,
-        &xdg_data_dir(&root),
-        &xdg_cache_dir(&root),
-        &xdg_state_dir(&root),
+        &xdg_data_dir(root),
+        &xdg_cache_dir(root),
+        &xdg_state_dir(root),
     ] {
         fs::create_dir_all(dir)
             .map_err(|err| format!("Could not create {}: {err}", dir.display()))?;
@@ -235,7 +345,7 @@ pub fn write_isolated_config(
         &agents_dir.join("compaction.md"),
         COMPACTION_AGENT_MD.as_bytes(),
     )?;
-    Ok(root)
+    Ok(())
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -307,6 +417,7 @@ mod tests {
             local_token: "local-ephemeral-token".to_string(),
             policy: PermissionPolicy::Ask,
             default_model: "qwen/qwen3.8-27b".to_string(),
+            extra_models: vec!["dynamic/model:free".to_string()],
             model_overrides: overrides,
             mcp,
         };
@@ -367,10 +478,95 @@ mod tests {
 
         let auto = build_opencode_config(&OpenCodeConfigInput {
             policy: PermissionPolicy::Auto,
-            ..input
+            ..input.clone()
         });
         assert_eq!(auto["permission"], "allow");
 
+        let mut free_overrides = BTreeMap::new();
+        free_overrides.insert(
+            "deepseek/deepseek-v4.1-flash-1017:free".to_string(),
+            ModelOverride {
+                context: None,
+                input: Some(1.0),
+                cached: Some(0.5),
+                output: Some(2.0),
+            },
+        );
+        let free_cfg = build_opencode_config(&OpenCodeConfigInput {
+            default_model: "deepseek/deepseek-v4.1-flash-1017:free".to_string(),
+            model_overrides: free_overrides,
+            ..input
+        });
+        let free_entry =
+            &free_cfg["provider"]["fortytwo"]["models"]["deepseek/deepseek-v4.1-flash-1017:free"];
+        assert_eq!(free_entry["limit"]["context"], 1_048_576);
+        assert_eq!(free_entry["cost"]["input"], 0.0);
+        assert_eq!(free_entry["cost"]["output"], 0.0);
+        assert_eq!(free_entry["cost"]["cache_read"], 0.0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regression_policies_extra_models_context_cap_tokens_and_run_dir() {
+        let base_input = OpenCodeConfigInput {
+            proxy_base_url: "http://127.0.0.1:4100/v1".to_string(),
+            local_token: "tnd_test".to_string(),
+            policy: PermissionPolicy::Strict,
+            default_model: "qwen/qwen3.8-27b".to_string(),
+            extra_models: vec![
+                "qwen/qwen3.8-27b:free".to_string(),
+                "custom/model-x".to_string(),
+            ],
+            model_overrides: BTreeMap::new(),
+            mcp: BTreeMap::new(),
+        };
+
+        let strict = build_opencode_config(&base_input);
+        assert_eq!(strict["permission"]["*"], "deny");
+        let ask = build_opencode_config(&OpenCodeConfigInput {
+            policy: PermissionPolicy::Ask,
+            ..base_input.clone()
+        });
+        assert_eq!(ask["permission"]["*"], "ask");
+
+        let models = &strict["provider"]["fortytwo"]["models"];
+        assert!(models.get("custom/model-x").is_some());
+        let free_qwen = &models["qwen/qwen3.8-27b:free"];
+        assert_eq!(free_qwen["limit"]["context"], 262_144);
+        assert_eq!(free_qwen["cost"]["input"], 0.0);
+        assert_eq!(free_qwen["cost"]["output"], 0.0);
+
+        let mut small_overrides = BTreeMap::new();
+        small_overrides.insert(
+            "custom/small-ctx".to_string(),
+            ModelOverride {
+                context: Some(32_768),
+                input: None,
+                cached: None,
+                output: None,
+            },
+        );
+        let small_cfg = build_opencode_config(&OpenCodeConfigInput {
+            default_model: "custom/small-ctx".to_string(),
+            model_overrides: small_overrides,
+            ..base_input.clone()
+        });
+        let small_limit = &small_cfg["provider"]["fortytwo"]["models"]["custom/small-ctx"]["limit"];
+        assert_eq!(small_limit["context"], 32_768);
+        assert!(small_limit["output"].as_u64().unwrap() < 32_768);
+
+        let tok_a = generate_local_token();
+        let tok_b = generate_local_token();
+        assert!(tok_a.starts_with("tnd_"));
+        assert!(tok_a.len() >= 40);
+        assert_ne!(tok_a, tok_b);
+
+        let dir = std::env::temp_dir().join(format!("tender-cfg-run-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (root, run_dir) = write_process_config(&dir, &base_input).expect("process config");
+        assert!(run_dir.starts_with(root.join("run")));
+        assert!(run_dir.join("xdg_config/opencode/opencode.json").is_file());
         let _ = fs::remove_dir_all(&dir);
     }
 }

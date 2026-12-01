@@ -55,6 +55,7 @@ async fn seam_1b_config_routes_through_1a_proxy_to_mock_fortytwo_without_key_lea
             local_token: local_token.to_string(),
             policy: PermissionPolicy::Ask,
             default_model: "qwen/qwen3.8-27b".to_string(),
+            extra_models: Vec::new(),
             model_overrides: BTreeMap::new(),
             mcp: BTreeMap::new(),
         },

@@ -50,7 +50,7 @@ pub(super) fn meter_parts(pct: u32, width: usize, theme: Theme) -> (String, Stri
     let filled = ((clamped * width) / 100).min(width);
     let color = if pct >= 90 {
         theme.red
-    } else if pct >= 70 {
+    } else if pct >= 75 {
         theme.yellow
     } else {
         theme.green

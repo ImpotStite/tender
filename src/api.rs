@@ -72,14 +72,28 @@ impl ModelRates {
     }
 }
 
+/// Returns `true` when `model` ends with `:free` (case-insensitive).
+pub fn is_free_model(model: &str) -> bool {
+    let bytes = model.trim().as_bytes();
+    bytes.len() >= 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b":free")
+}
+
+fn strip_free_suffix(model: &str) -> &str {
+    let trimmed = model.trim();
+    if is_free_model(trimmed) {
+        &trimmed[..trimmed.len() - 5]
+    } else {
+        trimmed
+    }
+}
+
 /// Billed FortyTwo rates for `model`. IDs ending in `:free` are $0.
 /// Unknown paid IDs fall back to the current Qwen rates.
 pub fn rates_for(model: &str) -> ModelRates {
-    let id = model.trim();
-    if id.ends_with(":free") {
+    if is_free_model(model) {
         return FREE_RATES;
     }
-    match id {
+    match model.trim() {
         "deepseek/deepseek-v4.1-flash-1017" => DEEPSEEK_RATES,
         "qwen/qwen3.8-27b" => QWEN_RATES,
         "nvidia/nemotron-3.5-super-vl" => NEMOTRON_RATES,
@@ -89,7 +103,7 @@ pub fn rates_for(model: &str) -> ModelRates {
 
 pub fn rates_are_known(model: &str) -> bool {
     let id = model.trim();
-    id.ends_with(":free")
+    is_free_model(id)
         || matches!(
             id,
             "deepseek/deepseek-v4.1-flash-1017"
@@ -100,7 +114,7 @@ pub fn rates_are_known(model: &str) -> bool {
 
 /// Published context window in tokens for `model`.
 pub fn context_window_for(model: &str) -> u32 {
-    match model.trim() {
+    match strip_free_suffix(model) {
         "deepseek/deepseek-v4.1-flash-1017" => DEEPSEEK_CONTEXT_TOKENS,
         _ => CONTEXT_TOKENS,
     }
@@ -140,10 +154,14 @@ pub fn parse_model_overrides(settings: &Value) -> BTreeMap<String, ModelOverride
 }
 
 /// Resolves rates for `model`, applying any configured `model_overrides` on top of catalog defaults.
+/// Models ending in `:free` remain $0 regardless of overrides.
 pub fn rates_for_with_overrides(
     model: &str,
     overrides: &BTreeMap<String, ModelOverride>,
 ) -> ModelRates {
+    if is_free_model(model) {
+        return FREE_RATES;
+    }
     let base = rates_for(model);
     let Some(ov) = overrides.get(model.trim()) else {
         return base;
@@ -188,6 +206,9 @@ pub fn format_per_million(rate: f64) -> String {
 }
 
 pub fn rates_note(model: &str) -> Option<String> {
+    if is_free_model(model) {
+        return Some("free tier ($0 per 1M tokens)".to_string());
+    }
     let id = model.trim();
     if id != "qwen/qwen3.8-27b" || !QWEN_RATES.promotional {
         return None;
@@ -372,6 +393,15 @@ pub fn client() -> Result<reqwest::Client, String> {
         .map_err(|err| format!("Could not create the HTTP client: {err}"))
 }
 
+/// HTTP client configured with `.no_proxy()` for loopback calls to `127.0.0.1`.
+pub fn loopback_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .no_proxy()
+        .build()
+        .map_err(|err| format!("Could not create the loopback HTTP client: {err}"))
+}
+
 async fn with_timeout<T, F>(duration: std::time::Duration, future: F) -> Result<T, String>
 where
     F: std::future::Future<Output = T>,
@@ -514,17 +544,36 @@ async fn run_chat(
 
     let mut stream = resp.bytes_stream();
     let mut raw = Vec::new();
+    let mut last_usage: Option<UsageStats> = None;
+    let mut forward_without_intermediate_usage = |line_str: &str| -> bool {
+        let mut rest = Vec::new();
+        for delta in parse_sse_line(line_str) {
+            match delta {
+                Delta::Usage(stats) => last_usage = Some(stats),
+                other => rest.push(other),
+            }
+        }
+        forward(rest, tx)
+    };
     while let Some(item) = with_timeout(STREAM_IDLE_TIMEOUT, stream.next()).await? {
         let chunk = item.map_err(|err| transport_error(err, "The stream was interrupted"))?;
         raw.extend_from_slice(&chunk);
         while let Some(pos) = raw.iter().position(|byte| *byte == b'\n') {
             let line: Vec<u8> = raw.drain(..=pos).collect();
-            if !forward(parse_sse_line(&String::from_utf8_lossy(&line)), tx) {
+            if !forward_without_intermediate_usage(&String::from_utf8_lossy(&line)) {
                 return Ok(false);
             }
         }
     }
-    Ok(forward(parse_sse_line(&String::from_utf8_lossy(&raw)), tx))
+    if !forward_without_intermediate_usage(&String::from_utf8_lossy(&raw)) {
+        return Ok(false);
+    }
+    if let Some(stats) = last_usage {
+        if !forward(vec![Delta::Usage(stats)], tx) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Sends `deltas` and reports whether the stream should keep going.
@@ -591,8 +640,13 @@ pub fn parse_reasoning_delta(delta: &Value) -> Option<&str> {
     delta
         .get("reasoning")
         .and_then(Value::as_str)
-        .or_else(|| delta.get("reasoning_content").and_then(Value::as_str))
         .filter(|text| !text.is_empty())
+        .or_else(|| {
+            delta
+                .get("reasoning_content")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+        })
 }
 
 /// Normalizes an OpenAI-compatible chat request for FortyTwo without touching `messages`.
@@ -936,9 +990,16 @@ mod tests {
         assert_eq!(rates_for("nvidia/nemotron-3.5-super-vl"), NEMOTRON_RATES);
         assert_eq!(rates_for("nvidia/nemotron-3.5-super-vl:free"), FREE_RATES);
         assert_eq!(rates_for("anything:free"), FREE_RATES);
+        assert_eq!(rates_for("anything:FREE"), FREE_RATES);
+        assert_eq!(rates_for("  custom/model:Free  "), FREE_RATES);
+        assert!(is_free_model("anything:free"));
+        assert!(is_free_model("anything:FREE"));
+        assert!(is_free_model("  custom/model:Free  "));
+        assert!(!is_free_model("free/model-v1"));
         assert_eq!(rates_for("unknown-paid"), QWEN_RATES);
         assert!(!rates_are_known("unknown-paid"));
         assert!(rates_are_known("qwen/qwen3.8-27b"));
+        assert!(rates_are_known("custom/anything:free"));
         assert!(!rates_for("deepseek/deepseek-v4.1-flash-1017").promotional);
         assert!(rates_for("qwen/qwen3.8-27b").promotional);
         assert!(!rates_for("nvidia/nemotron-3.5-super-vl").promotional);
@@ -952,6 +1013,9 @@ mod tests {
         assert!(rates_note("qwen/qwen3.8-27b")
             .unwrap_or_default()
             .contains("$0.425"));
+        assert!(rates_note("custom/anything:free")
+            .unwrap_or_default()
+            .contains("free"));
         assert!(rates_note("deepseek/deepseek-v4.1-flash-1017").is_none());
         assert!(rates_note("nvidia/nemotron-3.5-super-vl").is_none());
         assert!(rates_note("unknown-paid").is_none());
@@ -959,6 +1023,11 @@ mod tests {
             context_window_for("deepseek/deepseek-v4.1-flash-1017"),
             1_048_576
         );
+        assert_eq!(
+            context_window_for("deepseek/deepseek-v4.1-flash-1017:free"),
+            1_048_576
+        );
+        assert_eq!(context_window_for("qwen/qwen3.8-27b:FREE"), 262_144);
         assert_eq!(context_window_for("qwen/qwen3.8-27b"), 262_144);
         assert_eq!(
             prompt_budget("deepseek/deepseek-v4.1-flash-1017", 2_048),
@@ -1057,6 +1126,12 @@ mod tests {
                     "input": 0.10,
                     "cached": 0.02,
                     "output": 0.40
+                },
+                "paid-override-attempt:free": {
+                    "context": 524288,
+                    "input": 9.99,
+                    "cached": 5.55,
+                    "output": 19.99
                 }
             }
         });
@@ -1086,6 +1161,14 @@ mod tests {
         assert_eq!(
             rates_for_with_overrides("other:free", &overrides),
             FREE_RATES
+        );
+        assert_eq!(
+            rates_for_with_overrides("paid-override-attempt:free", &overrides),
+            FREE_RATES
+        );
+        assert_eq!(
+            context_window_for_with_overrides("paid-override-attempt:free", &overrides),
+            524_288
         );
     }
 }

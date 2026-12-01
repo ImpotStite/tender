@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::api::{self, DEFAULT_MODEL};
 use crate::harness::config::{
-    generate_local_token, parse_mcp_servers, parse_opencode_path, write_isolated_config,
+    generate_local_token, parse_mcp_servers, parse_opencode_path, write_process_config,
     OpenCodeConfigInput,
 };
 use crate::harness::opencode::OpenCodeClient;
@@ -111,7 +112,7 @@ pub(crate) fn run(args: &AgentOnceArgs, prompt: &str) -> i32 {
             return 1;
         }
     };
-    let http = match api::client() {
+    let http = match api::loopback_client() {
         Ok(c) => c,
         Err(err) => {
             eprintln!("{RED}{err}{RESET}");
@@ -158,18 +159,19 @@ pub(crate) fn run(args: &AgentOnceArgs, prompt: &str) -> i32 {
         }
     };
 
-    let config_root = match write_isolated_config(
+    let (config_root, run_dir) = match write_process_config(
         &history::base_dir(),
         &OpenCodeConfigInput {
             proxy_base_url: proxy_handle.base_url(),
             local_token,
             policy,
             default_model: model.clone(),
+            extra_models: Vec::new(),
             model_overrides,
             mcp,
         },
     ) {
-        Ok(root) => root,
+        Ok(paths) => paths,
         Err(err) => {
             proxy_handle.stop();
             eprintln!("{RED}{err}{RESET}");
@@ -177,32 +179,68 @@ pub(crate) fn run(args: &AgentOnceArgs, prompt: &str) -> i32 {
         }
     };
 
-    let mut process = match rt.block_on(HarnessProcess::spawn(SpawnOptions {
+    let xdg_config_override = Some(run_dir.join("xdg_config"));
+    let spawn_opts = SpawnOptions {
         binary_override,
         workspace,
         config_root,
-    })) {
-        Ok(proc) => proc,
-        Err(err) => {
-            proxy_handle.stop();
-            eprintln!("{RED}{err}{RESET}");
-            return 1;
-        }
+        xdg_config_override,
+        ephemeral_run_dir: Some(run_dir),
     };
 
-    let client = OpenCodeClient::new(process.base_url(), http);
-    let (event_tx, mut event_rx) = unbounded_channel();
-    let sse_client = client.clone();
-    let sse_job = rt.spawn(async move {
-        let _ = sse_client.subscribe_events(event_tx).await;
-    });
-
     let code = rt.block_on(async {
-        let session = match client.create_session(None).await {
-            Ok(s) => s,
-            Err(err) => {
-                eprintln!("{RED}{err}{RESET}");
-                return 1;
+        let ctrl_c = tokio::signal::ctrl_c();
+        tokio::pin!(ctrl_c);
+
+        let mut process = tokio::select! {
+            _ = &mut ctrl_c => return 130,
+            res = HarnessProcess::spawn(spawn_opts) => match res {
+                Ok(proc) => proc,
+                Err(err) => {
+                    eprintln!("{RED}{err}{RESET}");
+                    return 1;
+                }
+            }
+        };
+
+        let client = OpenCodeClient::new(process.base_url(), http);
+        let (event_tx, mut event_rx) = unbounded_channel();
+        let sse_client = client.clone();
+        let sse_job = tokio::spawn(async move {
+            let _ = sse_client.subscribe_events(event_tx).await;
+        });
+
+        let connect_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < connect_deadline {
+            let rem = connect_deadline.saturating_duration_since(Instant::now());
+            tokio::select! {
+                _ = &mut ctrl_c => {
+                    sse_job.abort();
+                    process.stop();
+                    return 130;
+                }
+                recv = tokio::time::timeout(rem, event_rx.recv()) => match recv {
+                    Ok(Some(AgentEvent::Connected)) => break,
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        }
+
+        let session = tokio::select! {
+            _ = &mut ctrl_c => {
+                sse_job.abort();
+                process.stop();
+                return 130;
+            }
+            res = client.create_session(None) => match res {
+                Ok(s) => s,
+                Err(err) => {
+                    sse_job.abort();
+                    process.stop();
+                    eprintln!("{RED}{err}{RESET}");
+                    return 1;
+                }
             }
         };
         let sid = session.id;
@@ -214,34 +252,49 @@ pub(crate) fn run(args: &AgentOnceArgs, prompt: &str) -> i32 {
             variant: Some(prefs.effort),
             system: None,
         };
-        if let Err(err) = client.send_prompt(&sid, req).await {
+        if let Err(err) = tokio::select! {
+            _ = &mut ctrl_c => {
+                sse_job.abort();
+                process.stop();
+                return 130;
+            }
+            res = client.send_prompt(&sid, req) => res,
+        } {
+            sse_job.abort();
+            process.stop();
             eprintln!("{RED}{err}{RESET}");
             return 1;
         }
 
-        let ctrl_c = tokio::signal::ctrl_c();
-        tokio::pin!(ctrl_c);
-
         let mut saw_text = false;
         let mut ends_nl = true;
+        let mut last_part_id: Option<String> = None;
         let mut tool_states: HashMap<String, ToolCallStatus> = HashMap::new();
+        let mut disconnect_count = 0u32;
 
-        loop {
+        let exit_code = loop {
             tokio::select! {
                 _ = &mut ctrl_c => {
-                    let _ = client.abort(&sid).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(2), client.abort(&sid)).await;
                     if saw_text && !ends_nl {
                         println!();
                     }
-                    return 130;
+                    break 130;
                 }
                 maybe_ev = event_rx.recv() => {
                     let Some(ev) = maybe_ev else {
                         eprintln!("{RED}Agent event stream closed unexpectedly.{RESET}");
-                        return 1;
+                        break 1;
                     };
                     match ev {
-                        AgentEvent::TextDelta { session_id, delta, .. } if session_id == sid => {
+                        AgentEvent::Connected => {
+                            disconnect_count = 0;
+                        }
+                        AgentEvent::TextDelta { session_id, part_id, delta, .. } if session_id == sid => {
+                            if saw_text && !ends_nl && last_part_id.as_deref() != Some(&part_id) {
+                                println!();
+                            }
+                            last_part_id = Some(part_id);
                             saw_text = true;
                             ends_nl = delta.ends_with('\n');
                             print!("{delta}");
@@ -260,38 +313,63 @@ pub(crate) fn run(args: &AgentOnceArgs, prompt: &str) -> i32 {
                                 args.allow_edits,
                                 args.yolo,
                             );
-                            let _ = client.reply_permission(&req.id, decision, msg).await;
+                            if let Err(err) = client.reply_permission(&req.id, decision, msg).await {
+                                eprintln!("{RED}Permission reply failed: {err}{RESET}");
+                                break 1;
+                            }
                         }
                         AgentEvent::QuestionAsked(req) if req.session_id == sid => {
-                            let _ = client.reject_question(&req.id).await;
+                            if let Err(err) = client.reject_question(&req.id).await {
+                                eprintln!("{RED}Question reject failed: {err}{RESET}");
+                                break 1;
+                            }
                         }
                         AgentEvent::SessionIdle { session_id } if session_id == sid => {
                             if saw_text && !ends_nl {
                                 println!();
                             }
-                            return 0;
+                            if !saw_text && tool_states.is_empty() {
+                                eprintln!("{RED}Agent finished without output.{RESET}");
+                                break 1;
+                            }
+                            break 0;
                         }
                         AgentEvent::Error { session_id: None, message } => {
+                            if message.starts_with("Retrying (attempt ") {
+                                eprintln!("{DIM}{message}{RESET}");
+                                continue;
+                            }
                             eprintln!("{RED}{message}{RESET}");
-                            return 1;
+                            break 1;
                         }
                         AgentEvent::Error { session_id: Some(ref s), message } if s == &sid => {
+                            if message.starts_with("Retrying (attempt ") {
+                                eprintln!("{DIM}{message}{RESET}");
+                                continue;
+                            }
                             eprintln!("{RED}{message}{RESET}");
-                            return 1;
+                            break 1;
                         }
                         AgentEvent::Disconnected { reason } => {
+                            disconnect_count += 1;
+                            if disconnect_count <= 2 {
+                                eprintln!("{DIM}Agent SSE reconnecting ({disconnect_count}/2): {reason}{RESET}");
+                                continue;
+                            }
                             eprintln!("{RED}Disconnected: {reason}{RESET}");
-                            return 1;
+                            break 1;
                         }
                         _ => {}
                     }
                 }
             }
-        }
+        };
+
+        sse_job.abort();
+        process.stop();
+        exit_code
     });
 
-    sse_job.abort();
-    process.stop();
     proxy_handle.stop();
     code
 }

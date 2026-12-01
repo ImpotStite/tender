@@ -102,10 +102,12 @@ impl App {
             &self.agent.tools,
             extra_goal,
         );
-        self.reset_agent_canvas();
+        if self.agent_startup_job.is_some() {
+            let _ = self.ensure_agent_started();
+        }
 
         let Some(client) = self.agent_rt.as_ref().map(|rt| rt.client.clone()) else {
-            self.agent.session_id = None;
+            self.reset_agent_canvas();
             self.messages.push(Message::user(summary));
             self.push(Message::note("Handoff summary prepared in fresh session."));
             return;
@@ -119,6 +121,10 @@ impl App {
             }
         };
 
+        self.reset_agent_canvas();
+        if !self.agent.mode.is_agent() {
+            self.agent.mode = crate::harness::types::AgentMode::Build;
+        }
         let sid = created.id.clone();
         self.agent.session_id = Some(sid.clone());
         if let Some(existing) = self.agent.sessions.iter_mut().find(|s| s.id == sid) {
@@ -128,11 +134,20 @@ impl App {
         }
 
         let req = self.build_agent_prompt_request(summary.clone());
-        self.messages.push(Message::user(summary));
-        self.messages.push(Message::assistant());
+        self.last_agent_synced_before_send = Some(0);
+        let after =
+            self.push_turn_before_queued(Message::user(summary), Some(Message::assistant()));
+        self.agent_synced_msg_count = after;
         self.streaming = true;
         self.stick = true;
         self.stream_start = Some(Instant::now());
+        self.stream_first_token = None;
+        self.stream_tokens_seen = 0;
+        self.stream_tok_per_sec = None;
+        self.stream_rate_estimated = false;
+        self.stream_ttft_ms = None;
+        self.reasoning_start = None;
+        self.reasoning_elapsed_secs = None;
         self.cache_width = 0;
 
         let Some(ref mut rt) = self.agent_rt else {

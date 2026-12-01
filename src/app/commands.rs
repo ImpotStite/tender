@@ -20,9 +20,11 @@ impl App {
             "/quit" | "/q" | "/exit" => self.quit(),
             "/agent" => {
                 let lower = arg.to_ascii_lowercase();
-                if lower == "plan" {
+                if matches!(lower.as_str(), "off" | "disable" | "false") {
+                    self.enter_chat_mode();
+                } else if lower == "plan" {
                     self.enter_agent_mode(crate::harness::types::AgentMode::Plan);
-                } else if lower.is_empty() || lower == "build" {
+                } else if matches!(lower.as_str(), "" | "on" | "enable" | "true" | "build") {
                     self.enter_agent_mode(crate::harness::types::AgentMode::Build);
                 } else {
                     self.enter_agent_mode(crate::harness::types::AgentMode::Build);
@@ -36,44 +38,14 @@ impl App {
             "/plan" => self.enter_agent_mode(crate::harness::types::AgentMode::Plan),
             "/permissions" => {
                 if arg.is_empty() {
-                    self.push(Message::note(format!(
-                        "Permission policy: {} (options: strict, ask, auto).",
-                        self.agent.policy.as_str()
-                    )));
+                    self.open_choice_menu(ChoiceMenu::Permissions);
                     return;
                 }
                 let Some(policy) = crate::harness::types::PermissionPolicy::parse(arg) else {
-                    self.push(Message::error("Usage: /permissions [strict|ask|auto]"));
+                    self.push(Message::error("Usage: /permissions [auto|ask|strict]"));
                     return;
                 };
-                self.agent.policy = policy;
-                if let Err(err) = history::save_settings(&serde_json::json!({
-                    "permission_policy": policy.as_str(),
-                })) {
-                    self.push(Message::error(format!(
-                        "Could not save permission policy: {err}"
-                    )));
-                    return;
-                }
-                let has_proc = self
-                    .agent_rt
-                    .as_ref()
-                    .is_some_and(|rt| rt.process.is_some());
-                if has_proc {
-                    if self.streaming {
-                        self.push(Message::note(format!(
-                            "Permission policy set to {}. Run /harness restart once the turn finishes.",
-                            policy.as_str()
-                        )));
-                    } else {
-                        self.restart_agent_harness();
-                    }
-                } else {
-                    self.push(Message::note(format!(
-                        "Permission policy set to {}.",
-                        policy.as_str()
-                    )));
-                }
+                self.set_permission_policy(policy);
             }
             "/harness" => {
                 let sub = arg.to_ascii_lowercase();
@@ -193,7 +165,13 @@ impl App {
                 }
             }
             "/export" => {
-                if self.agent.mode.is_agent() && arg.is_empty() {
+                if self.agent.mode.is_agent() {
+                    if !arg.is_empty() {
+                        self.push(Message::note(
+                            "In Agent mode, open a session first and run /export (no index).",
+                        ));
+                        return;
+                    }
                     let sid = self.agent.session_id.as_deref().unwrap_or("agent");
                     let title = self
                         .agent
@@ -299,8 +277,7 @@ impl App {
                     self.push(Message::error("Unknown model. Use /model to choose one."));
                     return;
                 }
-                self.model = arg.to_string();
-                self.save_config();
+                self.set_active_model(arg.to_string());
                 self.push(Message::note(format!("Model: {}.", self.model)));
             }
             "/theme" | "/themes" => {
@@ -340,6 +317,7 @@ impl App {
                 };
                 let user_text = self.messages[pos].body.clone();
                 self.messages.truncate(pos);
+                self.agent_synced_msg_count = self.agent_synced_msg_count.min(self.messages.len());
                 if let Some(pos) = self
                     .conv
                     .messages
@@ -357,6 +335,9 @@ impl App {
                 self.cache_width = 0;
                 self.stick = true;
                 self.expanded_code.clear();
+                self.expanded_tools.clear();
+                self.expanded_diffs.clear();
+                self.expanded_reasoning.clear();
                 self.push(Message::note(
                     "Last turn undone. The prompt was restored to the input.",
                 ));
@@ -413,7 +394,7 @@ impl App {
                 } else {
                     self.conv.title = arg.to_string();
                     self.conv.title_custom = true;
-                    let _ = self.save_conv();
+                    self.save_conv_if_started();
                     self.push(Message::note(format!("Title updated to “{arg}”.")));
                 }
             }

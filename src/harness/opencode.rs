@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -18,6 +18,8 @@ use crate::harness::types::{
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const RECONNECT_MAX_MS: u64 = 4_000;
+const SSE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug)]
 pub struct OpenCodeClient {
@@ -105,10 +107,29 @@ struct SseTracker {
     msg_roles: HashMap<String, AgentRole>,
     part_kinds: HashMap<String, PartKind>,
     part_streamed_bytes: HashMap<String, usize>,
+    idle_sessions: HashSet<String>,
+    emitted_errors: HashSet<(String, String)>,
 }
 
 impl SseTracker {
+    fn bound_caches(&mut self) {
+        if self.msg_roles.len() > 2_000 {
+            self.msg_roles.clear();
+        }
+        if self.part_streamed_bytes.len() > 2_000 || self.part_kinds.len() > 2_000 {
+            self.part_streamed_bytes.clear();
+            self.part_kinds.clear();
+        }
+        if self.emitted_errors.len() > 512 {
+            self.emitted_errors.clear();
+        }
+        if self.idle_sessions.len() > 256 {
+            self.idle_sessions.clear();
+        }
+    }
+
     fn map_event(&mut self, wire: WireEvent) -> Vec<AgentEvent> {
+        self.bound_caches();
         match wire {
             WireEvent::ServerConnected => vec![AgentEvent::Connected],
             WireEvent::ServerHeartbeat | WireEvent::Ignored { .. } => Vec::new(),
@@ -118,24 +139,45 @@ impl SseTracker {
             WireEvent::SessionUpdated(ev) => {
                 vec![AgentEvent::SessionUpdated(ev.info.into_summary())]
             }
-            WireEvent::SessionDeleted(ev) => vec![AgentEvent::SessionDeleted {
-                session_id: ev.session_id,
-            }],
+            WireEvent::SessionDeleted(ev) => {
+                self.idle_sessions.remove(&ev.session_id);
+                vec![AgentEvent::SessionDeleted {
+                    session_id: ev.session_id,
+                }]
+            }
             WireEvent::SessionStatus(ev) => match ev.status {
-                WireSessionStatus::Busy => vec![AgentEvent::SessionBusy {
-                    session_id: ev.session_id,
-                }],
-                WireSessionStatus::Idle => vec![AgentEvent::SessionIdle {
-                    session_id: ev.session_id,
-                }],
-                WireSessionStatus::Retry { attempt, message } => vec![AgentEvent::Error {
-                    session_id: Some(ev.session_id),
-                    message: format!("Retrying (attempt {attempt}): {message}"),
-                }],
+                WireSessionStatus::Busy => {
+                    self.idle_sessions.remove(&ev.session_id);
+                    vec![AgentEvent::SessionBusy {
+                        session_id: ev.session_id,
+                    }]
+                }
+                WireSessionStatus::Idle => {
+                    if self.idle_sessions.insert(ev.session_id.clone()) {
+                        vec![AgentEvent::SessionIdle {
+                            session_id: ev.session_id,
+                        }]
+                    } else {
+                        Vec::new()
+                    }
+                }
+                WireSessionStatus::Retry { attempt, message } => {
+                    self.idle_sessions.remove(&ev.session_id);
+                    vec![AgentEvent::Error {
+                        session_id: Some(ev.session_id),
+                        message: format!("Retrying (attempt {attempt}): {message}"),
+                    }]
+                }
             },
-            WireEvent::SessionIdle(ev) => vec![AgentEvent::SessionIdle {
-                session_id: ev.session_id,
-            }],
+            WireEvent::SessionIdle(ev) => {
+                if self.idle_sessions.insert(ev.session_id.clone()) {
+                    vec![AgentEvent::SessionIdle {
+                        session_id: ev.session_id,
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }
             WireEvent::SessionCompacted(ev) => vec![AgentEvent::SessionCompacted {
                 session_id: ev.session_id,
             }],
@@ -144,6 +186,13 @@ impl SseTracker {
                 diffs: ev.diff.into_iter().map(|d| d.into_domain()).collect(),
             }],
             WireEvent::SessionError(ev) => {
+                let is_abort = ev
+                    .error
+                    .as_ref()
+                    .is_some_and(|e| e.name == "MessageAbortedError");
+                if is_abort {
+                    return Vec::new();
+                }
                 let message = ev
                     .error
                     .map(|e| {
@@ -170,7 +219,13 @@ impl SseTracker {
                         error: Some(err),
                         ..
                     } => {
-                        self.msg_roles.insert(id, AgentRole::Assistant);
+                        self.msg_roles.insert(id.clone(), AgentRole::Assistant);
+                        if err.name == "MessageAbortedError" {
+                            return Vec::new();
+                        }
+                        if !self.emitted_errors.insert((id, err.name.clone())) {
+                            return Vec::new();
+                        }
                         let msg = if err.data.message.trim().is_empty() {
                             err.name
                         } else {
@@ -195,6 +250,7 @@ impl SseTracker {
                 {
                     return Vec::new();
                 }
+                self.idle_sessions.remove(&ev.session_id);
                 let kind = self
                     .part_kinds
                     .get(&ev.part_id)
@@ -249,9 +305,14 @@ impl SseTracker {
                 if *ignored || self.msg_roles.get(message_id) == Some(&AgentRole::User) {
                     return Vec::new();
                 }
+                self.idle_sessions.remove(&session_id);
                 let prev = self.part_streamed_bytes.get(id).copied().unwrap_or(0);
-                if text.len() > prev && text.is_char_boundary(prev) {
-                    let tail = text[prev..].to_string();
+                let mut start = prev.min(text.len());
+                while start < text.len() && !text.is_char_boundary(start) {
+                    start += 1;
+                }
+                if text.len() > start {
+                    let tail = text[start..].to_string();
                     self.part_streamed_bytes.insert(id.clone(), text.len());
                     if !tail.is_empty() {
                         return vec![AgentEvent::TextDelta {
@@ -274,9 +335,14 @@ impl SseTracker {
                 if self.msg_roles.get(message_id) == Some(&AgentRole::User) {
                     return Vec::new();
                 }
+                self.idle_sessions.remove(&session_id);
                 let prev = self.part_streamed_bytes.get(id).copied().unwrap_or(0);
-                if text.len() > prev && text.is_char_boundary(prev) {
-                    let tail = text[prev..].to_string();
+                let mut start = prev.min(text.len());
+                while start < text.len() && !text.is_char_boundary(start) {
+                    start += 1;
+                }
+                if text.len() > start {
+                    let tail = text[start..].to_string();
                     self.part_streamed_bytes.insert(id.clone(), text.len());
                     if !tail.is_empty() {
                         return vec![AgentEvent::ReasoningDelta {
@@ -290,6 +356,7 @@ impl SseTracker {
                 Vec::new()
             }
             WirePart::Tool { .. } => {
+                self.idle_sessions.remove(&session_id);
                 if let Some(tool) = part.to_tool_call() {
                     return vec![AgentEvent::ToolUpdated { session_id, tool }];
                 }
@@ -300,15 +367,18 @@ impl SseTracker {
                 description,
                 agent,
                 ..
-            } => vec![AgentEvent::SubagentUpdated {
-                session_id,
-                subagent: SubagentItem {
-                    id: id.clone(),
-                    agent: agent.clone(),
-                    description: description.clone(),
-                    status: ToolCallStatus::Running,
-                },
-            }],
+            } => {
+                self.idle_sessions.remove(&session_id);
+                vec![AgentEvent::SubagentUpdated {
+                    session_id,
+                    subagent: SubagentItem {
+                        id: id.clone(),
+                        agent: agent.clone(),
+                        description: description.clone(),
+                        status: ToolCallStatus::Running,
+                    },
+                }]
+            }
             WirePart::StepFinish {
                 message_id,
                 reason,
@@ -316,18 +386,26 @@ impl SseTracker {
                 tokens,
                 ..
             } => {
+                self.idle_sessions.remove(&session_id);
                 let t = tokens.clone().unwrap_or_default();
+                let total_in = t
+                    .input
+                    .saturating_add(t.cache.read)
+                    .saturating_add(t.cache.write);
                 vec![AgentEvent::StepFinished {
                     session_id,
                     message_id: message_id.clone(),
                     reason: reason.clone(),
-                    tokens_in: t.input.min(u64::from(u32::MAX)) as u32,
+                    tokens_in: total_in.min(u64::from(u32::MAX)) as u32,
                     tokens_out: t.output.min(u64::from(u32::MAX)) as u32,
                     tokens_cached: t.cache.read.min(u64::from(u32::MAX)) as u32,
                     cost: *cost,
                 }]
             }
-            WirePart::Compaction { .. } => vec![AgentEvent::SessionCompacting { session_id }],
+            WirePart::Compaction { .. } => {
+                self.idle_sessions.remove(&session_id);
+                vec![AgentEvent::SessionCompacting { session_id }]
+            }
             WirePart::StepStart { .. } | WirePart::Patch { .. } | WirePart::Unknown => Vec::new(),
         }
     }
@@ -378,9 +456,20 @@ impl HarnessClient for OpenCodeClient {
             let path = format!("/session/{session_id}/message");
             let envelopes: Vec<WireMessageEnvelope> =
                 self.send_json(self.client.get(self.url(&path))).await?;
+            let revert_cutoff = self
+                .send_json::<WireSession>(
+                    self.client.get(self.url(&format!("/session/{session_id}"))),
+                )
+                .await
+                .ok()
+                .and_then(|session| session.revert.map(|rev| rev.message_id));
             Ok(envelopes
                 .into_iter()
                 .map(WireMessageEnvelope::into_domain)
+                .filter(|msg| match revert_cutoff.as_deref() {
+                    Some(cutoff) if !cutoff.is_empty() => msg.id.as_str() < cutoff,
+                    _ => true,
+                })
                 .collect())
         })
     }
@@ -521,33 +610,59 @@ impl HarnessClient for OpenCodeClient {
     fn subscribe_events(&self, tx: UnboundedSender<AgentEvent>) -> HarnessFuture<'_, ()> {
         Box::pin(async move {
             let mut attempt = 0u64;
+            let mut tracker = SseTracker::default();
+            let mut disconnected_reported = false;
             while !tx.is_closed() {
-                let resp = self
-                    .client
-                    .get(self.url("/event"))
-                    .header("Accept", "text/event-stream")
-                    .send()
-                    .await;
-                let resp = match resp {
-                    Ok(resp) => match check_response(resp).await {
+                let connect_res = tokio::time::timeout(
+                    SSE_CONNECT_TIMEOUT,
+                    self.client
+                        .get(self.url("/event"))
+                        .header("Accept", "text/event-stream")
+                        .send(),
+                )
+                .await;
+                let resp = match connect_res {
+                    Ok(Ok(resp)) => match check_response(resp).await {
                         Ok(ok) => ok,
                         Err(err) => {
-                            if tx.send(AgentEvent::Disconnected { reason: err }).is_err() {
-                                return Ok(());
+                            if !disconnected_reported {
+                                disconnected_reported = true;
+                                if tx.send(AgentEvent::Disconnected { reason: err }).is_err() {
+                                    return Ok(());
+                                }
                             }
                             attempt += 1;
                             tokio::time::sleep(reconnect_delay(attempt)).await;
                             continue;
                         }
                     },
-                    Err(err) => {
-                        if tx
-                            .send(AgentEvent::Disconnected {
-                                reason: err.to_string(),
-                            })
-                            .is_err()
-                        {
-                            return Ok(());
+                    Ok(Err(err)) => {
+                        if !disconnected_reported {
+                            disconnected_reported = true;
+                            if tx
+                                .send(AgentEvent::Disconnected {
+                                    reason: err.to_string(),
+                                })
+                                .is_err()
+                            {
+                                return Ok(());
+                            }
+                        }
+                        attempt += 1;
+                        tokio::time::sleep(reconnect_delay(attempt)).await;
+                        continue;
+                    }
+                    Err(_) => {
+                        if !disconnected_reported {
+                            disconnected_reported = true;
+                            if tx
+                                .send(AgentEvent::Disconnected {
+                                    reason: "SSE connect timed out".to_string(),
+                                })
+                                .is_err()
+                            {
+                                return Ok(());
+                            }
                         }
                         attempt += 1;
                         tokio::time::sleep(reconnect_delay(attempt)).await;
@@ -556,29 +671,48 @@ impl HarnessClient for OpenCodeClient {
                 };
 
                 attempt = 0;
-                let mut tracker = SseTracker::default();
                 let mut stream = resp.bytes_stream();
                 let mut buf = Vec::new();
-                while let Some(chunk) = stream.next().await {
-                    let bytes = match chunk {
-                        Ok(bytes) => bytes,
-                        Err(err) => {
-                            let _ = tx.send(AgentEvent::Disconnected {
-                                reason: err.to_string(),
-                            });
+                let mut stream_err = false;
+                loop {
+                    match tokio::time::timeout(SSE_IDLE_TIMEOUT, stream.next()).await {
+                        Ok(Some(Ok(bytes))) => {
+                            if !bytes.is_empty() {
+                                disconnected_reported = false;
+                            }
+                            buf.extend_from_slice(&bytes);
+                            while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+                                let line: Vec<u8> = buf.drain(..=pos).collect();
+                                let text = String::from_utf8_lossy(&line);
+                                if !dispatch_sse_line(&text, &mut tracker, &tx) {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        Ok(Some(Err(err))) => {
+                            if !disconnected_reported {
+                                disconnected_reported = true;
+                                let _ = tx.send(AgentEvent::Disconnected {
+                                    reason: err.to_string(),
+                                });
+                            }
+                            stream_err = true;
                             break;
                         }
-                    };
-                    buf.extend_from_slice(&bytes);
-                    while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
-                        let line: Vec<u8> = buf.drain(..=pos).collect();
-                        let text = String::from_utf8_lossy(&line);
-                        if !dispatch_sse_line(&text, &mut tracker, &tx) {
-                            return Ok(());
+                        Err(_) => {
+                            if !disconnected_reported {
+                                disconnected_reported = true;
+                                let _ = tx.send(AgentEvent::Disconnected {
+                                    reason: "SSE stream idle timeout".to_string(),
+                                });
+                            }
+                            stream_err = true;
+                            break;
                         }
+                        Ok(None) => break,
                     }
                 }
-                if !buf.is_empty() {
+                if !stream_err && !buf.is_empty() {
                     let text = String::from_utf8_lossy(&buf);
                     if !dispatch_sse_line(&text, &mut tracker, &tx) {
                         return Ok(());
@@ -587,13 +721,16 @@ impl HarnessClient for OpenCodeClient {
                 if tx.is_closed() {
                     return Ok(());
                 }
-                if tx
-                    .send(AgentEvent::Disconnected {
-                        reason: "SSE stream ended".to_string(),
-                    })
-                    .is_err()
-                {
-                    return Ok(());
+                if !stream_err && !disconnected_reported {
+                    disconnected_reported = true;
+                    if tx
+                        .send(AgentEvent::Disconnected {
+                            reason: "SSE stream ended".to_string(),
+                        })
+                        .is_err()
+                    {
+                        return Ok(());
+                    }
                 }
                 attempt += 1;
                 tokio::time::sleep(reconnect_delay(attempt)).await;
@@ -902,5 +1039,120 @@ mod tests {
         assert!(saw_perm);
         assert!(saw_question);
         assert!(saw_idle);
+    }
+
+    #[test]
+    fn sse_tracker_dedups_idle_suppresses_abort_and_tracks_part_kind() {
+        let mut tracker = SseTracker::default();
+
+        let idle_status = WireEvent::from_slice(
+            br#"{"type":"session.status","properties":{"sessionID":"ses_1","status":{"type":"idle"}}}"#,
+        )
+        .unwrap();
+        let idle_ev =
+            WireEvent::from_slice(br#"{"type":"session.idle","properties":{"sessionID":"ses_1"}}"#)
+                .unwrap();
+        assert_eq!(
+            tracker.map_event(idle_status),
+            vec![AgentEvent::SessionIdle {
+                session_id: "ses_1".to_string()
+            }]
+        );
+        assert!(tracker.map_event(idle_ev).is_empty());
+
+        let abort_err = WireEvent::from_slice(
+            br#"{"type":"session.error","properties":{"sessionID":"ses_1","error":{"name":"MessageAbortedError","data":{"message":"aborted"}}}}"#,
+        )
+        .unwrap();
+        assert!(tracker.map_event(abort_err).is_empty());
+
+        let msg_updated = WireEvent::from_slice(
+            br#"{"type":"message.updated","properties":{"sessionID":"ses_1","info":{"id":"msg_a1","sessionID":"ses_1","parentID":"msg_u1","role":"assistant","time":{"created":1}}}}"#,
+        )
+        .unwrap();
+        assert!(tracker.map_event(msg_updated).is_empty());
+
+        let reasoning_part = WireEvent::from_slice(
+            br#"{"type":"message.part.updated","properties":{"sessionID":"ses_1","part":{"id":"prt_r1","sessionID":"ses_1","messageID":"msg_a1","type":"reasoning","text":"think "}}}"#,
+        )
+        .unwrap();
+        let first = tracker.map_event(reasoning_part);
+        assert!(matches!(
+            first.as_slice(),
+            [AgentEvent::ReasoningDelta { delta, .. }] if delta == "think "
+        ));
+
+        let delta_ev = WireEvent::from_slice(
+            br#"{"type":"message.part.delta","properties":{"sessionID":"ses_1","messageID":"msg_a1","partID":"prt_r1","field":"text","delta":"more"}}"#,
+        )
+        .unwrap();
+        let second = tracker.map_event(delta_ev);
+        assert!(matches!(
+            second.as_slice(),
+            [AgentEvent::ReasoningDelta { delta, .. }] if delta == "more"
+        ));
+
+        let full_snapshot = WireEvent::from_slice(
+            br#"{"type":"message.part.updated","properties":{"sessionID":"ses_1","part":{"id":"prt_r1","sessionID":"ses_1","messageID":"msg_a1","type":"reasoning","text":"think more!"}}}"#,
+        )
+        .unwrap();
+        let third = tracker.map_event(full_snapshot);
+        assert!(matches!(
+            third.as_slice(),
+            [AgentEvent::ReasoningDelta { delta, .. }] if delta == "!"
+        ));
+    }
+
+    #[tokio::test]
+    async fn get_messages_filters_reverted_messages() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                            || line.trim().is_empty()
+                        {
+                            break;
+                        }
+                    }
+                    let target = req_line.split_whitespace().nth(1).unwrap_or("");
+                    let body = if target == "/session/ses_rev" {
+                        r#"{"id":"ses_rev","title":"Rev","directory":".","time":{"created":1,"updated":2},"revert":{"messageID":"msg_2"}}"#
+                    } else {
+                        r#"[
+                            {"info":{"id":"msg_1","sessionID":"ses_rev","role":"user","time":{"created":1}},"parts":[{"id":"p1","sessionID":"ses_rev","messageID":"msg_1","type":"text","text":"keep"}]},
+                            {"info":{"id":"msg_2","sessionID":"ses_rev","role":"assistant","parentID":"msg_1","time":{"created":2}},"parts":[{"id":"p2","sessionID":"ses_rev","messageID":"msg_2","type":"text","text":"reverted"}]},
+                            {"info":{"id":"msg_3","sessionID":"ses_rev","role":"user","time":{"created":3}},"parts":[{"id":"p3","sessionID":"ses_rev","messageID":"msg_3","type":"text","text":"also reverted"}]}
+                        ]"#
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = w.write_all(head.as_bytes()).await;
+                    let _ = w.write_all(body.as_bytes()).await;
+                    let _ = w.flush().await;
+                });
+            }
+        });
+
+        let client =
+            OpenCodeClient::new(format!("http://127.0.0.1:{port}"), reqwest::Client::new());
+        let msgs = client.get_messages("ses_rev").await.unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].id, "msg_1");
+        assert_eq!(msgs[0].text, "keep");
     }
 }

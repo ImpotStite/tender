@@ -96,6 +96,14 @@ fn parse_task(line: &str) -> Option<(bool, &str)> {
 }
 
 pub(super) const FOLD_CODE_LINES: usize = 12;
+pub(super) const FOLD_CODE_PREVIEW_LINES: usize = 5;
+
+#[derive(Clone, Copy)]
+enum CodeFoldState {
+    None,
+    Collapsed(usize),
+    Expanded,
+}
 
 pub(super) fn fence_sizes(body: &str) -> Vec<usize> {
     let mut sizes = Vec::new();
@@ -169,7 +177,8 @@ pub(super) fn push_markdown(
     width: usize,
     color: Color,
 ) -> (CodeBlocks, LinkHits) {
-    push_markdown_folded(lines, body, width, color, &[])
+    let (blocks, links, _) = push_markdown_folded(lines, body, width, color, &[], true);
+    (blocks, links)
 }
 
 pub(super) fn push_markdown_folded(
@@ -178,15 +187,18 @@ pub(super) fn push_markdown_folded(
     width: usize,
     color: Color,
     folded_fences: &[usize],
-) -> (CodeBlocks, LinkHits) {
+    allow_fold: bool,
+) -> (CodeBlocks, LinkHits, Vec<(usize, usize)>) {
     let mut in_code = false;
     let mut code_lang = String::new();
     let mut code_line_num = 1usize;
+    let mut code_digits = 3usize;
     let mut code_header = 0usize;
     let mut code_comment_state = BlockComment::None;
     let mut code_body: Vec<String> = Vec::new();
     let mut code_blocks = Vec::new();
     let mut links = Vec::new();
+    let mut fold_bars = Vec::new();
     let raw_lines: Vec<&str> = body.split('\n').collect();
     let mut i = 0;
     let mut fence_idx = 0usize;
@@ -209,22 +221,43 @@ pub(super) fn push_markdown_folded(
                     n += 1;
                     j += 1;
                 }
-                let collapse = n > FOLD_CODE_LINES && folded_fences.contains(&fence_idx);
+                let foldable = allow_fold && n > FOLD_CODE_LINES;
+                let collapse = foldable && folded_fences.contains(&fence_idx);
+                let shown = FOLD_CODE_PREVIEW_LINES.min(n);
+                let hidden = n.saturating_sub(shown);
+                let fold_state = if collapse {
+                    CodeFoldState::Collapsed(hidden)
+                } else if foldable {
+                    CodeFoldState::Expanded
+                } else {
+                    CodeFoldState::None
+                };
                 code_line_num = 1;
+                code_digits = n.max(1).to_string().len().max(3);
                 code_header = lines.len();
                 code_comment_state = BlockComment::None;
                 code_body.clear();
-                lines.push(code_header_line(
-                    width,
-                    &code_lang,
-                    false,
-                    collapse.then_some(n),
-                ));
+                lines.push(code_header_line(width, &code_lang, false, fold_state));
                 if collapse {
                     let inner: Vec<String> = raw_lines[i + 1..j]
                         .iter()
                         .map(|line| (*line).to_string())
                         .collect();
+                    for preview_raw in &inner[..shown] {
+                        push_code_line(
+                            lines,
+                            preview_raw,
+                            width,
+                            &code_lang,
+                            code_line_num,
+                            code_digits,
+                            &mut code_comment_state,
+                        );
+                        code_line_num += 1;
+                    }
+                    fold_bars.push((lines.len(), fence_idx));
+                    push_code_fold_bar(lines, width, hidden, code_digits);
+                    push_code_footer(lines, width);
                     code_blocks.push((code_header, inner.join("\n")));
                     fence_idx += 1;
                     i = if j < raw_lines.len() { j + 1 } else { j };
@@ -249,6 +282,7 @@ pub(super) fn push_markdown_folded(
                 width,
                 &code_lang,
                 code_line_num,
+                code_digits,
                 &mut code_comment_state,
             );
             code_line_num += 1;
@@ -458,30 +492,88 @@ pub(super) fn push_markdown_folded(
         push_code_footer(lines, width);
         code_blocks.push((code_header, code_body.join("\n")));
     }
-    (code_blocks, links)
+    (code_blocks, links, fold_bars)
+}
+
+fn push_code_fold_bar(lines: &mut Vec<Line<'static>>, width: usize, hidden: usize, digits: usize) {
+    let surface = paint().surface;
+    let gutter = format!("{:>digits$} │ ", "…");
+    let gutter_w = display_width(&gutter);
+    let avail = width.saturating_sub(4 + gutter_w).max(1);
+    let label = clip(
+        &format!(
+            "▸ {} (click to expand)",
+            plural(hidden, "more line", "more lines")
+        ),
+        avail,
+    );
+    let used = 4 + gutter_w + display_width(&label);
+    let fill = (width + 1).saturating_sub(used);
+    let mut spans = vec![
+        Span::raw("  "),
+        Span::styled("│ ", Style::default().fg(paint().line).bg(surface)),
+        Span::styled(gutter, Style::default().fg(paint().muted).bg(surface)),
+        Span::styled(
+            label,
+            Style::default()
+                .fg(paint().yellow)
+                .bg(surface)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if fill > 0 {
+        spans.push(Span::styled(" ".repeat(fill), Style::default().bg(surface)));
+    }
+    spans.push(Span::styled(
+        "│",
+        Style::default().fg(paint().line).bg(surface),
+    ));
+    lines.push(Line::from(spans));
 }
 
 fn code_header_line(
     width: usize,
     lang: &str,
     copied: bool,
-    folded: Option<usize>,
+    fold_state: CodeFoldState,
 ) -> Line<'static> {
-    let badge = if lang.is_empty() {
-        " code ".to_string()
-    } else {
-        format!(" {lang} ")
-    };
-    let fold = folded.map(|n| format!(" ▸ +{} ", plural(n, "line", "lines")));
-    let badge_w = display_width(&badge);
-    let fold_w = fold.as_ref().map(|text| display_width(text)).unwrap_or(0);
     let icon = if copied {
         CODE_COPY_DONE
     } else {
         CODE_COPY_ICON
     };
     let icon_w = display_width(icon);
-    let bar_len = (width + 2)
+    let total_target = width + 2;
+    let min_fixed = 4 + 1 + icon_w + 2 + 2;
+    let max_meta = total_target.saturating_sub(min_fixed);
+
+    let raw_badge = if lang.is_empty() {
+        " code ".to_string()
+    } else {
+        format!(" {lang} ")
+    };
+    let (fold_raw, fold_color) = match fold_state {
+        CodeFoldState::None => (None, paint().muted),
+        CodeFoldState::Collapsed(hidden) => (
+            Some(format!(" ▸ +{} ", plural(hidden, "line", "lines"))),
+            paint().yellow,
+        ),
+        CodeFoldState::Expanded => (Some(" ▾ collapse ".to_string()), paint().muted),
+    };
+    let mut fold_label = fold_raw.filter(|f| display_width(f) + 6 <= max_meta);
+    let fold_w = fold_label.as_ref().map(|t| display_width(t)).unwrap_or(0);
+    let badge_budget = max_meta.saturating_sub(fold_w).max(1);
+    let badge = if display_width(&raw_badge) > badge_budget {
+        clip(&raw_badge, badge_budget)
+    } else {
+        raw_badge
+    };
+    if fold_label.is_some() && display_width(&badge) + fold_w > max_meta {
+        fold_label = None;
+    }
+    let badge_w = display_width(&badge);
+    let fold_w = fold_label.as_ref().map(|t| display_width(t)).unwrap_or(0);
+    let bar_len = total_target
         .saturating_sub(4 + badge_w + fold_w + 1 + icon_w + 2)
         .max(2);
     let mut spans = vec![
@@ -493,12 +585,10 @@ fn code_header_line(
                 .add_modifier(Modifier::BOLD),
         ),
     ];
-    if let Some(fold) = fold {
+    if let Some(fold) = fold_label {
         spans.push(Span::styled(
             fold,
-            Style::default()
-                .fg(paint().yellow)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(fold_color).add_modifier(Modifier::BOLD),
         ));
     }
     spans.push(Span::styled(

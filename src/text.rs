@@ -243,7 +243,7 @@ pub fn wrap_words(text: &str, width: usize) -> Vec<String> {
         for ch in para.chars() {
             let cw = char_width(ch);
             if col + cw > width && !line.is_empty() {
-                if let Some(byte) = last_space {
+                if let Some(byte) = last_space.filter(|&b| !line[..b].trim().is_empty()) {
                     let rest = line[byte + 1..].to_string();
                     line.truncate(byte);
                     lines.push(std::mem::take(&mut line));
@@ -370,7 +370,9 @@ pub fn url_spans(line: &str) -> Vec<(usize, usize, String)> {
         let start = from + rel;
         let after = &line[start..];
         let raw_end = after
-            .find(|ch: char| ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\''))
+            .find(|ch: char| {
+                ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'' | '\u{2500}'..='\u{259f}')
+            })
             .unwrap_or(after.len());
         let mut url: String = after[..raw_end].to_string();
         while url.ends_with(['.', ',', ';', ':', '!', '?']) {
@@ -506,5 +508,19 @@ mod tests {
         assert_eq!(word_columns("hello world", 1), Some((0, 4)));
         assert_eq!(word_columns("hello world", 6), Some((6, 10)));
         assert_eq!(word_columns("hello world", 5), Some((5, 5)));
+    }
+
+    #[test]
+    fn regression_wrap_words_indented_url_and_url_spans_box_chars() {
+        let wrapped = wrap_words("  https://example.com/very/long/path", 12);
+        assert!(!wrapped.is_empty());
+        assert!(
+            !wrapped[0].trim().is_empty(),
+            "leading whitespace before oversized word must not leave an empty first line: {wrapped:?}"
+        );
+
+        let spans = url_spans("https://example.com/a┌bar");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].2, "https://example.com/a");
     }
 }

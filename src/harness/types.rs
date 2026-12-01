@@ -455,6 +455,39 @@ pub mod wire {
         val.min(u64::from(u32::MAX)) as u32
     }
 
+    fn total_prompt_tokens(tokens: &WireTokens) -> u32 {
+        clamp_u32(
+            tokens
+                .input
+                .saturating_add(tokens.cache.read)
+                .saturating_add(tokens.cache.write),
+        )
+    }
+
+    fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+    where
+        T: Default + Deserialize<'de>,
+        D: serde::Deserializer<'de>,
+    {
+        let val = serde_json::Value::deserialize(deserializer)?;
+        if val.is_null() {
+            return Ok(T::default());
+        }
+        Ok(T::deserialize(val).unwrap_or_default())
+    }
+
+    fn deserialize_lenient_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+    where
+        T: Deserialize<'de>,
+        D: serde::Deserializer<'de>,
+    {
+        let val = serde_json::Value::deserialize(deserializer)?;
+        if val.is_null() {
+            return Ok(None);
+        }
+        Ok(T::deserialize(val).ok())
+    }
+
     #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
     pub struct WireHealth {
         pub healthy: bool,
@@ -538,7 +571,7 @@ pub mod wire {
                 created_ms: self.time.created,
                 updated_ms: self.time.updated,
                 cost: self.cost,
-                tokens_in: clamp_u32(tokens.input),
+                tokens_in: total_prompt_tokens(&tokens),
                 tokens_out: clamp_u32(tokens.output),
                 tokens_cached: clamp_u32(tokens.cache.read),
             }
@@ -547,7 +580,7 @@ pub mod wire {
 
     #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
     pub struct WireErrorData {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_null_default")]
         pub message: String,
     }
 
@@ -608,6 +641,10 @@ pub mod wire {
         #[serde(default)]
         pub patch: String,
         #[serde(default)]
+        pub before: Option<String>,
+        #[serde(default)]
+        pub after: Option<String>,
+        #[serde(default)]
         pub additions: u32,
         #[serde(default)]
         pub deletions: u32,
@@ -615,11 +652,61 @@ pub mod wire {
         pub status: Option<String>,
     }
 
+    fn synthesize_unified_patch(file: &str, before: Option<&str>, after: Option<&str>) -> String {
+        let b_lines: Vec<&str> = before.unwrap_or("").lines().collect();
+        let a_lines: Vec<&str> = after.unwrap_or("").lines().collect();
+        let mut prefix = 0usize;
+        while prefix < b_lines.len() && prefix < a_lines.len() && b_lines[prefix] == a_lines[prefix]
+        {
+            prefix += 1;
+        }
+        let mut suffix = 0usize;
+        while prefix + suffix < b_lines.len()
+            && prefix + suffix < a_lines.len()
+            && b_lines[b_lines.len() - 1 - suffix] == a_lines[a_lines.len() - 1 - suffix]
+        {
+            suffix += 1;
+        }
+        let b_end = b_lines.len() - suffix;
+        let a_end = a_lines.len() - suffix;
+        if prefix >= b_end && prefix >= a_end {
+            return String::new();
+        }
+        let mut out = String::new();
+        let display = if file.trim().is_empty() { "file" } else { file };
+        out.push_str(&format!("--- a/{display}\n+++ b/{display}\n"));
+        out.push_str(&format!(
+            "@@ -{},{} +{},{} @@\n",
+            prefix + 1,
+            b_end.saturating_sub(prefix),
+            prefix + 1,
+            a_end.saturating_sub(prefix)
+        ));
+        for line in &b_lines[prefix..b_end] {
+            out.push('-');
+            out.push_str(line);
+            out.push('\n');
+        }
+        for line in &a_lines[prefix..a_end] {
+            out.push('+');
+            out.push_str(line);
+            out.push('\n');
+        }
+        out
+    }
+
     impl WireSnapshotFileDiff {
         pub fn into_domain(self) -> FileDiff {
+            let patch = if !self.patch.trim().is_empty() {
+                self.patch
+            } else if self.before.is_some() || self.after.is_some() {
+                synthesize_unified_patch(&self.file, self.before.as_deref(), self.after.as_deref())
+            } else {
+                String::new()
+            };
             FileDiff {
                 file: self.file,
-                patch: self.patch,
+                patch,
                 additions: self.additions,
                 deletions: self.deletions,
                 status: self.status,
@@ -629,11 +716,11 @@ pub mod wire {
 
     #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
     pub struct WireToolMetadata {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_lenient_option")]
         pub diff: Option<String>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_lenient_option")]
         pub filediff: Option<WireSnapshotFileDiff>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_lenient_option")]
         pub filepath: Option<String>,
     }
 
@@ -693,6 +780,7 @@ pub mod wire {
 
     #[derive(Clone, Debug, Deserialize, PartialEq)]
     #[serde(tag = "type")]
+    #[allow(clippy::large_enum_variant)]
     pub enum WirePart {
         #[serde(rename = "text")]
         Text {
@@ -827,9 +915,12 @@ pub mod wire {
 
     fn extract_diff(metadata: Option<&WireToolMetadata>) -> Option<String> {
         metadata.and_then(|meta| {
-            meta.diff
-                .clone()
-                .or_else(|| meta.filediff.as_ref().map(|fd| fd.patch.clone()))
+            meta.diff.clone().or_else(|| {
+                meta.filediff
+                    .as_ref()
+                    .map(|fd| fd.clone().into_domain().patch)
+                    .filter(|p| !p.trim().is_empty())
+            })
         })
     }
 
@@ -1013,7 +1104,11 @@ pub mod wire {
                             id: id.clone(),
                             agent: agent.clone(),
                             description: description.clone(),
-                            status: ToolCallStatus::Running,
+                            status: if completed_ms.is_some() {
+                                ToolCallStatus::Completed
+                            } else {
+                                ToolCallStatus::Running
+                            },
                         });
                     }
                     _ => {}
@@ -1029,7 +1124,7 @@ pub mod wire {
                 subagents,
                 created_ms,
                 completed_ms,
-                tokens_in: clamp_u32(tokens.input),
+                tokens_in: total_prompt_tokens(&tokens),
                 tokens_out: clamp_u32(tokens.output),
                 tokens_cached: clamp_u32(tokens.cache.read),
                 cost,
@@ -1039,11 +1134,11 @@ pub mod wire {
 
     #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
     pub struct WirePermissionMetadata {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_lenient_option")]
         pub filepath: Option<String>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_lenient_option")]
         pub command: Option<String>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_lenient_option")]
         pub diff: Option<String>,
     }
 
@@ -1063,7 +1158,7 @@ pub mod wire {
         pub permission: String,
         #[serde(default)]
         pub patterns: Vec<String>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_null_default")]
         pub metadata: WirePermissionMetadata,
         #[serde(default)]
         pub always: Vec<String>,
@@ -1505,5 +1600,42 @@ mod tests {
         assert!(saw_q_asked);
         assert!(saw_q_replied);
         assert!(saw_deleted);
+    }
+
+    #[test]
+    fn regression_wire_tokens_diff_synthesis_and_null_tolerance() {
+        let session: WireSession = serde_json::from_str(
+            r#"{
+                "id":"ses_tok",
+                "title":"Tokens",
+                "directory":".",
+                "time":{"created":1,"updated":2},
+                "tokens":{"input":120,"output":30,"cache":{"read":400,"write":25}}
+            }"#,
+        )
+        .unwrap();
+        let summary = session.into_summary();
+        assert_eq!(summary.tokens_in, 545);
+        assert_eq!(summary.tokens_cached, 400);
+        assert_eq!(summary.tokens_out, 30);
+
+        let diff: WireSnapshotFileDiff = serde_json::from_str(
+            r#"{"file":"src/lib.rs","patch":"","before":"a\nb\nc\n","after":"a\nB\nc\n","additions":1,"deletions":1}"#,
+        )
+        .unwrap();
+        let domain_diff = diff.into_domain();
+        assert!(domain_diff.patch.contains("--- a/src/lib.rs"));
+        assert!(domain_diff.patch.contains("-b\n+B\n"));
+
+        let err: WireApiError =
+            serde_json::from_str(r#"{"name":"ProviderAuthError","data":{"message":null}}"#)
+                .unwrap();
+        assert_eq!(err.data.message, "");
+
+        let perm: WirePermissionRequest = serde_json::from_str(
+            r#"{"id":"per_1","sessionID":"ses_1","permission":"bash","metadata":null}"#,
+        )
+        .unwrap();
+        assert_eq!(perm.metadata.command, None);
     }
 }

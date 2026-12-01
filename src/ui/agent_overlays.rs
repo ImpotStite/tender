@@ -6,7 +6,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
 use crate::harness::types::{PermissionRequest, QuestionPromptState, QuestionRequest};
-use crate::text::{clip, wrap_words};
+use crate::text::{clip, display_width, wrap_words};
 use crate::theme::Theme;
 use crate::ui::agent::push_diff_lines;
 
@@ -143,6 +143,7 @@ pub fn draw_question_modal(
     }
 
     let w = inner.width as usize;
+    let h = inner.height as usize;
     let mut lines = Vec::new();
     if let Some(q) = current {
         for wrapped in wrap_words(&q.question, w).into_iter().take(3) {
@@ -152,7 +153,24 @@ pub fn draw_question_modal(
             )));
         }
         lines.push(Line::from(""));
-        for (idx, opt) in q.options.iter().enumerate() {
+
+        let reserve_custom = if q.custom { 2 } else { 0 };
+        let opt_slots = h.saturating_sub(lines.len() + reserve_custom);
+        let opt_len = q.options.len();
+        let (opt_start, opt_end) = if opt_len <= opt_slots {
+            (0, opt_len)
+        } else if opt_slots == 0 {
+            (0, 0)
+        } else {
+            let sel = state.selected_option.min(opt_len.saturating_sub(1));
+            let half = opt_slots / 2;
+            let start = sel
+                .saturating_sub(half)
+                .min(opt_len.saturating_sub(opt_slots));
+            (start, (start + opt_slots).min(opt_len))
+        };
+
+        for (idx, opt) in q.options.iter().enumerate().take(opt_end).skip(opt_start) {
             let selected = !state.custom_mode && idx == state.selected_option;
             let row_bg = if selected {
                 theme.surface_hi
@@ -161,6 +179,7 @@ pub fn draw_question_modal(
             };
             let marker = if selected { "▸ " } else { "  " };
             let label = format!("{marker}{}", opt.label);
+            let shown_label = clip(&label, w);
             let desc = if opt.description.trim().is_empty() {
                 String::new()
             } else {
@@ -168,7 +187,7 @@ pub fn draw_question_modal(
             };
             lines.push(Line::from(vec![
                 Span::styled(
-                    clip(&label, w),
+                    shown_label.clone(),
                     Style::default()
                         .fg(if selected { theme.cyan } else { theme.fg })
                         .bg(row_bg)
@@ -179,7 +198,7 @@ pub fn draw_question_modal(
                         }),
                 ),
                 Span::styled(
-                    clip(&desc, w.saturating_sub(label.chars().count())),
+                    clip(&desc, w.saturating_sub(display_width(&shown_label))),
                     Style::default().fg(theme.muted).bg(row_bg),
                 ),
             ]));
@@ -188,10 +207,32 @@ pub fn draw_question_modal(
             lines.push(Line::from(""));
             let active = state.custom_mode;
             let cursor = if active { "_" } else { "" };
+            let prefix = "Custom answer: ";
             let text = if state.custom_input.is_empty() && !active {
                 "Custom answer: (press Tab to type)".to_string()
             } else {
-                format!("Custom answer: {}{}", state.custom_input, cursor)
+                let full = format!("{prefix}{}{cursor}", state.custom_input);
+                if display_width(&full) <= w {
+                    full
+                } else {
+                    let prefix_w = display_width(prefix);
+                    let tail_budget = w.saturating_sub(prefix_w + 1);
+                    let with_cursor = format!("{}{cursor}", state.custom_input);
+                    let mut chars: Vec<char> = with_cursor.chars().collect();
+                    chars.reverse();
+                    let mut kept = String::new();
+                    let mut acc = 0usize;
+                    for ch in chars {
+                        let cw = crate::text::char_width(ch);
+                        if acc + cw > tail_budget {
+                            break;
+                        }
+                        acc += cw;
+                        kept.push(ch);
+                    }
+                    let tail: String = kept.chars().rev().collect();
+                    format!("{prefix}…{tail}")
+                }
             };
             lines.push(Line::from(Span::styled(
                 clip(&text, w),

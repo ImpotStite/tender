@@ -305,6 +305,7 @@ fn e2e_agent_full_loop_ui_modals_handoff_and_export() {
             local_token: local_token.to_string(),
             policy: PermissionPolicy::Ask,
             default_model: "qwen/qwen3.8-27b".to_string(),
+            extra_models: Vec::new(),
             model_overrides: BTreeMap::new(),
             mcp: BTreeMap::new(),
         },
@@ -496,6 +497,7 @@ fn live_opencode_smoke() {
             local_token: local_token.to_string(),
             policy: PermissionPolicy::Strict,
             default_model: "qwen/qwen3.8-27b".to_string(),
+            extra_models: Vec::new(),
             model_overrides: BTreeMap::new(),
             mcp: BTreeMap::new(),
         },
@@ -510,6 +512,8 @@ fn live_opencode_smoke() {
             binary_override: parse_opencode_path(&settings),
             workspace: ws_dir.clone(),
             config_root,
+            xdg_config_override: None,
+            ephemeral_run_dir: None,
         }))
         .expect("spawn opencode serve");
 
@@ -554,4 +558,569 @@ fn live_opencode_smoke() {
     proxy.stop();
     let _ = std::fs::remove_dir_all(&base_dir);
     let _ = std::fs::remove_dir_all(&ws_dir);
+}
+
+#[ignore = "requires live opencode binary + configured FortyTwo API key"]
+#[test]
+fn live_interactive_user_journey() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::buffer::Buffer;
+    use ratatui::style::{Color, Modifier};
+    use tender::app::{ChoiceMenu, Kind};
+    use tender::harness::types::HarnessStatus;
+    use unicode_width::UnicodeWidthStr;
+
+    struct LiveSandboxGuard {
+        prev_cwd: PathBuf,
+        sandbox_dir: PathBuf,
+        conv_path: Option<PathBuf>,
+    }
+
+    impl Drop for LiveSandboxGuard {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.prev_cwd);
+            let _ = std::fs::remove_dir_all(&self.sandbox_dir);
+            if let Some(ref path) = self.conv_path {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    fn ansi256_rgb(index: u8) -> [u8; 3] {
+        if index < 16 {
+            return color_rgb(match index {
+                0 => Color::Black,
+                1 => Color::Red,
+                2 => Color::Green,
+                3 => Color::Yellow,
+                4 => Color::Blue,
+                5 => Color::Magenta,
+                6 => Color::Cyan,
+                7 => Color::Gray,
+                8 => Color::DarkGray,
+                9 => Color::LightRed,
+                10 => Color::LightGreen,
+                11 => Color::LightYellow,
+                12 => Color::LightBlue,
+                13 => Color::LightMagenta,
+                14 => Color::LightCyan,
+                _ => Color::White,
+            });
+        }
+        if (16..232).contains(&index) {
+            let offset = index - 16;
+            let level = |s: u8| if s == 0 { 0 } else { 55 + 40 * s };
+            return [
+                level(offset / 36),
+                level((offset % 36) / 6),
+                level(offset % 6),
+            ];
+        }
+        let g = 8 + 10 * (index - 232);
+        [g, g, g]
+    }
+
+    fn color_rgb(color: Color) -> [u8; 3] {
+        match color {
+            Color::Rgb(r, g, b) => [r, g, b],
+            Color::Black => [0, 0, 0],
+            Color::Red => [205, 49, 49],
+            Color::Green => [13, 188, 121],
+            Color::Yellow => [229, 229, 16],
+            Color::Blue => [36, 114, 200],
+            Color::Magenta => [188, 63, 188],
+            Color::Cyan => [17, 168, 205],
+            Color::Gray => [170, 170, 170],
+            Color::DarkGray => [128, 128, 128],
+            Color::LightRed => [255, 102, 102],
+            Color::LightGreen => [102, 255, 153],
+            Color::LightYellow => [255, 255, 102],
+            Color::LightBlue => [102, 153, 255],
+            Color::LightMagenta => [255, 102, 255],
+            Color::LightCyan => [102, 255, 255],
+            Color::White => [255, 255, 255],
+            Color::Indexed(idx) => ansi256_rgb(idx),
+            Color::Reset => [40, 40, 40],
+        }
+    }
+
+    fn buffer_text(buf: &Buffer) -> String {
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            let mut line = String::new();
+            for x in 0..buf.area.width {
+                line.push_str(buf[(x, y)].symbol());
+            }
+            out.push_str(line.trim_end());
+            out.push('\n');
+        }
+        out
+    }
+
+    fn pump(app: &mut App, terminal: &mut Terminal<TestBackend>, duration: Duration) {
+        let end = Instant::now() + duration;
+        loop {
+            let mut dirty = app.drain();
+            if app.poll_transients() {
+                dirty = true;
+            }
+            if dirty || Instant::now() >= end {
+                terminal.draw(|f| ui::draw(f, app)).expect("draw");
+            }
+            if Instant::now() >= end {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    fn wait_until<F>(
+        app: &mut App,
+        terminal: &mut Terminal<TestBackend>,
+        timeout: Duration,
+        label: &str,
+        mut pred: F,
+    ) where
+        F: FnMut(&App) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        loop {
+            app.drain();
+            app.poll_transients();
+            terminal.draw(|f| ui::draw(f, app)).expect("draw");
+            assert!(
+                app.agent.pending_permissions.is_empty(),
+                "{label}: unexpected blocking permission prompt in Auto mode: {:?}",
+                app.agent.pending_permissions
+            );
+            if pred(app) {
+                return;
+            }
+            if Instant::now() >= deadline {
+                let screen = buffer_text(terminal.backend().buffer());
+                panic!(
+                    "Timed out after {:?} waiting for {label}.\nstatus={:?}, mode={:?}, policy={:?}, streaming={}, messages={}\nSCREEN:\n{screen}",
+                    timeout,
+                    app.agent.status,
+                    app.agent.mode,
+                    app.agent.policy,
+                    app.streaming,
+                    app.messages.len()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+
+    fn press_key(app: &mut App, terminal: &mut Terminal<TestBackend>, code: KeyCode) {
+        app.handle(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+        app.drain();
+        terminal.draw(|f| ui::draw(f, app)).expect("draw");
+    }
+
+    fn type_line(app: &mut App, terminal: &mut Terminal<TestBackend>, text: &str) {
+        for ch in text.chars() {
+            app.handle(Event::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+            )));
+        }
+        press_key(app, terminal, KeyCode::Enter);
+    }
+
+    fn find_rendered_text(buf: &Buffer, needle: &str) -> Option<(u16, u16)> {
+        for y in 0..buf.area.height {
+            let mut row = String::new();
+            let mut col_map = Vec::new();
+            for x in 0..buf.area.width {
+                let sym = buf[(x, y)].symbol();
+                if sym.is_empty() {
+                    continue;
+                }
+                for ch in sym.chars() {
+                    row.push(ch);
+                    col_map.push(x);
+                }
+            }
+            if let Some(byte_idx) = row.find(needle) {
+                let char_idx = row[..byte_idx].chars().count();
+                if let Some(&col) = col_map.get(char_idx) {
+                    return Some((col, y));
+                }
+            }
+        }
+        None
+    }
+
+    fn click_text(
+        app: &mut App,
+        terminal: &mut Terminal<TestBackend>,
+        needle: &str,
+    ) -> Option<(u16, u16)> {
+        terminal.draw(|f| ui::draw(f, app)).expect("draw");
+        let (col, row) = find_rendered_text(terminal.backend().buffer(), needle)?;
+        app.handle(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }));
+        app.handle(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }));
+        pump(app, terminal, Duration::from_millis(80));
+        Some((col, row))
+    }
+
+    fn capture(app: &mut App, terminal: &mut Terminal<TestBackend>, name: &str) {
+        terminal.draw(|f| ui::draw(f, app)).expect("draw");
+        let buf = terminal.backend().buffer();
+        println!("=== CAPTURE {name} ===");
+        println!("{}", buffer_text(buf));
+
+        let Ok(dir) = std::env::var("TENDER_LIVE_CAPTURE_DIR") else {
+            return;
+        };
+        let cap_dir = PathBuf::from(dir);
+        std::fs::create_dir_all(&cap_dir).expect("create capture dir");
+        let json_path = cap_dir.join(format!("{name}.json"));
+        let png_path = cap_dir.join(format!("{name}.png"));
+
+        let cols = buf.area.width;
+        let rows: Vec<Value> = (0..buf.area.height)
+            .map(|y| {
+                let mut skip = 0usize;
+                let cells: Vec<Value> = (0..cols)
+                    .map(|x| {
+                        let cell = &buf[(x, y)];
+                        let symbol = if skip > 0 {
+                            skip -= 1;
+                            String::new()
+                        } else {
+                            let s = cell.symbol();
+                            skip = UnicodeWidthStr::width(s).saturating_sub(1);
+                            s.replace(|c: char| c.is_control(), " ")
+                        };
+                        json!({
+                            "t": symbol,
+                            "f": color_rgb(cell.fg),
+                            "b": color_rgb(cell.bg),
+                            "bold": cell.modifier.contains(Modifier::BOLD),
+                        })
+                    })
+                    .collect();
+                Value::Array(cells)
+            })
+            .collect();
+        let payload = json!({ "w": cols, "h": buf.area.height, "rows": rows });
+        std::fs::write(&json_path, payload.to_string()).expect("write capture json");
+
+        if let Ok(script) = std::env::var("TENDER_RENDER_SCRIPT") {
+            let status = Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    &script,
+                    &json_path.to_string_lossy(),
+                    &png_path.to_string_lossy(),
+                ])
+                .status()
+                .expect("run render-frame.ps1");
+            assert!(status.success(), "render-frame.ps1 failed for {name}");
+        }
+    }
+
+    let prev_cwd = std::env::current_dir().expect("cwd");
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let sandbox_dir = manifest_dir.join("target").join("live-sandbox");
+    let _ = std::fs::remove_dir_all(&sandbox_dir);
+    std::fs::create_dir_all(&sandbox_dir).expect("create sandbox");
+    std::fs::write(
+        sandbox_dir.join("README.md"),
+        "# Live Sandbox\nSmall workspace for testing Tender Agent mode.\n",
+    )
+    .expect("write README.md");
+    std::fs::write(
+        sandbox_dir.join("calc.py"),
+        "def add(a: int, b: int) -> int:\n    return a + b\n",
+    )
+    .expect("write calc.py");
+
+    let mut guard = LiveSandboxGuard {
+        prev_cwd,
+        sandbox_dir: sandbox_dir.clone(),
+        conv_path: None,
+    };
+    std::env::set_current_dir(&sandbox_dir).expect("set cwd to live-sandbox");
+
+    let mut app = App::new().expect("App::new");
+    guard.conv_path = Some(history::dir().join(format!("{}.json", app.conv.id)));
+    let mut terminal = Terminal::new(TestBackend::new(112, 36)).expect("terminal");
+
+    // Stage A — Boot in Agent mode by default
+    wait_until(
+        &mut app,
+        &mut terminal,
+        Duration::from_secs(30),
+        "agent harness Ready on boot",
+        |a| matches!(a.agent.status, HarnessStatus::Ready { .. }),
+    );
+    assert_eq!(app.agent.mode, AgentMode::Build);
+    capture(&mut app, &mut terminal, "01-boot");
+
+    // Stage B — /harness status & /permissions ChoiceMenu
+    type_line(&mut app, &mut terminal, "/harness status");
+    pump(&mut app, &mut terminal, Duration::from_millis(150));
+    let status_toast = app
+        .toasts
+        .last()
+        .map(|(text, _)| text.clone())
+        .unwrap_or_default();
+    println!("Stage B /harness status toast: {status_toast}");
+    assert!(status_toast.contains("AGENT"), "toast was: {status_toast}");
+
+    type_line(&mut app, &mut terminal, "/permissions");
+    assert_eq!(app.choice_menu, Some(ChoiceMenu::Permissions));
+    capture(&mut app, &mut terminal, "02-permissions-menu");
+
+    // Switch to `ask` via menu navigation, verify harness restart to Ready, then switch to `auto`.
+    match app.agent.policy {
+        PermissionPolicy::Auto => {
+            press_key(&mut app, &mut terminal, KeyCode::Down);
+            press_key(&mut app, &mut terminal, KeyCode::Enter);
+        }
+        PermissionPolicy::Ask => {
+            press_key(&mut app, &mut terminal, KeyCode::Down);
+            press_key(&mut app, &mut terminal, KeyCode::Enter);
+            wait_until(
+                &mut app,
+                &mut terminal,
+                Duration::from_secs(30),
+                "harness ready after strict",
+                |a| matches!(a.agent.status, HarnessStatus::Ready { .. }),
+            );
+            type_line(&mut app, &mut terminal, "/permissions");
+            press_key(&mut app, &mut terminal, KeyCode::Up);
+            press_key(&mut app, &mut terminal, KeyCode::Enter);
+        }
+        PermissionPolicy::Strict => {
+            press_key(&mut app, &mut terminal, KeyCode::Up);
+            press_key(&mut app, &mut terminal, KeyCode::Enter);
+        }
+    }
+    assert_eq!(app.agent.policy, PermissionPolicy::Ask);
+    wait_until(
+        &mut app,
+        &mut terminal,
+        Duration::from_secs(30),
+        "harness ready after switching to ask",
+        |a| matches!(a.agent.status, HarnessStatus::Ready { .. }),
+    );
+
+    type_line(&mut app, &mut terminal, "/permissions");
+    assert_eq!(app.choice_menu, Some(ChoiceMenu::Permissions));
+    press_key(&mut app, &mut terminal, KeyCode::Up);
+    press_key(&mut app, &mut terminal, KeyCode::Enter);
+    assert_eq!(app.agent.policy, PermissionPolicy::Auto);
+    wait_until(
+        &mut app,
+        &mut terminal,
+        Duration::from_secs(30),
+        "harness ready after switching to auto",
+        |a| matches!(a.agent.status, HarnessStatus::Ready { .. }),
+    );
+    capture(&mut app, &mut terminal, "03-permissions-auto");
+
+    // Stage C — Agent Round 1: auto tools + file edit + 18-line Python code preview & click-to-expand
+    type_line(
+        &mut app,
+        &mut terminal,
+        "Lis calc.py, ajoute une fonction multiply(a, b) dans calc.py, puis affiche dans ta reponse un bloc de code python de 18 lignes avec des exemples d'appels.",
+    );
+    wait_until(
+        &mut app,
+        &mut terminal,
+        Duration::from_secs(90),
+        "Agent Round 1 completion",
+        |a| {
+            !a.streaming
+                && matches!(a.agent.status, HarnessStatus::Ready { .. })
+                && a.messages.iter().any(|m| {
+                    m.kind == Kind::Assistant
+                        && !m.pending
+                        && (!m.body.is_empty() || !m.tools.is_empty())
+                })
+        },
+    );
+    capture(&mut app, &mut terminal, "04-agent-round1");
+
+    let calc_src = std::fs::read_to_string(sandbox_dir.join("calc.py")).expect("read calc.py");
+    assert!(
+        calc_src.contains("def multiply"),
+        "expected calc.py to contain multiply, got:\n{calc_src}"
+    );
+
+    let before_expand = buffer_text(terminal.backend().buffer());
+    if before_expand.contains("more lines") {
+        let hit = click_text(&mut app, &mut terminal, "more lines");
+        assert!(hit.is_some(), "expected clickable 'more lines' expand bar");
+        let after_expand = buffer_text(terminal.backend().buffer());
+        assert!(
+            !after_expand.contains("more lines") || after_expand != before_expand,
+            "expected clicking code fold bar to toggle code preview"
+        );
+    } else if click_text(&mut app, &mut terminal, "calc.py").is_some() {
+        // Fallback: toggle a tool/diff card if model formatted code shorter than fold threshold
+    }
+    let _ = click_text(&mut app, &mut terminal, "▸");
+    capture(&mut app, &mut terminal, "05-code-expanded");
+
+    // Stage D — Agent Round 2: per-round separation
+    let round1_asst_count = app
+        .messages
+        .iter()
+        .filter(|m| m.kind == Kind::Assistant && !m.pending)
+        .count();
+    type_line(
+        &mut app,
+        &mut terminal,
+        "Execute python -c \"import calc; print(calc.multiply(6, 7))\" avec bash et donne moi le resultat en une phrase.",
+    );
+    wait_until(
+        &mut app,
+        &mut terminal,
+        Duration::from_secs(90),
+        "Agent Round 2 completion",
+        |a| {
+            !a.streaming
+                && matches!(a.agent.status, HarnessStatus::Ready { .. })
+                && a.messages
+                    .iter()
+                    .filter(|m| m.kind == Kind::Assistant && !m.pending)
+                    .count()
+                    > round1_asst_count
+        },
+    );
+    capture(&mut app, &mut terminal, "06-agent-round2");
+
+    let assts_with_tools: Vec<_> = app
+        .messages
+        .iter()
+        .filter(|m| m.kind == Kind::Assistant && !m.tools.is_empty())
+        .collect();
+    assert!(
+        assts_with_tools.len() >= 2,
+        "expected tools attached to at least 2 distinct rounds, found {}",
+        assts_with_tools.len()
+    );
+    assert!(
+        assts_with_tools
+            .last()
+            .unwrap()
+            .tools
+            .iter()
+            .any(|t| t.tool == "bash"),
+        "expected Round 2 assistant message to carry bash tool"
+    );
+
+    // Stage E — /agent off + Agent -> Chat context continuity
+    type_line(&mut app, &mut terminal, "/agent off");
+    pump(&mut app, &mut terminal, Duration::from_millis(120));
+    assert!(!app.agent.mode.is_agent());
+
+    let pre_chat_asst_count = app
+        .messages
+        .iter()
+        .filter(|m| m.kind == Kind::Assistant)
+        .count();
+    type_line(
+        &mut app,
+        &mut terminal,
+        "Sans utiliser d'outils, quel fichier vient d'etre modifie et quel resultat a donne multiply(6, 7) ? Reponds en 1 phrase.",
+    );
+    wait_until(
+        &mut app,
+        &mut terminal,
+        Duration::from_secs(60),
+        "Chat continuity reply",
+        |a| {
+            !a.streaming
+                && a.messages
+                    .iter()
+                    .filter(|m| m.kind == Kind::Assistant && !m.pending)
+                    .count()
+                    > pre_chat_asst_count
+        },
+    );
+    capture(&mut app, &mut terminal, "07-chat-continuity");
+    let chat_reply = app
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.kind == Kind::Assistant)
+        .expect("chat assistant reply")
+        .body
+        .clone();
+    assert!(
+        chat_reply.contains("calc.py") && chat_reply.contains("42"),
+        "expected Chat reply to reference calc.py and 42, got: {chat_reply}"
+    );
+
+    // Stage F — /agent re-enable + Chat -> Agent context continuity
+    type_line(&mut app, &mut terminal, "/agent");
+    pump(&mut app, &mut terminal, Duration::from_millis(120));
+    assert_eq!(app.agent.mode, AgentMode::Build);
+
+    let pre_return_asst_count = app
+        .messages
+        .iter()
+        .filter(|m| m.kind == Kind::Assistant)
+        .count();
+    type_line(
+        &mut app,
+        &mut terminal,
+        "D'apres la reponse chat juste au-dessus, ecris juste le nombre resultat dans note.txt et confirme en une phrase.",
+    );
+    wait_until(
+        &mut app,
+        &mut terminal,
+        Duration::from_secs(90),
+        "Agent return continuity reply",
+        |a| {
+            !a.streaming
+                && matches!(a.agent.status, HarnessStatus::Ready { .. })
+                && a.messages
+                    .iter()
+                    .filter(|m| m.kind == Kind::Assistant && !m.pending)
+                    .count()
+                    > pre_return_asst_count
+        },
+    );
+    capture(&mut app, &mut terminal, "08-agent-return");
+
+    let note_txt = std::fs::read_to_string(sandbox_dir.join("note.txt")).expect("read note.txt");
+    assert!(
+        note_txt.contains("42"),
+        "expected note.txt to contain 42, got: {note_txt:?}"
+    );
+    assert!(
+        !app.messages
+            .iter()
+            .filter(|m| m.kind == Kind::User)
+            .any(|m| m.body.contains("[Conversation history from Chat mode")),
+        "expected UI user bubbles to remain clean without internal handoff wrapper"
+    );
+
+    // Stage G — Clean shutdown
+    type_line(&mut app, &mut terminal, "/quit");
+    assert!(app.should_quit);
+    app.shutdown_agent();
 }

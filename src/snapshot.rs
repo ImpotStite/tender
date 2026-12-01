@@ -229,13 +229,13 @@ fn scene_agent() -> Result<App, String> {
         "Updated `src/proxy.rs` upstream connect timeout and verified all proxy tests pass.",
         "",
     );
-    app.agent.subagents.push(SubagentItem {
+    let subagent = SubagentItem {
         id: "sub_demo".to_string(),
         agent: "explore".to_string(),
         description: "Audit timeout constants in src/".to_string(),
         status: ToolCallStatus::Running,
-    });
-    app.agent.tools.push(ToolCallItem {
+    };
+    let tool1 = ToolCallItem {
         id: "call_demo_1".to_string(),
         message_id: "msg_demo".to_string(),
         tool: "edit".to_string(),
@@ -250,8 +250,8 @@ fn scene_agent() -> Result<App, String> {
         error: None,
         started_ms: Some(10),
         ended_ms: Some(42),
-    });
-    app.agent.tools.push(ToolCallItem {
+    };
+    let tool2 = ToolCallItem {
         id: "call_demo_2".to_string(),
         message_id: "msg_demo".to_string(),
         tool: "bash".to_string(),
@@ -264,14 +264,22 @@ fn scene_agent() -> Result<App, String> {
         error: None,
         started_ms: Some(50),
         ended_ms: None,
-    });
-    app.agent.diffs.push(FileDiff {
+    };
+    let diff = FileDiff {
         file: "src/proxy.rs".to_string(),
         patch: "@@ -16 +16 @@\n-const TIMEOUT: u64 = 10;\n+const TIMEOUT: u64 = 20;".to_string(),
         additions: 1,
         deletions: 1,
         status: Some("modified".to_string()),
-    });
+    };
+    if let Some(last) = app.messages.last_mut() {
+        last.subagents.push(subagent.clone());
+        last.tools.extend([tool1.clone(), tool2.clone()]);
+        last.diffs.push(diff.clone());
+    }
+    app.agent.subagents.push(subagent);
+    app.agent.tools.extend([tool1, tool2]);
+    app.agent.diffs.push(diff);
     Ok(app)
 }
 
@@ -588,17 +596,10 @@ mod tests {
             "What happens if the loop bound is unbounded?",
             "Unbounded loops consume gas on every iteration until the transaction hits the block gas limit and reverts.",
         );
-        streaming.messages.push(Message {
-            kind: Kind::Queued,
-            body: "Show a safe pagination pattern next.".to_string(),
-            reasoning: String::new(),
-            pending: false,
-            partial: false,
-            tokens_in: None,
-            tokens_out: None,
-            tokens_cached: None,
-            api_content: None,
-        });
+        streaming.messages.push(Message::new(
+            Kind::Queued,
+            "Show a safe pagination pattern next.",
+        ));
         streaming.input.clear();
         streaming.cursor = 0;
         out.push(("04-streaming", COLS, ROWS, streaming));

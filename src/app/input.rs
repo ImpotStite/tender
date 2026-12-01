@@ -36,6 +36,13 @@ impl App {
         let pos = (mouse.column, mouse.row);
         match mouse.kind {
             MouseEventKind::ScrollUp => {
+                if self.help {
+                    self.help_scroll = self.help_scroll.saturating_sub(1);
+                    return;
+                }
+                if self.modal_open() {
+                    return;
+                }
                 if self.scroll_input_at(pos, -1) {
                     return;
                 }
@@ -43,6 +50,13 @@ impl App {
                 self.scroll_lines(-1);
             }
             MouseEventKind::ScrollDown => {
+                if self.help {
+                    self.help_scroll = self.help_scroll.saturating_add(1);
+                    return;
+                }
+                if self.modal_open() {
+                    return;
+                }
                 if self.scroll_input_at(pos, 1) {
                     return;
                 }
@@ -84,6 +98,9 @@ impl App {
                     return;
                 }
                 if self.try_input_scroll_bar(pos) {
+                    return;
+                }
+                if self.modal_open() {
                     return;
                 }
                 let clicks = self.register_click(pos);
@@ -239,6 +256,9 @@ impl App {
     }
 
     fn try_jump_bottom(&mut self, pos: (u16, u16)) -> bool {
+        if self.modal_open() {
+            return false;
+        }
         let hit = self.jump_bottom;
         if hit.width == 0
             || hit.height == 0
@@ -332,6 +352,15 @@ impl App {
         if msg_index >= self.messages.len() || self.messages[msg_index].kind != Kind::User {
             return;
         }
+        if self.agent.mode.is_agent() {
+            let last_user_idx = self.messages.iter().rposition(|m| m.kind == Kind::User);
+            if last_user_idx == Some(msg_index) {
+                self.revert_agent_turn();
+            } else {
+                self.toast("In Agent mode, use /undo to rewind the latest turn.");
+            }
+            return;
+        }
         self.stop();
         self.pending_user = None;
         let user_text = self.messages[msg_index].body.clone();
@@ -340,6 +369,7 @@ impl App {
             .filter(|m| m.kind == Kind::User)
             .count();
         self.messages.truncate(msg_index);
+        self.agent_synced_msg_count = self.agent_synced_msg_count.min(self.messages.len());
         if let Some(conv_pos) = self
             .conv
             .messages
@@ -363,6 +393,9 @@ impl App {
         self.cache_width = 0;
         self.stick = true;
         self.expanded_code.clear();
+        self.expanded_tools.clear();
+        self.expanded_diffs.clear();
+        self.expanded_reasoning.clear();
         self.toast("Message restored to input. Edit and press Enter to resend.");
     }
 
@@ -382,7 +415,15 @@ impl App {
     }
 
     fn try_list_click(&mut self, pos: (u16, u16)) -> bool {
-        if self.help || self.setup_open || self.stats_open || self.search_open {
+        if self.help
+            || self.setup_open
+            || self.stats_open
+            || self.search_open
+            || !self.agent.pending_permissions.is_empty()
+            || self.agent.active_question.is_some()
+            || self.session_rename.is_some()
+            || self.session_delete_confirm.is_some()
+        {
             return false;
         }
         let wanted = if self.palette_open {
@@ -484,6 +525,8 @@ impl App {
     }
 
     fn confirm_session(&mut self) {
+        self.session_rename = None;
+        self.session_delete_confirm = None;
         if self.agent.mode.is_agent() {
             if self.session_picker_selected == 0 {
                 self.new_agent_session();
@@ -538,7 +581,7 @@ impl App {
         }
     }
 
-    fn clear_input_selection(&mut self) {
+    pub(super) fn clear_input_selection(&mut self) {
         self.input_anchor = None;
         self.input_sel_end = None;
         self.selecting_input = false;
@@ -755,7 +798,7 @@ impl App {
     }
 
     fn place_cursor_at(&mut self, pos: (u16, u16)) {
-        if self.setup_open || self.palette_open || self.help || self.stats_open {
+        if self.modal_open() {
             return;
         }
         let rect = self.input_rect;
@@ -798,6 +841,15 @@ impl App {
     fn paste_text(&mut self, text: &str) {
         let text = text.replace('\r', "");
         let line = text.replace('\n', " ");
+        if !self.agent.pending_permissions.is_empty() {
+            return;
+        }
+        if self.agent.active_question.is_some() {
+            if self.agent.question_state.custom_mode {
+                self.agent.question_state.custom_input.push_str(&line);
+            }
+            return;
+        }
         if self.setup_open {
             self.setup_insert(&text.replace('\n', ""));
         } else if let Some(title) = self.session_rename.as_mut() {
@@ -812,6 +864,8 @@ impl App {
             self.search_query.push_str(&line);
             self.search_hit = None;
             self.cache_width = 0;
+            let query = self.search_query.clone();
+            self.expand_matching_search_folds(&query);
         } else if !self.modal_open() {
             self.insert(&text);
         }
@@ -894,13 +948,8 @@ impl App {
             self.clear_input_selection();
             return;
         }
-        if ctrl && !shift && matches!(key.code, KeyCode::Char('z' | 'Z')) {
-            self.undo_input();
-            return;
-        }
-
         if !self.agent.pending_permissions.is_empty() {
-            self.handle_permission_key(key);
+            self.handle_permission_key(key, ctrl, alt);
             return;
         }
         if self.agent.active_question.is_some() {
@@ -1106,6 +1155,7 @@ impl App {
                 }
                 KeyCode::Char('c') if ctrl => {
                     self.palette_open = false;
+                    self.palette_input.clear();
                 }
                 KeyCode::Char(ch) if !ctrl => {
                     self.palette_input.push(ch);
@@ -1159,6 +1209,7 @@ impl App {
         }
         match key.code {
             KeyCode::Char('c') if ctrl && !shift => self.request_quit(),
+            KeyCode::Char('z' | 'Z') if ctrl && !shift => self.undo_input(),
             KeyCode::Char('r') if ctrl && !shift => self.regenerate(),
             KeyCode::Char('o') if ctrl => self.open_session_picker(),
             KeyCode::F(3) if shift => self.scroll_to_search_match(-1),
@@ -1709,8 +1760,11 @@ impl App {
         self.setup_error.clear();
     }
 
-    fn handle_permission_key(&mut self, key: KeyEvent) {
+    fn handle_permission_key(&mut self, key: KeyEvent, ctrl: bool, alt: bool) {
         use crate::harness::types::PermissionDecision;
+        if ctrl || alt {
+            return;
+        }
         match key.code {
             KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
                 self.reply_agent_permission(PermissionDecision::Once);

@@ -15,6 +15,11 @@ impl App {
             action: PaletteAction::OpenEffortMenu,
         });
         items.push(PaletteItem {
+            label: "Choose Agent permissions…".to_string(),
+            description: format!("Current policy: {}", self.agent.policy.as_str()),
+            action: PaletteAction::OpenPermissionsMenu,
+        });
+        items.push(PaletteItem {
             label: "Choose theme…".to_string(),
             description: format!("Current theme: {}", self.theme_id.display_name()),
             action: PaletteAction::OpenThemeMenu,
@@ -201,6 +206,33 @@ impl App {
                     )
                 })
                 .collect(),
+            ChoiceMenu::Permissions => [
+                (
+                    crate::harness::types::PermissionPolicy::Auto,
+                    "auto — full trust: allow all actions automatically",
+                ),
+                (
+                    crate::harness::types::PermissionPolicy::Ask,
+                    "ask — prompt before edits, shell & web commands",
+                ),
+                (
+                    crate::harness::types::PermissionPolicy::Strict,
+                    "strict — read-only: allow read, deny edits & shell",
+                ),
+            ]
+            .into_iter()
+            .map(|(policy, desc)| {
+                let active = if policy == self.agent.policy {
+                    " (active)"
+                } else {
+                    ""
+                };
+                (
+                    format!("{desc}{active}"),
+                    PaletteAction::SetPermissions(policy),
+                )
+            })
+            .collect(),
         }
     }
 
@@ -222,6 +254,7 @@ impl App {
                 PaletteAction::SetModel(model) => model == &self.model,
                 PaletteAction::SetEffort(effort) => effort == &self.effort,
                 PaletteAction::SetTheme(theme) => *theme == self.theme_id,
+                PaletteAction::SetPermissions(policy) => *policy == self.agent.policy,
                 _ => false,
             })
             .unwrap_or(0);
@@ -233,9 +266,9 @@ impl App {
             PaletteAction::OpenModelMenu => self.open_model_menu(),
             PaletteAction::OpenEffortMenu => self.open_choice_menu(ChoiceMenu::Effort),
             PaletteAction::OpenThemeMenu => self.open_choice_menu(ChoiceMenu::Theme),
+            PaletteAction::OpenPermissionsMenu => self.open_choice_menu(ChoiceMenu::Permissions),
             PaletteAction::SetModel(model) => {
-                self.model = model.clone();
-                self.save_config();
+                self.set_active_model(model.clone());
                 self.push(Message::note(format!("Model: {model}.")));
             }
             PaletteAction::SetTheme(theme) => {
@@ -244,8 +277,12 @@ impl App {
                 self.save_config();
                 self.push(Message::note(format!("Theme: {}.", theme.display_name())));
             }
+            PaletteAction::SetPermissions(policy) => self.set_permission_policy(policy),
             PaletteAction::OpenConversation(idx) => {
                 if let Some(item) = self.sessions().get(idx).cloned() {
+                    if self.agent.mode.is_agent() {
+                        self.enter_chat_mode();
+                    }
                     if self.load_listed(&item) {
                         self.push(Message::note(format!(
                             "Loaded conversation: {}.",
@@ -264,8 +301,12 @@ impl App {
                 self.command("/fork");
             }
             PaletteAction::NewConversation => {
-                self.start_new_conversation();
-                self.push(Message::note("New conversation started."));
+                if self.agent.mode.is_agent() {
+                    self.new_agent_session();
+                } else {
+                    self.start_new_conversation();
+                    self.push(Message::note("New conversation started."));
+                }
             }
             PaletteAction::ToggleReasoning => self.toggle_reasoning(),
             PaletteAction::SetEffort(eff) => {

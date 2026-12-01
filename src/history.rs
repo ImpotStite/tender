@@ -689,17 +689,40 @@ pub fn remove(path: &Path) -> bool {
     fs::remove_file(path).is_ok()
 }
 
+fn markdown_fence(content: &str) -> String {
+    let mut max_run = 0usize;
+    let mut cur = 0usize;
+    for ch in content.chars() {
+        if ch == '`' {
+            cur += 1;
+            max_run = max_run.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    "`".repeat((max_run + 1).max(3))
+}
+
 pub fn export(conv: &Conversation) -> Result<PathBuf, String> {
+    export_to_dir(&dir(), conv)
+}
+
+pub fn export_to_dir(target_dir: &Path, conv: &Conversation) -> Result<PathBuf, String> {
     if !conv.messages.iter().any(|entry| entry.role == Role::User) {
         return Err("Nothing to export.".to_string());
     }
-    let paths = dir();
-    fs::create_dir_all(&paths).map_err(|err| err.to_string())?;
-    let raw: String = title_of(conv)
+    fs::create_dir_all(target_dir).map_err(|err| err.to_string())?;
+    let source_title = if conv.title_custom && !conv.title.trim().is_empty() {
+        conv.title.clone()
+    } else {
+        title_of(conv)
+    };
+    let raw: String = source_title
         .chars()
         .filter(|entry| entry.is_alphanumeric() || *entry == '-' || *entry == '_' || *entry == ' ')
         .collect();
-    let safe: String = raw.trim().chars().take(32).collect();
+    let safe = raw.trim().chars().take(32).collect::<String>();
+    let safe = safe.trim().to_string();
     let safe = if safe.is_empty() {
         "conversation".to_string()
     } else {
@@ -732,7 +755,7 @@ pub fn export(conv: &Conversation) -> Result<PathBuf, String> {
             }
         }
     }
-    let path = paths.join(format!("export_{}_{}.md", file_component(&conv.id), safe));
+    let path = target_dir.join(format!("export_{}_{}.md", file_component(&conv.id), safe));
     fs::write(&path, body).map_err(|err| err.to_string())?;
     Ok(path)
 }
@@ -765,7 +788,8 @@ pub fn export_agent_session_to_dir(
         .chars()
         .filter(|entry| entry.is_alphanumeric() || *entry == '-' || *entry == '_' || *entry == ' ')
         .collect();
-    let safe_title: String = raw.trim().chars().take(32).collect();
+    let safe_title = raw.trim().chars().take(32).collect::<String>();
+    let safe_title = safe_title.trim().to_string();
     let safe_title = if safe_title.is_empty() {
         "agent-session".to_string()
     } else {
@@ -811,19 +835,37 @@ pub fn export_agent_session_to_dir(
                 tool.tool
             ));
             if !tool.input_detail.trim().is_empty() {
-                body.push_str("**Input:**\n```json\n");
-                body.push_str(tool.input_detail.trim());
-                body.push_str("\n```\n\n");
+                let text = tool.input_detail.trim();
+                let fence = markdown_fence(text);
+                body.push_str("**Input:**\n");
+                body.push_str(&fence);
+                body.push_str("json\n");
+                body.push_str(text);
+                body.push('\n');
+                body.push_str(&fence);
+                body.push_str("\n\n");
             }
             if let Some(output) = tool.output.as_deref().filter(|s| !s.trim().is_empty()) {
-                body.push_str("**Output:**\n```text\n");
-                body.push_str(output.trim());
-                body.push_str("\n```\n\n");
+                let text = output.trim();
+                let fence = markdown_fence(text);
+                body.push_str("**Output:**\n");
+                body.push_str(&fence);
+                body.push_str("text\n");
+                body.push_str(text);
+                body.push('\n');
+                body.push_str(&fence);
+                body.push_str("\n\n");
             }
             if let Some(err) = tool.error.as_deref().filter(|s| !s.trim().is_empty()) {
-                body.push_str("**Error:**\n```text\n");
-                body.push_str(err.trim());
-                body.push_str("\n```\n\n");
+                let text = err.trim();
+                let fence = markdown_fence(text);
+                body.push_str("**Error:**\n");
+                body.push_str(&fence);
+                body.push_str("text\n");
+                body.push_str(text);
+                body.push('\n');
+                body.push_str(&fence);
+                body.push_str("\n\n");
             }
             body.push_str("</details>\n\n");
         }
@@ -831,12 +873,11 @@ pub fn export_agent_session_to_dir(
     if !diffs.is_empty() {
         body.push_str("## File Diffs\n\n");
         for diff in diffs {
+            let patch = diff.patch.trim();
+            let fence = markdown_fence(patch);
             body.push_str(&format!(
-                "<details>\n<summary>{} (+{}/-{})</summary>\n\n```diff\n{}\n```\n\n</details>\n\n",
-                diff.file,
-                diff.additions,
-                diff.deletions,
-                diff.patch.trim()
+                "<details>\n<summary>{} (+{}/-{})</summary>\n\n{fence}diff\n{patch}\n{fence}\n\n</details>\n\n",
+                diff.file, diff.additions, diff.deletions
             ));
         }
     }
@@ -1073,24 +1114,15 @@ mod tests {
         let user = Message {
             kind: Kind::User,
             body: "Add unit test".into(),
-            reasoning: String::new(),
-            pending: false,
-            partial: false,
-            tokens_in: None,
-            tokens_out: None,
-            tokens_cached: None,
-            api_content: None,
+            ..Message::new(Kind::User, "")
         };
         let assistant = Message {
             kind: Kind::Assistant,
             body: "Added the test.".into(),
             reasoning: "Inspect test helper first.".into(),
-            pending: false,
-            partial: false,
             tokens_in: Some(100),
             tokens_out: Some(20),
-            tokens_cached: None,
-            api_content: None,
+            ..Message::new(Kind::Assistant, "")
         };
         let tool = ToolCallItem {
             id: "call_1".into(),
@@ -1129,6 +1161,57 @@ mod tests {
         assert!(content.contains("<summary>bash (completed) — cargo test</summary>"));
         assert!(content.contains("<summary>src/lib.rs (+1/-1)</summary>"));
         assert!(content.contains("```diff"));
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn regression_export_uses_custom_title_and_escapes_inner_backticks() {
+        use crate::app::{Kind, Message};
+        use crate::harness::types::{ToolCallItem, ToolCallStatus};
+
+        let folder =
+            std::env::temp_dir().join(format!("tender-hist-{}-fence-export", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+
+        let mut conv = Conversation::new("qwen/qwen3.8-27b");
+        conv.title = "Custom Heading Title".to_string();
+        conv.title_custom = true;
+        conv.messages.push(Entry::user("Hello"));
+        let md_path = export_to_dir(&folder, &conv).expect("export chat");
+        let md = fs::read_to_string(&md_path).unwrap();
+        assert!(md.starts_with("# Tender: Custom Heading Title\n"));
+        assert!(md_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.contains("Custom Heading Title")));
+
+        let tool = ToolCallItem {
+            id: "call_fence".into(),
+            message_id: "msg_fence".into(),
+            tool: "bash".into(),
+            title: Some("fence test".into()),
+            status: ToolCallStatus::Completed,
+            input_summary: "cat file.md".into(),
+            input_detail: "```rs\nfn a() {}\n```".into(),
+            output: Some("```text\nhi\n```".into()),
+            diff: None,
+            error: None,
+            started_ms: Some(1),
+            ended_ms: Some(2),
+        };
+        let agent_path = export_agent_session_to_dir(
+            &folder,
+            "Fence Check",
+            "ses_fence",
+            "qwen/qwen3.8-27b",
+            &[Message::new(Kind::User, "check")],
+            &[tool],
+            &[],
+        )
+        .expect("export agent fence");
+        let agent_md = fs::read_to_string(&agent_path).unwrap();
+        assert!(agent_md.contains("````json\n```rs\nfn a() {}\n```\n````"));
+        assert!(agent_md.contains("````text\n```text\nhi\n```\n````"));
         let _ = fs::remove_dir_all(&folder);
     }
 }

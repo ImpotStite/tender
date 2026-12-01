@@ -1,6 +1,8 @@
 use super::*;
 use std::time::{Duration, Instant};
 
+use crate::harness::types::HarnessClient;
+
 const QUIT_CONFIRM: Duration = Duration::from_secs(2);
 const COPY_FLASH: Duration = Duration::from_millis(1500);
 
@@ -16,7 +18,7 @@ impl App {
         if self.history.last().map(String::as_str) != Some(text.as_str()) {
             self.history.push(text.clone());
         }
-        self.messages.push(Message::user(text.clone()));
+        self.push_turn_before_queued(Message::user(text.clone()), None);
         self.persist_user_turn(&text);
         self.conv.effort = self.effort.clone();
         self.persist_view();
@@ -51,6 +53,48 @@ impl App {
     }
 
     pub(super) fn regenerate(&mut self) {
+        if self.agent.mode.is_agent() {
+            if self.streaming {
+                self.abort_agent();
+            }
+            self.discard_queue();
+            let Some(prompt) = self
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.kind == Kind::User)
+                .map(|m| super::agent::strip_chat_handoff_wrapper(&m.body).to_string())
+            else {
+                self.push(Message::error("There is no response to regenerate."));
+                return;
+            };
+            if let (Some(sid), Some(rt)) = (self.agent.session_id.clone(), self.agent_rt.as_ref()) {
+                let client = rt.client.clone();
+                if let Ok(msgs) = self.rt.block_on(client.get_messages(&sid)) {
+                    if let Some(last_user) = msgs
+                        .iter()
+                        .rev()
+                        .find(|m| m.role == crate::harness::types::AgentRole::User)
+                    {
+                        if self.rt.block_on(client.revert(&sid, &last_user.id)).is_ok() {
+                            let remaining = self
+                                .rt
+                                .block_on(client.get_messages(&sid))
+                                .unwrap_or_default();
+                            let diffs = self
+                                .rt
+                                .block_on(client.get_diff(&sid, None))
+                                .unwrap_or_default();
+                            self.apply_agent_messages_and_diffs(remaining, diffs);
+                            self.recompute_agent_gauge_from_messages();
+                        }
+                    }
+                }
+            }
+            self.cache_width = 0;
+            self.send_agent_prompt(prompt);
+            return;
+        }
         if self.streaming {
             self.abort_chat();
             self.pending_user = None;
@@ -151,7 +195,7 @@ impl App {
             )));
         }
 
-        self.messages.push(Message::assistant());
+        self.push_turn_before_queued(Message::assistant(), None);
         self.pending_user = Some(text);
         self.streaming = true;
         self.stick = true;
@@ -179,7 +223,37 @@ impl App {
     }
 
     pub(super) fn transcript(&self) -> Vec<serde_json::Value> {
-        let system_text = self.conv.system_prompt();
+        let mut system_text = self.conv.system_prompt().to_string();
+        if !self.agent.diffs.is_empty() || !self.agent.tools.is_empty() {
+            let mut notes = Vec::new();
+            if !self.agent.diffs.is_empty() {
+                let files: Vec<String> = self
+                    .agent
+                    .diffs
+                    .iter()
+                    .take(12)
+                    .map(|d| format!("{} (+{}/-{})", d.file, d.additions, d.deletions))
+                    .collect();
+                notes.push(format!(
+                    "Workspace files modified by Agent: {}",
+                    files.join(", ")
+                ));
+            }
+            if !self.agent.tools.is_empty() {
+                let recent: Vec<String> = self
+                    .agent
+                    .tools
+                    .iter()
+                    .rev()
+                    .take(6)
+                    .rev()
+                    .map(|t| format!("{} ({:?})", t.tool, t.status).to_lowercase())
+                    .collect();
+                notes.push(format!("Recent Agent tool runs: {}", recent.join(", ")));
+            }
+            system_text.push_str("\n\n[Agent workspace state]\n");
+            system_text.push_str(&notes.join("\n"));
+        }
         let mut out = vec![serde_json::json!({ "role": "system", "content": system_text })];
         for message in &self.messages {
             match message.kind {
@@ -242,12 +316,12 @@ impl App {
             Delta::Models(ids) => {
                 self.models = ids;
                 if !self.models.is_empty() && !self.models.iter().any(|id| id == &self.model) {
-                    if self.models.iter().any(|id| id == DEFAULT_MODEL) {
-                        self.model = DEFAULT_MODEL.to_string();
+                    let next = if self.models.iter().any(|id| id == DEFAULT_MODEL) {
+                        DEFAULT_MODEL.to_string()
                     } else {
-                        self.model = self.models[0].clone();
-                    }
-                    self.save_config();
+                        self.models[0].clone()
+                    };
+                    self.set_active_model(next);
                 }
                 self.booting = false;
                 self.announce_models = false;
@@ -309,6 +383,7 @@ impl App {
                 }
                 self.session_cost +=
                     crate::api::rates_for(&self.model).cost(stats.prompt, stats.completion, cached);
+                self.session_cost_tracked = true;
                 if let Some(message) = self
                     .messages
                     .iter_mut()

@@ -31,13 +31,13 @@ const TOAST_MAX: usize = 4;
 
 pub const COMMANDS: [(&str, &str); 29] = [
     ("/help", "show help and available commands"),
-    ("/agent", "enter Agent mode (build or plan)"),
-    ("/chat", "return to direct Chat mode"),
+    ("/agent", "enable or toggle Agent mode (on|off|build|plan)"),
+    ("/chat", "disable Agent mode and switch to direct Chat"),
     ("/build", "switch Agent mode to Build"),
     ("/plan", "switch Agent mode to read-only Plan"),
     (
         "/permissions",
-        "set Agent permission policy (strict|ask|auto)",
+        "choose Agent permission policy from the selection menu",
     ),
     ("/harness", "show harness status, logs, or restart"),
     ("/handoff", "summarize session into a fresh Agent session"),
@@ -79,6 +79,7 @@ pub enum ChoiceMenu {
     Model,
     Effort,
     Theme,
+    Permissions,
 }
 
 #[derive(Clone, Debug)]
@@ -86,8 +87,10 @@ pub enum PaletteAction {
     OpenModelMenu,
     OpenEffortMenu,
     OpenThemeMenu,
+    OpenPermissionsMenu,
     SetModel(String),
     SetTheme(ThemeId),
+    SetPermissions(crate::harness::types::PermissionPolicy),
     OpenConversation(usize),
     OpenSessionPicker,
     OpenStats,
@@ -499,10 +502,13 @@ pub struct Message {
     pub tokens_out: Option<u32>,
     pub tokens_cached: Option<u32>,
     pub api_content: Option<serde_json::Value>,
+    pub tools: Vec<crate::harness::types::ToolCallItem>,
+    pub subagents: Vec<crate::harness::types::SubagentItem>,
+    pub diffs: Vec<crate::harness::types::FileDiff>,
 }
 
 impl Message {
-    fn new(kind: Kind, body: impl Into<String>) -> Self {
+    pub(crate) fn new(kind: Kind, body: impl Into<String>) -> Self {
         Self {
             kind,
             body: body.into(),
@@ -513,6 +519,9 @@ impl Message {
             tokens_out: None,
             tokens_cached: None,
             api_content: None,
+            tools: Vec::new(),
+            subagents: Vec::new(),
+            diffs: Vec::new(),
         }
     }
 
@@ -674,6 +683,14 @@ pub struct App {
     pub(crate) modal_rect: Rect,
     pub agent: crate::harness::types::AgentState,
     pub(crate) agent_rt: Option<agent::AgentRuntime>,
+    pub(crate) agent_startup_job: Option<JoinHandle<Result<agent::AgentStartBundle, String>>>,
+    pub(crate) agent_auto_fallback: bool,
+    pub(crate) agent_synced_msg_count: usize,
+    pub(crate) agent_op_gen: u64,
+    pub(crate) last_agent_synced_before_send: Option<usize>,
+    pub(crate) pending_questions:
+        std::collections::VecDeque<crate::harness::types::QuestionRequest>,
+    pub(crate) session_cost_tracked: bool,
     pub(crate) expanded_tools: HashSet<(usize, usize)>,
     pub(crate) expanded_diffs: HashSet<(usize, usize)>,
     pub(crate) expanded_reasoning: HashSet<usize>,
@@ -743,6 +760,10 @@ pub(crate) struct UrlHit {
 
 impl App {
     pub fn new() -> Result<Self, String> {
+        Self::new_inner(!cfg!(test))
+    }
+
+    fn new_inner(auto_start_agent: bool) -> Result<Self, String> {
         let rt = runtime::build()?;
         let client = api::client()?;
         let (tx, rx) = unbounded_channel();
@@ -896,16 +917,31 @@ impl App {
             jump_bottom: Rect::default(),
             modal_rect: Rect::default(),
             agent: crate::harness::types::AgentState {
+                mode: if auto_start_agent {
+                    crate::harness::types::AgentMode::Build
+                } else {
+                    crate::harness::types::AgentMode::Chat
+                },
                 policy: agent::parse_permission_policy(&settings),
                 ..crate::harness::types::AgentState::default()
             },
             agent_rt: None,
+            agent_startup_job: None,
+            agent_auto_fallback: false,
+            agent_synced_msg_count: 0,
+            agent_op_gen: 0,
+            last_agent_synced_before_send: None,
+            pending_questions: std::collections::VecDeque::new(),
+            session_cost_tracked: false,
             expanded_tools: HashSet::new(),
             expanded_diffs: HashSet::new(),
             expanded_reasoning: HashSet::new(),
         };
         if api::api_key_from_settings(&settings).is_some() {
             app.spawn_models(false);
+            if auto_start_agent {
+                app.start_agent_background(true);
+            }
         } else {
             app.open_setup();
             app.booting = false;
@@ -978,11 +1014,27 @@ impl App {
         self.draft_changed_at = None;
         self.booting = true;
         self.spawn_models(false);
+        let agent_reload_pending = self.agent.mode.is_agent()
+            && (self.agent_startup_job.is_some()
+                || self
+                    .agent_rt
+                    .as_ref()
+                    .is_some_and(|rt| rt.process.is_some()));
+        if agent_reload_pending {
+            if self.streaming {
+                self.toast("Credentials updated; run /harness restart after this turn.");
+            } else {
+                let sid = self.agent.session_id.clone();
+                self.restart_agent_preserving_session(sid);
+            }
+        } else if self.agent.mode.is_agent() && self.agent_rt.is_none() {
+            self.start_agent_background(true);
+        }
         self.push(Message::note("API configuration saved."));
     }
 
     pub fn demo() -> Result<Self, String> {
-        let mut app = Self::new()?;
+        let mut app = Self::new_inner(false)?;
         if let Some(job) = app.models_job.take() {
             job.abort();
         }
@@ -996,6 +1048,7 @@ impl App {
         app.session_out = 860;
         app.session_cached = 12_400;
         app.session_cost = estimate_cost(&app.model, 48_200, 860, 12_400);
+        app.session_cost_tracked = true;
         Ok(app)
     }
 
@@ -1069,11 +1122,70 @@ impl App {
             .map(|(text, _)| text.as_str())
     }
 
+    pub(crate) fn set_active_model(&mut self, model: String) {
+        self.model = model;
+        self.save_config();
+        let window = self
+            .agent_rt
+            .as_ref()
+            .map(|rt| api::context_window_for_with_overrides(&self.model, &rt.model_overrides))
+            .unwrap_or_else(|| api::context_window_for(&self.model));
+        self.agent.gauge.window_tokens = window;
+        let needs_harness_reload = self.agent.mode.is_agent()
+            && self.agent_rt.as_ref().is_some_and(|rt| {
+                rt.process.is_some() && !rt.configured_models.contains(&self.model)
+            });
+        if needs_harness_reload {
+            if self.streaming {
+                self.toast("Model switched; run /harness restart after this turn for Agent mode.");
+            } else {
+                let preserved_sid = self.agent.session_id.clone();
+                self.restart_agent_preserving_session(preserved_sid);
+                self.toast("Reloaded Agent harness for new model.");
+            }
+        }
+    }
+
+    pub(super) fn push_turn_before_queued(
+        &mut self,
+        user: Message,
+        assistant: Option<Message>,
+    ) -> usize {
+        let at = self
+            .messages
+            .iter()
+            .position(|m| m.kind == Kind::Queued)
+            .unwrap_or(self.messages.len());
+        self.messages.insert(at, user);
+        let mut after = at + 1;
+        if let Some(asst) = assistant {
+            self.messages.insert(after, asst);
+            after += 1;
+        }
+        after
+    }
+
     pub fn set_workspace_path(&mut self, raw: &str) -> Result<PathBuf, String> {
         let path = crate::files::resolve_workspace_dir(&self.workspace_launch, raw)?;
+        let changed = path != self.workspace;
         self.workspace = path.clone();
         self.conv.workspace = path.to_string_lossy().into_owned();
         self.save_conv_if_started();
+        if changed
+            && (self.agent_startup_job.is_some()
+                || self
+                    .agent_rt
+                    .as_ref()
+                    .is_some_and(|rt| rt.process.is_some()))
+        {
+            self.shutdown_agent();
+            if self.agent.mode.is_agent() {
+                self.reset_agent_canvas();
+                if let Err(err) = self.ensure_agent_started() {
+                    self.push(Message::error(err));
+                }
+            }
+        }
         Ok(path)
     }
 
@@ -1312,7 +1424,10 @@ impl App {
             self.workspace_launch.clone()
         };
         self.conv = conv;
-        self.expanded_code.clear();
+        self.clear_transient_session_state();
+        self.agent_synced_msg_count = 0;
+        self.last_agent_synced_before_send = None;
+        self.agent.session_id = None;
         self.apply_saved_view();
         self.cache_width = 0;
         true
@@ -1323,10 +1438,13 @@ impl App {
         self.save_conv_if_started();
         self.pending_user = None;
         self.messages.clear();
+        self.clear_transient_session_state();
+        self.agent_synced_msg_count = 0;
+        self.last_agent_synced_before_send = None;
+        self.agent.session_id = None;
         self.scroll = 0;
         self.stick = true;
         self.notify_ready = false;
-        self.expanded_code.clear();
         self.workspace = self.workspace_launch.clone();
         self.conv = self.new_conversation();
         self.cache_width = 0;
@@ -1344,11 +1462,34 @@ impl App {
         if removed && current {
             self.pending_user = None;
             self.messages.clear();
-            self.expanded_code.clear();
+            self.clear_transient_session_state();
+            self.agent_synced_msg_count = 0;
+            self.last_agent_synced_before_send = None;
+            self.agent.session_id = None;
             self.conv = self.new_conversation();
             self.cache_width = 0;
         }
         removed
+    }
+
+    pub(super) fn clear_transient_session_state(&mut self) {
+        self.agent.tools.clear();
+        self.agent.subagents.clear();
+        self.agent.diffs.clear();
+        self.agent.pending_permissions.clear();
+        self.agent.active_question = None;
+        self.pending_questions.clear();
+        self.agent.question_state = crate::harness::types::QuestionPromptState::default();
+        self.agent.gauge.used_tokens = 0;
+        self.agent.compacting = false;
+        if let Some(ref mut rt) = self.agent_rt {
+            rt.handoff_warned_75 = false;
+        }
+        self.expanded_code.clear();
+        self.expanded_tools.clear();
+        self.expanded_diffs.clear();
+        self.expanded_reasoning.clear();
+        self.agent_op_gen = self.agent_op_gen.wrapping_add(1);
     }
 
     pub(super) fn toggle_reasoning(&mut self) {
@@ -2954,5 +3095,48 @@ mod tests {
         app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.stick);
         assert!(!app.notify_ready);
+    }
+
+    #[test]
+    fn regression_modal_blocks_mouse_clickthrough_paste_leakage_and_rename_state() {
+        let mut app = chat_app();
+        app.help = true;
+        app.input = "keep".into();
+        app.cursor = 4;
+        app.handle(Event::Paste("leaked".into()));
+        assert_eq!(app.input, "keep");
+
+        app.help = false;
+        app.choice_menu = Some(ChoiceMenu::Model);
+        app.modal_rect = Rect::new(5, 3, 40, 12);
+        app.input_rect = Rect::new(2, 6, 30, 3);
+        app.chrome_hits.push(ClickHit {
+            row: 6,
+            x: 10,
+            width: 8,
+            kind: ClickKind::HeaderTheme,
+            index: 0,
+        });
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 12,
+            row: 6,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.choice_menu, Some(ChoiceMenu::Model));
+
+        app.choice_menu = None;
+        app.agent.mode = crate::harness::types::AgentMode::Build;
+        app.agent.sessions.clear();
+        app.session_picker_open = true;
+        app.session_rename = Some("stale".into());
+        app.session_delete_confirm = None;
+        app.session_picker_selected = 1;
+        app.handle(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(app.session_rename.is_none());
+        assert!(!app.session_picker_open);
     }
 }

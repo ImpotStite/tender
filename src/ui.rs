@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::collections::HashSet;
 
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -28,7 +29,7 @@ use markdown::{
 #[cfg(test)]
 use markdown::{
     clean_latex_math, highlight_code_line, inline_spans, is_table_row, is_table_separator,
-    parse_ordered_list,
+    parse_ordered_list, FOLD_CODE_PREVIEW_LINES,
 };
 pub(crate) use markdown::{line_matches_search, matching_folded_fences};
 use overlays::*;
@@ -52,6 +53,7 @@ struct Rendered {
     links: LinkHits,
     queue: Vec<(usize, usize, usize)>,
     folds: Vec<(usize, FoldKey)>,
+    code_fold_bars: Vec<(usize, usize)>,
 }
 
 fn has_transcript_content(app: &App) -> bool {
@@ -140,7 +142,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         return;
     }
 
-    let text_width = (area.width as usize).saturating_sub(5).max(1);
+    let text_width = (area.width as usize).saturating_sub(6).max(1);
     app.input_width = text_width;
     let input = text::layout_input(&app.input, app.cursor, text_width);
     let suggestions = app.suggestions();
@@ -206,25 +208,35 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if app.modal_open() {
         dim_backdrop(frame, area, theme.bg);
     }
+    let mut drew_overlay = false;
     if app.help {
         draw_help(frame, area, app);
+        drew_overlay = true;
     }
     if app.palette_open {
         draw_palette(frame, area, app);
+        drew_overlay = true;
     }
     if app.session_picker_open {
         draw_session_picker(frame, area, app);
+        drew_overlay = true;
     }
     if app.stats_open {
         draw_stats(frame, area, app);
+        drew_overlay = true;
     }
     if app.choice_menu.is_some() {
         draw_choice_menu(frame, area, app);
+        drew_overlay = true;
     }
     if app.setup_open {
         draw_setup(frame, area, app);
+        drew_overlay = true;
     }
     if let Some(ref req) = app.agent.active_question {
+        if drew_overlay {
+            dim_backdrop(frame, area, theme.bg);
+        }
         app.modal_rect = crate::ui::agent_overlays::draw_question_modal(
             frame,
             area,
@@ -232,8 +244,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             &app.agent.question_state,
             &theme,
         );
+        drew_overlay = true;
     }
     if let Some(req) = app.agent.pending_permissions.front() {
+        if drew_overlay {
+            dim_backdrop(frame, area, theme.bg);
+        }
         app.modal_rect = crate::ui::agent_overlays::draw_permission_modal(
             frame,
             area,
@@ -518,13 +534,27 @@ fn draw_header_brand(frame: &mut Frame, area: Rect, app: &mut App) {
             },
         )
     };
+    let effort = format!(" {} ", app.effort);
+    let right_w = display_width(&effort) + 2;
+    let max_left = width.saturating_sub(right_w);
+    let brand_base_w = 2 + 1 + display_width(" Tender") + display_width(&badge_text);
+    let avail_after_badge = max_left.saturating_sub(brand_base_w);
     let model = if app.booting && !is_agent {
         "…".to_string()
     } else {
-        clip(&app.model, (width / 3).max(8))
+        let model_cap = avail_after_badge
+            .saturating_sub(2)
+            .min((width / 3).max(8))
+            .max(4);
+        clip(&app.model, model_cap)
     };
-    let effort = format!(" {} ", app.effort);
-    let right_w = display_width(&effort) + 2;
+    let model_badge = format!(" {model} ");
+    let avail_for_status = avail_after_badge.saturating_sub(display_width(&model_badge));
+    let status_text = if avail_for_status >= 6 {
+        format!("  {}", clip(status, avail_for_status.saturating_sub(2)))
+    } else {
+        String::new()
+    };
     let mut x = area.x;
     let mut spans = Vec::new();
     add_chrome_span(
@@ -574,22 +604,24 @@ fn draw_header_brand(frame: &mut Frame, area: Rect, app: &mut App) {
         &mut spans,
         &mut x,
         area.y,
-        format!(" {model} "),
+        model_badge,
         Style::default()
             .fg(theme.cyan)
             .bg(theme.surface_hi)
             .add_modifier(Modifier::BOLD),
         Some(crate::app::ClickKind::HeaderModel),
     );
-    add_chrome_span(
-        app,
-        &mut spans,
-        &mut x,
-        area.y,
-        format!("  {status}"),
-        Style::default().fg(theme.muted).bg(theme.surface),
-        None,
-    );
+    if !status_text.is_empty() {
+        add_chrome_span(
+            app,
+            &mut spans,
+            &mut x,
+            area.y,
+            status_text,
+            Style::default().fg(theme.muted).bg(theme.surface),
+            None,
+        );
+    }
     let used = (x.saturating_sub(area.x) as usize) + right_w;
     let gap = width.saturating_sub(used);
     add_chrome_span(
@@ -639,11 +671,12 @@ fn draw_header_meta(frame: &mut Frame, area: Rect, app: &mut App) {
         );
         return;
     }
-    let bar_w = 18usize.min(width / 5).max(6);
     let theme_name = app.theme_id.display_name();
     let right = format!(" {theme_name} ");
     let right_w = display_width(&right);
     let right_pad = 2usize;
+    let left_budget = width.saturating_sub(right_w + right_pad + 1);
+    let prefix_label = if width >= 56 { "  context " } else { "  " };
     let ws_name = app
         .workspace
         .file_name()
@@ -659,21 +692,39 @@ fn draw_header_meta(frame: &mut Frame, area: Rect, app: &mut App) {
             gauge.window_tokens = crate::app::model_context_limit(&app.model);
         }
         let pct = gauge.percent();
-        let (bar_fg, bar_bg, bar_color) = meter_parts(pct, bar_w, theme);
-        let mut line = crate::ui::agent::render_context_gauge(gauge, app.agent.compacting, &theme);
-        for span in &mut line.spans {
-            span.style = span.style.bg(theme.surface);
+        let line = crate::ui::agent::render_context_gauge(gauge, app.agent.compacting, &theme);
+        let tail_w: usize = line
+            .spans
+            .iter()
+            .map(|s| display_width(s.content.as_ref()))
+            .sum();
+        let prefix_w = display_width(prefix_label);
+        let bar_room = left_budget.saturating_sub(prefix_w + tail_w + 2);
+        let bar_w = if bar_room >= 4 {
+            18usize.min(width / 5).min(bar_room).max(4)
+        } else {
+            0
+        };
+        let mut s = vec![Span::styled(
+            prefix_label,
+            Style::default().fg(theme.muted).bg(theme.surface),
+        )];
+        if bar_w > 0 {
+            let (bar_fg, bar_bg, bar_color) = meter_parts(pct, bar_w, theme);
+            s.push(Span::styled(
+                bar_fg,
+                Style::default().fg(bar_color).bg(theme.surface),
+            ));
+            s.push(Span::styled(
+                bar_bg,
+                Style::default().fg(theme.line).bg(theme.surface),
+            ));
+            s.push(Span::styled("  ", Style::default().bg(theme.surface)));
         }
-        let mut s = vec![
-            Span::styled(
-                "  context ",
-                Style::default().fg(theme.muted).bg(theme.surface),
-            ),
-            Span::styled(bar_fg, Style::default().fg(bar_color).bg(theme.surface)),
-            Span::styled(bar_bg, Style::default().fg(theme.line).bg(theme.surface)),
-            Span::styled("  ", Style::default().bg(theme.surface)),
-        ];
-        s.extend(line.spans);
+        for mut span in line.spans {
+            span.style = span.style.bg(theme.surface);
+            s.push(span);
+        }
         s
     } else {
         let last_tokens = app
@@ -684,24 +735,40 @@ fn draw_header_meta(frame: &mut Frame, area: Rect, app: &mut App) {
             .unwrap_or(0);
         let limit = crate::app::model_context_limit(&app.model);
         let pct = ((last_tokens as f32 / limit as f32) * 100.0).clamp(0.0, 100.0) as u32;
-        let (bar_fg, bar_bg, bar_color) = meter_parts(pct, bar_w, theme);
-        let left_tail = format!(
-            "  {pct:>3}%  {} / {}",
+        let tail = format!(
+            "{pct:>3}%  {} / {}",
             crate::app::format_tokens(last_tokens),
             crate::app::format_tokens(limit)
         );
-        vec![
-            Span::styled(
-                "  context ",
-                Style::default().fg(theme.muted).bg(theme.surface),
-            ),
-            Span::styled(bar_fg, Style::default().fg(bar_color).bg(theme.surface)),
-            Span::styled(bar_bg, Style::default().fg(theme.line).bg(theme.surface)),
-            Span::styled(
-                left_tail,
-                Style::default().fg(theme.muted).bg(theme.surface),
-            ),
-        ]
+        let prefix_w = display_width(prefix_label);
+        let tail_w = display_width(&tail);
+        let bar_room = left_budget.saturating_sub(prefix_w + tail_w + 2);
+        let bar_w = if bar_room >= 4 {
+            18usize.min(width / 5).min(bar_room).max(4)
+        } else {
+            0
+        };
+        let mut s = vec![Span::styled(
+            prefix_label,
+            Style::default().fg(theme.muted).bg(theme.surface),
+        )];
+        if bar_w > 0 {
+            let (bar_fg, bar_bg, bar_color) = meter_parts(pct, bar_w, theme);
+            s.push(Span::styled(
+                bar_fg,
+                Style::default().fg(bar_color).bg(theme.surface),
+            ));
+            s.push(Span::styled(
+                bar_bg,
+                Style::default().fg(theme.line).bg(theme.surface),
+            ));
+            s.push(Span::styled("  ", Style::default().bg(theme.surface)));
+        }
+        s.push(Span::styled(
+            tail,
+            Style::default().fg(theme.muted).bg(theme.surface),
+        ));
+        s
     };
     let left_used: usize = spans
         .iter()
@@ -714,10 +781,9 @@ fn draw_header_meta(frame: &mut Frame, area: Rect, app: &mut App) {
         " ".repeat(gap),
         Style::default().bg(theme.surface),
     ));
+    let mut cursor_x = left_used + gap;
     if show_ws {
-        let ws_x = area
-            .x
-            .saturating_add((width.saturating_sub(right_pad + right_w + 1 + ws_w)) as u16);
+        let ws_x = area.x.saturating_add(cursor_x as u16);
         push_chrome(
             app,
             area.y,
@@ -730,10 +796,9 @@ fn draw_header_meta(frame: &mut Frame, area: Rect, app: &mut App) {
             Style::default().fg(theme.muted).bg(theme.surface_hi),
         ));
         spans.push(Span::styled(" ", Style::default().bg(theme.surface)));
+        cursor_x += ws_w + 1;
     }
-    let theme_x = area
-        .x
-        .saturating_add((width.saturating_sub(right_pad + right_w)) as u16);
+    let theme_x = area.x.saturating_add(cursor_x as u16);
     push_chrome(
         app,
         area.y,
@@ -787,6 +852,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
         links: pending_links,
         queue: pending_queue,
         folds: pending_folds,
+        ..
     } = pending_lines(app, text_width);
     let static_len = app.cache_lines.len();
     let total = static_len + dynamic.len();
@@ -983,6 +1049,24 @@ fn stable_message_count(messages: &[Message]) -> usize {
         .unwrap_or(messages.len())
 }
 
+struct MsgRenderCtx<'a> {
+    show_reasoning: bool,
+    theme: Theme,
+    expanded_tools: &'a HashSet<(usize, usize)>,
+    expanded_diffs: &'a HashSet<(usize, usize)>,
+}
+
+impl<'a> MsgRenderCtx<'a> {
+    fn from_app(app: &'a App) -> Self {
+        Self {
+            show_reasoning: app.show_reasoning,
+            theme: app.theme(),
+            expanded_tools: &app.expanded_tools,
+            expanded_diffs: &app.expanded_diffs,
+        }
+    }
+}
+
 fn refresh_cache(app: &mut App, width: usize) {
     let stable = stable_message_count(&app.messages);
     if app.cache_width == width
@@ -1000,53 +1084,70 @@ fn refresh_cache(app: &mut App, width: usize) {
     let mut queue = Vec::new();
     let mut folds = Vec::new();
     let mut edits = Vec::new();
-    for (msg_index, message) in app.messages[..stable].iter().enumerate() {
-        let sizes = if message.kind == Kind::Assistant {
-            fence_sizes(&message.body)
-        } else {
-            Vec::new()
-        };
-        let folded: Vec<usize> = sizes
-            .iter()
-            .enumerate()
-            .filter(|(index, n)| {
-                **n > FOLD_CODE_LINES && !app.expanded_code.contains(&(msg_index, *index))
-            })
-            .map(|(index, _)| index)
-            .collect();
-        let start = out.lines.len();
-        let code_at = out.code_blocks.len();
-        push_message(&mut out, message, width, app.show_reasoning, false, &folded);
-        if message.kind == Kind::User {
-            if let Some(role_line) = out.lines.get(start) {
-                if let Some(last_span) = role_line.spans.last() {
-                    if last_span.content.as_ref() == "✎ edit" {
-                        let col: usize = role_line.spans[..role_line.spans.len() - 1]
-                            .iter()
-                            .map(|s| display_width(s.content.as_ref()))
-                            .sum();
-                        edits.push((start, col as u16, display_width("✎ edit") as u16, msg_index));
+    {
+        let ctx = MsgRenderCtx::from_app(app);
+        for (msg_index, message) in app.messages[..stable].iter().enumerate() {
+            let sizes = if message.kind == Kind::Assistant {
+                fence_sizes(&message.body)
+            } else {
+                Vec::new()
+            };
+            let folded: Vec<usize> = sizes
+                .iter()
+                .enumerate()
+                .filter(|(index, n)| {
+                    **n > FOLD_CODE_LINES && !app.expanded_code.contains(&(msg_index, *index))
+                })
+                .map(|(index, _)| index)
+                .collect();
+            let start = out.lines.len();
+            let code_at = out.code_blocks.len();
+            let bar_at = out.code_fold_bars.len();
+            let fold_at = out.folds.len();
+            push_message(&mut out, msg_index, message, width, false, &folded, &ctx);
+            if message.kind == Kind::User {
+                if let Some(role_line) = out.lines.get(start) {
+                    if let Some(last_span) = role_line.spans.last() {
+                        if last_span.content.as_ref() == "✎ edit" {
+                            let col: usize = role_line.spans[..role_line.spans.len() - 1]
+                                .iter()
+                                .map(|s| display_width(s.content.as_ref()))
+                                .sum();
+                            edits.push((
+                                start,
+                                col as u16,
+                                display_width("✎ edit") as u16,
+                                msg_index,
+                            ));
+                        }
                     }
                 }
             }
-        }
-        let lines = &mut out.lines;
-        let copy_offset = usize::from(
-            message.kind == Kind::Assistant && !message.pending && !message.body.trim().is_empty(),
-        );
-        for (fence, (line_idx, _)) in out
-            .code_blocks
-            .get(code_at + copy_offset..)
-            .into_iter()
-            .flatten()
-            .enumerate()
-        {
-            if sizes.get(fence).copied().unwrap_or(0) > FOLD_CODE_LINES {
-                folds.push((*line_idx, FoldKey::Code(msg_index, fence)));
+            let copy_offset = usize::from(
+                message.kind == Kind::Assistant
+                    && !message.pending
+                    && !message.body.trim().is_empty(),
+            );
+            for (fence, (line_idx, _)) in out
+                .code_blocks
+                .get(code_at + copy_offset..)
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                if sizes.get(fence).copied().unwrap_or(0) > FOLD_CODE_LINES {
+                    folds.push((*line_idx, FoldKey::Code(msg_index, fence)));
+                }
             }
-        }
-        if message.kind == Kind::Queued {
-            queue.push((start, lines.len(), msg_index));
+            for &(bar_line, fence) in out.code_fold_bars.get(bar_at..).into_iter().flatten() {
+                folds.push((bar_line, FoldKey::Code(msg_index, fence)));
+            }
+            for &(fold_line, key) in out.folds.get(fold_at..).into_iter().flatten() {
+                folds.push((fold_line, key));
+            }
+            if message.kind == Kind::Queued {
+                queue.push((start, out.lines.len(), msg_index));
+            }
         }
     }
     app.cache_lines = out.lines;
@@ -1064,22 +1165,27 @@ fn refresh_cache(app: &mut App, width: usize) {
 fn pending_lines(app: &App, width: usize) -> Rendered {
     let mut out = Rendered::default();
     let stable = stable_message_count(&app.messages);
+    let ctx = MsgRenderCtx::from_app(app);
     for (offset, message) in app.messages[stable..].iter().enumerate() {
         let msg_index = stable + offset;
         let start = out.lines.len();
         let animate = message.kind == Kind::Assistant && message.pending;
-        push_message(&mut out, message, width, app.show_reasoning, animate, &[]);
+        push_message(&mut out, msg_index, message, width, animate, &[], &ctx);
         if message.kind == Kind::Queued {
             out.queue.push((start, out.lines.len(), msg_index));
         }
     }
-    if app.agent.mode.is_agent() {
-        let theme = app.theme();
+    let has_per_message_agent_items = app
+        .messages
+        .iter()
+        .any(|m| !m.tools.is_empty() || !m.subagents.is_empty() || !m.diffs.is_empty());
+    if app.agent.mode.is_agent() && !has_per_message_agent_items {
+        let theme = &ctx.theme;
         if !app.agent.subagents.is_empty() {
             out.lines.extend(crate::ui::agent::render_subagents(
                 &app.agent.subagents,
                 width,
-                &theme,
+                theme,
             ));
             out.lines.push(Line::from(""));
         }
@@ -1088,7 +1194,7 @@ fn pending_lines(app: &App, width: usize) -> Rendered {
             out.folds.push((line_idx, FoldKey::Tool(0, idx)));
             let expanded = app.expanded_tools.contains(&(0, idx));
             out.lines.extend(crate::ui::agent::render_tool_card(
-                tool, expanded, width, &theme,
+                tool, expanded, width, theme,
             ));
         }
         for (idx, diff) in app.agent.diffs.iter().enumerate() {
@@ -1096,7 +1202,7 @@ fn pending_lines(app: &App, width: usize) -> Rendered {
             out.folds.push((line_idx, FoldKey::Diff(0, idx)));
             let expanded = app.expanded_diffs.contains(&(0, idx));
             out.lines.extend(crate::ui::agent::render_diff_block(
-                diff, expanded, width, &theme,
+                diff, expanded, width, theme,
             ));
         }
     }
@@ -1105,18 +1211,22 @@ fn pending_lines(app: &App, width: usize) -> Rendered {
 
 fn push_message(
     out: &mut Rendered,
+    msg_index: usize,
     message: &Message,
     width: usize,
-    show_reasoning: bool,
     animate: bool,
     folded_fences: &[usize],
+    ctx: &MsgRenderCtx<'_>,
 ) {
     let Rendered {
         lines,
         code_blocks,
         links,
+        folds,
+        code_fold_bars,
         ..
     } = out;
+    let show_reasoning = ctx.show_reasoning;
     let (label, color) = match message.kind {
         Kind::User => ("You", paint().purple),
         Kind::Assistant => (crate::APP_NAME, paint().cyan),
@@ -1181,7 +1291,28 @@ fn push_message(
             lines.push(Line::from(""));
         }
     }
+    let has_agent_cards =
+        !message.subagents.is_empty() || !message.tools.is_empty() || !message.diffs.is_empty();
+    if !message.subagents.is_empty() {
+        lines.extend(crate::ui::agent::render_subagents(
+            &message.subagents,
+            width,
+            &ctx.theme,
+        ));
+        lines.push(Line::from(""));
+    }
+    for (idx, tool) in message.tools.iter().enumerate() {
+        let line_idx = lines.len();
+        folds.push((line_idx, FoldKey::Tool(msg_index, idx)));
+        let expanded = ctx.expanded_tools.contains(&(msg_index, idx));
+        lines.extend(crate::ui::agent::render_tool_card(
+            tool, expanded, width, &ctx.theme,
+        ));
+    }
     let mut body = message.body.clone();
+    if !message.tools.is_empty() && !body.trim().is_empty() {
+        lines.push(Line::from(""));
+    }
     if animate && message.pending && body.trim().is_empty() && message.reasoning.trim().is_empty() {
         body = pulse();
     } else if animate && message.pending && blink() {
@@ -1220,19 +1351,28 @@ fn push_message(
                     ));
                 }
             }
-        } else {
+        } else if !has_agent_cards {
             lines.push(with_rail(Line::from(""), color));
         }
     } else if message.kind == Kind::Assistant {
         let mut body_lines = Vec::new();
-        let (blocks, md_links) =
-            push_markdown_folded(&mut body_lines, &body, inner, body_color, folded_fences);
+        let (blocks, md_links, md_fold_bars) = push_markdown_folded(
+            &mut body_lines,
+            &body,
+            inner,
+            body_color,
+            folded_fences,
+            !animate,
+        );
         let start = lines.len();
         for line in body_lines {
             lines.push(with_rail(line, color));
         }
         for (idx, content) in blocks {
             code_blocks.push((start + idx, content));
+        }
+        for (idx, fence) in md_fold_bars {
+            code_fold_bars.push((start + idx, fence));
         }
         for (idx, col_start, col_end, url) in md_links {
             links.push((
@@ -1259,6 +1399,17 @@ fn push_message(
                 color,
             ));
         }
+    }
+    if !message.diffs.is_empty() && !body.trim().is_empty() {
+        lines.push(Line::from(""));
+    }
+    for (idx, diff) in message.diffs.iter().enumerate() {
+        let line_idx = lines.len();
+        folds.push((line_idx, FoldKey::Diff(msg_index, idx)));
+        let expanded = ctx.expanded_diffs.contains(&(msg_index, idx));
+        lines.extend(crate::ui::agent::render_diff_block(
+            diff, expanded, width, &ctx.theme,
+        ));
     }
     lines.push(Line::from(""));
 }
@@ -1786,9 +1937,19 @@ Check: $5437 \times 1 + 453 \times (-12) = 5437 - 5436 = 1$ ✓
             tokens_out: None,
             tokens_cached: None,
             api_content: None,
+            tools: Vec::new(),
+            subagents: Vec::new(),
+            diffs: Vec::new(),
         };
         let mut out = Rendered::default();
-        push_message(&mut out, &message, 60, false, false, &[]);
+        let empty = HashSet::new();
+        let ctx = MsgRenderCtx {
+            show_reasoning: false,
+            theme: paint(),
+            expanded_tools: &empty,
+            expanded_diffs: &empty,
+        };
+        push_message(&mut out, 0, &message, 60, false, &[], &ctx);
         assert!(out.lines.iter().any(|line| {
             line.spans
                 .iter()
@@ -1835,16 +1996,35 @@ Check: $5437 \times 1 + 453 \times (-12) = 5437 - 5436 = 1$ ✓
         let body = format!("```rs\n{}```", "fn x() {}\n".repeat(20));
         assert!(fence_sizes(&body)[0] > FOLD_CODE_LINES);
         let mut lines = Vec::new();
-        let (blocks, _) = push_markdown_folded(&mut lines, &body, 40, paint().fg, &[0]);
+        let (blocks, _, fold_bars) =
+            push_markdown_folded(&mut lines, &body, 40, paint().fg, &[0], true);
         assert_eq!(blocks.len(), 1);
-        assert!(
-            lines.len() < 6,
-            "folded fence should keep the header only, got {}",
+        assert_eq!(blocks[0].1.lines().count(), 20);
+        assert_eq!(fold_bars.len(), 1);
+        // Header + 5 preview lines + expand bar + footer = 8 lines (vs 22 lines expanded)
+        assert_eq!(
+            lines.len(),
+            FOLD_CODE_PREVIEW_LINES + 3,
+            "folded fence should render 5-line preview + expand bar, got {}",
             lines.len()
         );
-        assert!(lines
+        let rendered: String = lines
             .iter()
-            .any(|line| { line.spans.iter().any(|span| span.content.contains('+')) }));
+            .flat_map(|line| line.spans.iter().map(|s| s.content.as_ref()))
+            .collect();
+        assert!(rendered.contains("1 │ "));
+        assert!(rendered.contains("5 │ "));
+        assert!(!rendered.contains("6 │ "));
+        assert!(rendered.contains("+15 lines"));
+        assert!(rendered.contains("15 more lines"));
+
+        let mut wide_lines = Vec::new();
+        push_markdown_folded(&mut wide_lines, &body, 60, paint().fg, &[0], true);
+        let wide: String = wide_lines
+            .iter()
+            .flat_map(|line| line.spans.iter().map(|s| s.content.as_ref()))
+            .collect();
+        assert!(wide.contains("15 more lines (click to expand)"));
     }
 
     #[test]
@@ -1874,6 +2054,9 @@ Check: $5437 \times 1 + 453 \times (-12) = 5437 - 5436 = 1$ ✓
             tokens_out: None,
             tokens_cached: None,
             api_content: None,
+            tools: Vec::new(),
+            subagents: Vec::new(),
+            diffs: Vec::new(),
         });
 
         assert_eq!(stable_message_count(&app.messages), pending_idx);
@@ -1920,10 +2103,13 @@ Check: $5437 \times 1 + 453 \times (-12) = 5437 - 5436 = 1$ ✓
             tokens_out: None,
             tokens_cached: None,
             api_content: None,
+            tools: Vec::new(),
+            subagents: Vec::new(),
+            diffs: Vec::new(),
         });
 
         sync_cache(&mut app, 60);
-        assert_eq!(app.cache_folds.len(), 1);
+        assert_eq!(app.cache_folds.len(), 2);
         let (line_idx, key) = app.cache_folds[0];
         assert_eq!(key, FoldKey::Code(msg_idx, 0));
         let header_text: String = app.cache_lines[line_idx]
@@ -1934,6 +2120,17 @@ Check: $5437 \times 1 + 453 \times (-12) = 5437 - 5436 = 1$ ✓
         assert!(
             header_text.contains("rust"),
             "fold hit should sit on fence header, got {header_text:?}"
+        );
+        let (bar_idx, bar_key) = app.cache_folds[1];
+        assert_eq!(bar_key, FoldKey::Code(msg_idx, 0));
+        let bar_text: String = app.cache_lines[bar_idx]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(
+            bar_text.contains("more lines"),
+            "second fold hit should sit on preview expand bar, got {bar_text:?}"
         );
     }
 
@@ -1994,6 +2191,9 @@ Check: $5437 \times 1 + 453 \times (-12) = 5437 - 5436 = 1$ ✓
             tokens_out: None,
             tokens_cached: None,
             api_content: None,
+            tools: Vec::new(),
+            subagents: Vec::new(),
+            diffs: Vec::new(),
         });
 
         sync_cache(&mut app, 60);
@@ -2160,9 +2360,19 @@ Check: $5437 \times 1 + 453 \times (-12) = 5437 - 5436 = 1$ ✓
             tokens_out: None,
             tokens_cached: None,
             api_content: None,
+            tools: Vec::new(),
+            subagents: Vec::new(),
+            diffs: Vec::new(),
         };
         let mut out = Rendered::default();
-        push_message(&mut out, &message, 80, false, false, &[]);
+        let empty = HashSet::new();
+        let ctx = MsgRenderCtx {
+            show_reasoning: false,
+            theme: paint(),
+            expanded_tools: &empty,
+            expanded_diffs: &empty,
+        };
+        push_message(&mut out, 0, &message, 80, false, &[], &ctx);
         let body_lines = &out.lines[1..out.lines.len() - 1];
         let joined: String = body_lines
             .iter()
@@ -2212,6 +2422,9 @@ Check: $5437 \times 1 + 453 \times (-12) = 5437 - 5436 = 1$ ✓
             tokens_out: None,
             tokens_cached: None,
             api_content: None,
+            tools: Vec::new(),
+            subagents: Vec::new(),
+            diffs: Vec::new(),
         });
         app.messages.push(Message {
             kind: Kind::Assistant,
@@ -2223,6 +2436,9 @@ Check: $5437 \times 1 + 453 \times (-12) = 5437 - 5436 = 1$ ✓
             tokens_out: Some(2048),
             tokens_cached: None,
             api_content: None,
+            tools: Vec::new(),
+            subagents: Vec::new(),
+            diffs: Vec::new(),
         });
 
         // Guard + narrow + standard viewports must never panic.
@@ -2520,5 +2736,231 @@ Check: $5437 \times 1 + 453 \times (-12) = 5437 - 5436 = 1$ ✓
             .collect();
         assert!(picker_txt.contains("Agent Sessions"));
         assert!(picker_txt.contains("[agent]"));
+    }
+
+    #[test]
+    fn agent_tool_calls_stay_grouped_inside_their_own_round() {
+        use crate::harness::types::AgentMode;
+        use crate::harness::types::{FileDiff, ToolCallItem, ToolCallStatus};
+
+        let mut app = App::demo().expect("demo");
+        app.agent.mode = AgentMode::Build;
+        app.messages.clear();
+
+        app.messages
+            .push(Message::new(Kind::User, "round one prompt"));
+        let mut r1 = Message::new(Kind::Assistant, "round one answer");
+        let t1 = ToolCallItem {
+            id: "t1".into(),
+            message_id: "m1".into(),
+            tool: "bash".into(),
+            title: None,
+            status: ToolCallStatus::Completed,
+            input_summary: "ls -la".into(),
+            input_detail: "{}".into(),
+            output: None,
+            diff: None,
+            error: None,
+            started_ms: Some(1),
+            ended_ms: Some(5),
+        };
+        r1.tools.push(t1.clone());
+        app.messages.push(r1);
+
+        app.messages
+            .push(Message::new(Kind::User, "round two prompt"));
+        let mut r2 = Message::new(Kind::Assistant, "round two answer");
+        let t2 = ToolCallItem {
+            id: "t2".into(),
+            message_id: "m2".into(),
+            tool: "read".into(),
+            title: None,
+            status: ToolCallStatus::Completed,
+            input_summary: "src/lib.rs".into(),
+            input_detail: "{}".into(),
+            output: None,
+            diff: None,
+            error: None,
+            started_ms: Some(10),
+            ended_ms: Some(12),
+        };
+        let d2 = FileDiff {
+            file: "src/edited.rs".into(),
+            patch: "@@ -1 +1 @@\n-a\n+b".into(),
+            additions: 1,
+            deletions: 1,
+            status: Some("modified".into()),
+        };
+        r2.tools.push(t2.clone());
+        r2.diffs.push(d2.clone());
+        app.messages.push(r2);
+
+        app.agent.tools = vec![t1, t2];
+        app.agent.diffs = vec![d2];
+
+        sync_cache(&mut app, 80);
+        let line_text = |idx: usize| -> String {
+            app.cache_lines[idx]
+                .spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect()
+        };
+        let find_line = |needle: &str| -> usize {
+            (0..app.cache_lines.len())
+                .find(|&i| line_text(i).contains(needle))
+                .unwrap_or_else(|| panic!("missing rendered line containing {needle:?}"))
+        };
+
+        let p1 = find_line("round one prompt");
+        let tool1 = find_line("ls -la");
+        let a1 = find_line("round one answer");
+        let p2 = find_line("round two prompt");
+        let tool2 = find_line("src/lib.rs");
+        let a2 = find_line("round two answer");
+        let diff2 = find_line("src/edited.rs");
+
+        assert!(p1 < tool1 && tool1 < a1, "{p1} < {tool1} < {a1}");
+        assert!(a1 < p2 && p2 < tool2 && tool2 < a2 && a2 < diff2);
+        assert!(app
+            .cache_folds
+            .iter()
+            .any(|(_, k)| *k == FoldKey::Tool(1, 0)));
+        assert!(app
+            .cache_folds
+            .iter()
+            .any(|(_, k)| *k == FoldKey::Tool(3, 0)));
+        assert!(app
+            .cache_folds
+            .iter()
+            .any(|(_, k)| *k == FoldKey::Diff(3, 0)));
+    }
+
+    #[test]
+    fn permissions_choice_menu_draws_across_sizes() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = App::demo().expect("demo");
+        app.open_choice_menu(crate::app::ChoiceMenu::Permissions);
+
+        for (w, h) in [(40, 14), (70, 20), (104, 36)] {
+            let mut t = Terminal::new(TestBackend::new(w, h)).expect("terminal");
+            t.draw(|frame| draw(frame, &mut app)).expect("draw");
+            if w == 104 {
+                let txt: String = t
+                    .backend()
+                    .buffer()
+                    .content()
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect();
+                assert!(txt.contains("Agent Permissions"));
+                assert!(txt.contains("auto"));
+                assert!(txt.contains("automatically"));
+                assert!(txt.contains("ask"));
+                assert!(txt.contains("strict"));
+            }
+        }
+    }
+
+    #[test]
+    fn stats_modal_displays_free_tier_in_green() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = App::demo().expect("demo");
+        app.model = "deepseek/deepseek-v4.1-flash-1017:free".into();
+        app.session_cost = 0.0;
+        app.session_in = 50_000;
+        app.session_out = 2_000;
+        app.stats_open = true;
+
+        let mut t = Terminal::new(TestBackend::new(104, 36)).expect("terminal");
+        t.draw(|frame| draw(frame, &mut app)).expect("draw");
+        let txt: String = t
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(txt.contains("Free ($0.0000 USD)"));
+        assert!(txt.contains("$0 / $0 / $0"));
+        assert!(txt.contains("free tier ($0 per 1M tokens)"));
+        assert!(txt.contains("1,048,576 tokens"));
+    }
+
+    #[test]
+    fn regression_ui_welcome_stats_header_theme_hitbox_math_and_lifetimes() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        // 1. draw_welcome fits compact 40x14 cleanly in both Agent and Chat modes.
+        for mode in [
+            crate::harness::types::AgentMode::Build,
+            crate::harness::types::AgentMode::Chat,
+        ] {
+            let mut app = App::demo().expect("demo");
+            app.agent.mode = mode;
+            let mut t = Terminal::new(TestBackend::new(40, 14)).expect("terminal");
+            t.draw(|frame| draw(frame, &mut app)).expect("draw 40x14");
+        }
+
+        // 2. draw_stats preserves $0.0000 USD for :free turns even after switching to a paid model, and fits 70x20.
+        let mut stats_app = App::demo().expect("demo");
+        stats_app.model = "qwen/qwen3.8-27b".into();
+        stats_app.session_cost = 0.0;
+        stats_app.session_cost_tracked = true;
+        stats_app.session_in = 50_000;
+        stats_app.session_out = 2_000;
+        stats_app.stats_open = true;
+        let mut t70 = Terminal::new(TestBackend::new(70, 20)).expect("terminal");
+        t70.draw(|frame| draw(frame, &mut stats_app))
+            .expect("draw stats 70x20");
+        let stats_txt: String = t70
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(stats_txt.contains("$0.0000 USD"));
+
+        // 3. HeaderTheme hit-box aligns with the rendered theme label on narrow 60x20 width.
+        let mut narrow_app = App::demo().expect("demo");
+        narrow_app.workspace =
+            std::path::PathBuf::from("very-long-workspace-folder-name-for-header");
+        let mut t60 = Terminal::new(TestBackend::new(60, 20)).expect("terminal");
+        t60.draw(|frame| draw(frame, &mut narrow_app))
+            .expect("draw 60x20");
+        let theme_hit = narrow_app
+            .chrome_hits
+            .iter()
+            .find(|h| h.kind == crate::app::ClickKind::HeaderTheme)
+            .expect("theme hit");
+        let row_cells: String = (theme_hit.x..theme_hit.x + theme_hit.width)
+            .map(|x| t60.backend().buffer()[(x, theme_hit.row)].symbol())
+            .collect();
+        assert!(
+            row_cells.contains(narrow_app.theme_id.display_name()),
+            "expected HeaderTheme hit cells {:?} to align with {:?}",
+            row_cells,
+            narrow_app.theme_id.display_name()
+        );
+
+        // 4. $HOME/$USER shell variables are not parsed as inline math.
+        let env_spans = inline_spans("$HOME and $USER stay literal", paint().fg);
+        let env_rendered: String = env_spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(env_rendered, "$HOME and $USER stay literal");
+
+        // 5. Rust lifetimes highlight cleanly instead of becoming unclosed strings.
+        let lt_spans = highlight_code_line("fn f<'a, 'b>(x: &'a str) {}");
+        assert!(lt_spans
+            .iter()
+            .any(|s| s.content == "'a" && s.style.fg == Some(paint().yellow)));
+        assert!(lt_spans
+            .iter()
+            .any(|s| s.content == "'b" && s.style.fg == Some(paint().yellow)));
     }
 }

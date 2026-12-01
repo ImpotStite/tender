@@ -213,6 +213,35 @@ pub(in crate::ui) fn highlight_code_line_with_lang(
             return spans;
         }
 
+        if ch == '\'' {
+            let is_char_escape = chars.get(i + 1) == Some(&'\\');
+            let is_single_char_lit = chars.get(i + 2) == Some(&'\'');
+            let next_ident = chars
+                .get(i + 1)
+                .is_some_and(|c| c.is_alphabetic() || *c == '_');
+            if !is_char_escape && !is_single_char_lit && next_ident {
+                let mut end = i + 2;
+                while end < len && (chars[end].is_alphanumeric() || chars[end] == '_') {
+                    end += 1;
+                }
+                let ident: String = chars[i..end].iter().collect();
+                let is_rust_lang = matches!(lang, "rs" | "rust");
+                let looks_like_lifetime = is_rust_lang
+                    || (lang.is_empty()
+                        && (ident == "'static"
+                            || (i > 0 && matches!(chars[i - 1], '<' | '&'))
+                            || chars
+                                .get(end)
+                                .is_some_and(|c| matches!(c, ',' | '>' | ':' | '+'))));
+                if looks_like_lifetime && chars.get(end) != Some(&'\'') {
+                    flush!();
+                    spans.push(Span::styled(ident, on_surface(paint().yellow)));
+                    i = end;
+                    continue;
+                }
+            }
+        }
+
         if ch == '"' || ch == '\'' {
             flush!();
             let mut j = i + 1;
@@ -289,50 +318,126 @@ pub(in crate::ui) fn highlight_code_line_with_lang(
     spans
 }
 
+fn merge_styled_chars(cells: &[(char, Style)]) -> Vec<Span<'static>> {
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let mut cur_style: Option<Style> = None;
+    for &(ch, style) in cells {
+        if cur_style == Some(style) {
+            buf.push(ch);
+        } else {
+            if !buf.is_empty() {
+                if let Some(st) = cur_style {
+                    out.push(Span::styled(std::mem::take(&mut buf), st));
+                }
+            }
+            cur_style = Some(style);
+            buf.push(ch);
+        }
+    }
+    if !buf.is_empty() {
+        if let Some(st) = cur_style {
+            out.push(Span::styled(buf, st));
+        }
+    }
+    out
+}
+
+fn wrap_styled_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Vec<Span<'static>>> {
+    let width = width.max(1);
+    let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
+    let mut cur: Vec<(char, Style)> = Vec::new();
+    let mut col = 0usize;
+    let mut last_space: Option<usize> = None;
+
+    for span in spans {
+        let style = span.style;
+        for ch in span.content.chars() {
+            let cw = crate::text::char_width(ch);
+            if col + cw > width && !cur.is_empty() {
+                if let Some(idx) = last_space.filter(|&s| cur[..s].iter().any(|(c, _)| *c != ' ')) {
+                    rows.push(merge_styled_chars(&cur[..idx]));
+                    cur.drain(..=idx);
+                    col = cur.iter().map(|(c, _)| crate::text::char_width(*c)).sum();
+                    last_space = None;
+                    if col + cw > width && col > 0 {
+                        rows.push(merge_styled_chars(&cur));
+                        cur.clear();
+                        col = 0;
+                    }
+                } else {
+                    rows.push(merge_styled_chars(&cur));
+                    cur.clear();
+                    col = 0;
+                    last_space = None;
+                }
+            }
+            if ch == ' ' {
+                last_space = Some(cur.len());
+            }
+            cur.push((ch, style));
+            col += cw;
+        }
+    }
+    if !cur.is_empty() || rows.is_empty() {
+        rows.push(merge_styled_chars(&cur));
+    }
+    rows
+}
+
 pub(super) fn push_code_line(
     lines: &mut Vec<Line<'static>>,
     raw: &str,
     width: usize,
     lang: &str,
     line_num: usize,
+    digits: usize,
     comment_state: &mut BlockComment,
 ) {
-    let gutter = format!("{line_num:>3} │ ");
+    let digits = digits.max(3);
+    let gutter = format!("{line_num:>digits$} │ ");
     let gutter_w = display_width(&gutter);
+    let blank_gutter = format!("{} │ ", " ".repeat(digits));
     let avail = width.saturating_sub(4 + gutter_w).max(1);
     let is_diff = lang == "diff" || lang == "patch";
     let expanded = raw.replace('\t', "    ");
 
-    for (wrap_idx, row) in text::wrap_words(&expanded, avail).iter().enumerate() {
+    let styled = if is_diff {
+        let marker = if expanded.starts_with('+') {
+            Some(paint().green)
+        } else if expanded.starts_with('-') {
+            Some(paint().red)
+        } else if expanded.starts_with("@@") {
+            Some(paint().cyan)
+        } else {
+            None
+        };
+        let style = match marker {
+            Some(color) => on_surface(color).add_modifier(Modifier::BOLD),
+            None => on_surface(paint().fg),
+        };
+        vec![Span::styled(expanded, style)]
+    } else {
+        highlight_code_line_with_lang(&expanded, lang, comment_state)
+    };
+
+    for (wrap_idx, row_spans) in wrap_styled_spans(styled, avail).into_iter().enumerate() {
+        let row_w: usize = row_spans
+            .iter()
+            .map(|s| display_width(s.content.as_ref()))
+            .sum();
         let gutter_text = if wrap_idx == 0 {
             gutter.clone()
         } else {
-            "    │ ".to_string()
+            blank_gutter.clone()
         };
         let mut line_spans = vec![
             Span::raw("  "),
             Span::styled("│ ", on_surface(paint().line)),
             Span::styled(gutter_text, on_surface(paint().muted)),
         ];
-        if is_diff {
-            let marker = if row.starts_with('+') {
-                Some(paint().green)
-            } else if row.starts_with('-') {
-                Some(paint().red)
-            } else if row.starts_with("@@") {
-                Some(paint().cyan)
-            } else {
-                None
-            };
-            let style = match marker {
-                Some(color) => on_surface(color).add_modifier(Modifier::BOLD),
-                None => on_surface(paint().fg),
-            };
-            line_spans.push(Span::styled(row.clone(), style));
-        } else {
-            line_spans.extend(highlight_code_line_with_lang(row, lang, comment_state));
-        }
-        let used = 4 + gutter_w + display_width(row);
+        line_spans.extend(row_spans);
+        let used = 4 + gutter_w + row_w;
         let fill = (width + 1).saturating_sub(used);
         if fill > 0 {
             line_spans.push(Span::styled(

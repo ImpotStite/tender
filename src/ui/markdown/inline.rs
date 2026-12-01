@@ -211,13 +211,13 @@ pub(in crate::ui) fn inline_with_links(
             }
         }
 
-        // Inline math: $ ... $, but not prices such as "$5 and $10".
+        // Inline math: $ ... $, but not prices such as "$5 and $10" or "$HOME/$USER".
         if chars[i] == '$' && i + 1 < len && chars[i + 1] != '$' && !chars[i + 1].is_whitespace() {
             let close = (i + 1..len).find(|&j| {
                 chars[j] == '$'
                     && chars[j - 1] != '\\'
                     && !chars[j - 1].is_whitespace()
-                    && (j + 1 == len || !chars[j + 1].is_ascii_digit())
+                    && (j + 1 == len || !(chars[j + 1].is_alphanumeric() || chars[j + 1] == '_'))
             });
             if let Some(end) = close {
                 flush!();
