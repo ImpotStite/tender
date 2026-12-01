@@ -431,49 +431,44 @@ fn list_files(root: &Path) -> Vec<PathBuf> {
             return files.clone();
         }
     }
-    let out = git_ls_files(root).unwrap_or_else(|| {
-        let mut walked = Vec::new();
-        visit(root, 0, &mut walked);
-        walked.sort();
-        walked
-    });
+    let out = git_ls_files(root).unwrap_or_else(|| walk_fallback(root));
     *index = Some((root.to_path_buf(), Instant::now(), out.clone()));
     out
 }
 
-fn visit(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    if out.len() >= MAX_FILES || depth > 8 {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut dirs = Vec::new();
-    for entry in entries.flatten() {
-        if out.len() >= MAX_FILES {
-            return;
-        }
-        let path = entry.path();
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if meta.is_dir() {
-            let skip = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| SKIP_DIRS.iter().any(|skip| skip.eq_ignore_ascii_case(name)));
-            if !skip {
-                dirs.push(path);
+fn walk_fallback(root: &Path) -> Vec<PathBuf> {
+    let mut builder = ignore::WalkBuilder::new(root);
+    builder
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .require_git(false)
+        .max_depth(Some(9))
+        .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
             }
-            continue;
+            let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+            if !is_dir {
+                return true;
+            }
+            let name = entry.file_name().to_string_lossy();
+            !SKIP_DIRS
+                .iter()
+                .any(|skip| skip.eq_ignore_ascii_case(&name))
+        });
+    let mut walked = Vec::new();
+    for entry in builder.build().flatten() {
+        if walked.len() >= MAX_FILES {
+            break;
         }
-        if meta.is_file() {
-            out.push(path);
+        if entry.file_type().is_some_and(|ft| ft.is_file()) {
+            walked.push(entry.into_path());
         }
     }
-    for child in dirs {
-        visit(&child, depth + 1, out);
-    }
+    walked.sort();
+    walked
 }
 
 #[cfg(test)]
@@ -613,6 +608,29 @@ mod tests {
             unresolved_mentions("read @late.dat", &folder),
             vec!["@late.dat".to_string()]
         );
+
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn fallback_walk_respects_gitignore_without_git_dir() {
+        let folder = std::env::temp_dir().join(format!("tender-ignore-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(folder.join("ignored_dir")).unwrap();
+        fs::create_dir_all(folder.join("src")).unwrap();
+        fs::write(folder.join(".gitignore"), "ignored.log\nignored_dir/\n").unwrap();
+        fs::write(folder.join("ignored.log"), "secret").unwrap();
+        fs::write(folder.join("ignored_dir/nested.rs"), "ignored").unwrap();
+        fs::write(folder.join("src/main.rs"), "fn main() {}").unwrap();
+
+        let listed = walk_fallback(&folder);
+        let rels: Vec<String> = listed
+            .iter()
+            .filter_map(|p| p.strip_prefix(&folder).ok())
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert!(rels.contains(&"src/main.rs".to_string()));
+        assert!(!rels.iter().any(|r| r.contains("ignored")));
 
         let _ = fs::remove_dir_all(&folder);
     }

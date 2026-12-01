@@ -1,6 +1,10 @@
+use std::collections::BTreeMap;
+
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedSender;
+
+use crate::harness::types::ModelOverride;
 
 pub const DEFAULT_ENDPOINT: &str = "https://api.fortytwo.network/v1";
 
@@ -100,6 +104,73 @@ pub fn context_window_for(model: &str) -> u32 {
         "deepseek/deepseek-v4.1-flash-1017" => DEEPSEEK_CONTEXT_TOKENS,
         _ => CONTEXT_TOKENS,
     }
+}
+
+/// Parses optional `model_overrides` (`model_id -> { context, input, cached, output }`) from settings.
+pub fn parse_model_overrides(settings: &Value) -> BTreeMap<String, ModelOverride> {
+    let mut out = BTreeMap::new();
+    let Some(map) = settings.get("model_overrides").and_then(Value::as_object) else {
+        return out;
+    };
+    let pos_f64 = |obj: &serde_json::Map<String, Value>, key: &str| {
+        obj.get(key)
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+    };
+    for (id, val) in map {
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        let context = obj
+            .get("context")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0);
+        out.insert(
+            id.clone(),
+            ModelOverride {
+                context,
+                input: pos_f64(obj, "input"),
+                cached: pos_f64(obj, "cached"),
+                output: pos_f64(obj, "output"),
+            },
+        );
+    }
+    out
+}
+
+/// Resolves rates for `model`, applying any configured `model_overrides` on top of catalog defaults.
+pub fn rates_for_with_overrides(
+    model: &str,
+    overrides: &BTreeMap<String, ModelOverride>,
+) -> ModelRates {
+    let base = rates_for(model);
+    let Some(ov) = overrides.get(model.trim()) else {
+        return base;
+    };
+    let has_rate_override = ov.input.is_some() || ov.cached.is_some() || ov.output.is_some();
+    ModelRates {
+        input: ov.input.unwrap_or(base.input),
+        cached: ov.cached.unwrap_or(base.cached),
+        output: ov.output.unwrap_or(base.output),
+        promotional: if has_rate_override {
+            false
+        } else {
+            base.promotional
+        },
+    }
+}
+
+/// Resolves context window size for `model`, honoring `model_overrides` when configured.
+pub fn context_window_for_with_overrides(
+    model: &str,
+    overrides: &BTreeMap<String, ModelOverride>,
+) -> u32 {
+    overrides
+        .get(model.trim())
+        .and_then(|ov| ov.context)
+        .filter(|&ctx| ctx > 0)
+        .unwrap_or_else(|| context_window_for(model))
 }
 
 pub fn format_per_million(rate: f64) -> String {
@@ -970,5 +1041,51 @@ mod tests {
         assert_eq!(existing.get("reasoning_effort"), Some(&json!("high")));
         assert_eq!(existing.get("max_tokens"), None);
         assert_eq!(existing.get("reasoning_extra"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn resolves_model_overrides_over_catalog_defaults() {
+        let settings = json!({
+            "model_overrides": {
+                "qwen/qwen3.8-27b": {
+                    "context": 131072,
+                    "input": 0.50,
+                    "output": 2.00
+                },
+                "custom/partner-model": {
+                    "context": 524288,
+                    "input": 0.10,
+                    "cached": 0.02,
+                    "output": 0.40
+                }
+            }
+        });
+        let overrides = parse_model_overrides(&settings);
+        let qwen = rates_for_with_overrides("qwen/qwen3.8-27b", &overrides);
+        assert_eq!(qwen.input, 0.50);
+        assert_eq!(qwen.cached, QWEN_RATES.cached);
+        assert_eq!(qwen.output, 2.00);
+        assert!(!qwen.promotional);
+        assert_eq!(
+            context_window_for_with_overrides("qwen/qwen3.8-27b", &overrides),
+            131_072
+        );
+
+        let custom = rates_for_with_overrides("custom/partner-model", &overrides);
+        assert_eq!(custom.input, 0.10);
+        assert_eq!(custom.cached, 0.02);
+        assert_eq!(custom.output, 0.40);
+        assert_eq!(
+            context_window_for_with_overrides("custom/partner-model", &overrides),
+            524_288
+        );
+        assert_eq!(
+            rates_for_with_overrides("other-paid", &overrides),
+            QWEN_RATES
+        );
+        assert_eq!(
+            rates_for_with_overrides("other:free", &overrides),
+            FREE_RATES
+        );
     }
 }
