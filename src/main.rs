@@ -1,17 +1,3 @@
-mod api;
-mod app;
-mod cli;
-mod files;
-mod history;
-mod runtime;
-mod snapshot;
-mod text;
-mod theme;
-mod ui;
-
-pub const APP_NAME: &str = "Tender";
-pub const APP_BIN: &str = "tender";
-
 use std::io::{self, stdout};
 use std::time::Duration;
 
@@ -20,6 +6,7 @@ use crossterm::event::{
 };
 use crossterm::execute;
 use crossterm::terminal::SetTitle;
+use tender::{app, cli, ui, APP_NAME};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -59,7 +46,7 @@ fn run() -> io::Result<()> {
             terminal.draw(|frame| ui::draw(frame, &mut app))?;
             dirty = false;
             if let Some(text) = app.take_pending_clipboard() {
-                if !crate::app::copy_to_clipboard(&text) {
+                if !app::copy_to_clipboard(&text) {
                     app.toast("Could not copy to the clipboard.");
                     dirty = true;
                 }

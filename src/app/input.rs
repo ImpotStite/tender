@@ -216,6 +216,9 @@ impl App {
                     self.expanded_code.insert(pair);
                 }
             }
+            crate::app::FoldKey::Reasoning(_)
+            | crate::app::FoldKey::Tool(_, _)
+            | crate::app::FoldKey::Diff(_, _) => return false,
         }
         self.cache_width = 0;
         true

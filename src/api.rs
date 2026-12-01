@@ -467,14 +467,96 @@ fn forward(deltas: Vec<Delta>, tx: &UnboundedSender<Delta>) -> bool {
     true
 }
 
+const NULL_STRIP_KEYS: &[&str] = &[
+    "reasoning_effort",
+    "max_tokens",
+    "max_completion_tokens",
+    "temperature",
+    "top_p",
+    "stop",
+    "seed",
+    "tools",
+    "tool_choice",
+    "response_format",
+    "parallel_tool_calls",
+    "user",
+    "frequency_penalty",
+    "presence_penalty",
+    "logprobs",
+    "top_logprobs",
+    "stream_options",
+];
+
+/// Extracts the JSON payload from a single SSE `data:` line, skipping empty or `[DONE]` markers.
+pub fn parse_sse_data(line: &str) -> Option<&str> {
+    let data = line.trim().strip_prefix("data:")?.trim();
+    if data.is_empty() || data == "[DONE]" {
+        None
+    } else {
+        Some(data)
+    }
+}
+
+/// Parses OpenAI/FortyTwo `usage` objects, supporting nested `prompt_tokens_details.cached_tokens`
+/// and top-level `cached_tokens` as a fallback.
+pub fn parse_usage_value(usage: &Value) -> Option<UsageStats> {
+    let prompt = usage.get("prompt_tokens").and_then(Value::as_u64)?;
+    let completion = usage.get("completion_tokens").and_then(Value::as_u64)?;
+    let cached = usage
+        .get("prompt_tokens_details")
+        .and_then(|details| details.get("cached_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| usage.get("cached_tokens").and_then(Value::as_u64))
+        .map(|count| count.min(u32::MAX as u64) as u32);
+    Some(UsageStats {
+        prompt: prompt.min(u32::MAX as u64) as u32,
+        completion: completion.min(u32::MAX as u64) as u32,
+        cached,
+    })
+}
+
+/// Extracts non-empty reasoning text from either `reasoning` or `reasoning_content`.
+pub fn parse_reasoning_delta(delta: &Value) -> Option<&str> {
+    delta
+        .get("reasoning")
+        .and_then(Value::as_str)
+        .or_else(|| delta.get("reasoning_content").and_then(Value::as_str))
+        .filter(|text| !text.is_empty())
+}
+
+/// Normalizes an OpenAI-compatible chat request for FortyTwo without touching `messages`.
+#[allow(dead_code)]
+pub fn normalize_chat_request_body(body: &mut Value) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    if let Some(reasoning) = obj.get("reasoning") {
+        let effort = reasoning
+            .as_object()
+            .and_then(|map| map.get("effort"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if let Some(effort) = effort {
+            let needs_effort = obj.get("reasoning_effort").is_none_or(Value::is_null);
+            if needs_effort {
+                obj.insert("reasoning_effort".to_string(), Value::String(effort));
+            }
+            obj.remove("reasoning");
+        } else if reasoning.is_null() {
+            obj.remove("reasoning");
+        }
+    }
+    for key in NULL_STRIP_KEYS {
+        if obj.get(*key).is_some_and(Value::is_null) {
+            obj.remove(*key);
+        }
+    }
+}
+
 fn parse_sse_line(line: &str) -> Vec<Delta> {
-    let Some(data) = line.trim().strip_prefix("data:") else {
+    let Some(data) = parse_sse_data(line) else {
         return Vec::new();
     };
-    let data = data.trim();
-    if data.is_empty() || data == "[DONE]" {
-        return Vec::new();
-    }
     let value: Value = match serde_json::from_str(data) {
         Ok(value) => value,
         Err(_) => {
@@ -499,22 +581,8 @@ fn parse_chat_value(value: &Value, streaming: bool) -> Vec<Delta> {
         return vec![Delta::Failed(message.to_string())];
     }
     let mut out = Vec::new();
-    if let Some(usage) = value.get("usage") {
-        let prompt = usage.get("prompt_tokens").and_then(|v| v.as_u64());
-        let completion = usage.get("completion_tokens").and_then(|v| v.as_u64());
-        let cached = usage
-            .get("prompt_tokens_details")
-            .and_then(|d| d.get("cached_tokens"))
-            .and_then(|v| v.as_u64())
-            .map(|c| c.min(u32::MAX as u64) as u32);
-
-        if let (Some(prompt), Some(completion)) = (prompt, completion) {
-            out.push(Delta::Usage(UsageStats {
-                prompt: prompt.min(u32::MAX as u64) as u32,
-                completion: completion.min(u32::MAX as u64) as u32,
-                cached,
-            }));
-        }
+    if let Some(stats) = value.get("usage").and_then(parse_usage_value) {
+        out.push(Delta::Usage(stats));
     }
     if let Some(choices) = value.get("choices").and_then(|v| v.as_array()) {
         let mut truncated = false;
@@ -530,12 +598,7 @@ fn parse_chat_value(value: &Value, streaming: bool) -> Vec<Delta> {
             let Some(delta) = delta else {
                 continue;
             };
-            let reasoning = delta
-                .get("reasoning")
-                .and_then(|v| v.as_str())
-                .or_else(|| delta.get("reasoning_content").and_then(|v| v.as_str()))
-                .unwrap_or("");
-            if !reasoning.is_empty() {
+            if let Some(reasoning) = parse_reasoning_delta(delta) {
                 out.push(Delta::Reasoning(reasoning.to_string()));
             }
             if let Some(content) = delta.get("content") {
@@ -831,5 +894,81 @@ mod tests {
             1_048_576 - 2_048
         );
         assert_eq!(prompt_budget("qwen/qwen3.8-27b", 2_048), 262_144 - 2_048);
+    }
+
+    #[test]
+    fn parses_usage_details_and_fallback() {
+        assert_eq!(
+            parse_usage_value(&json!({
+                "prompt_tokens": 100,
+                "completion_tokens": 25,
+                "prompt_tokens_details": { "cached_tokens": 60 },
+                "cached_tokens": 10
+            })),
+            Some(UsageStats {
+                prompt: 100,
+                completion: 25,
+                cached: Some(60),
+            })
+        );
+        assert_eq!(
+            parse_usage_value(&json!({
+                "prompt_tokens": 50,
+                "completion_tokens": 12,
+                "cached_tokens": 30
+            })),
+            Some(UsageStats {
+                prompt: 50,
+                completion: 12,
+                cached: Some(30),
+            })
+        );
+        assert_eq!(parse_usage_value(&json!({ "prompt_tokens": 10 })), None);
+    }
+
+    #[test]
+    fn parses_reasoning_delta_variants() {
+        assert_eq!(
+            parse_reasoning_delta(&json!({ "reasoning": "step 1" })),
+            Some("step 1")
+        );
+        assert_eq!(
+            parse_reasoning_delta(&json!({ "reasoning_content": "step 2" })),
+            Some("step 2")
+        );
+        assert_eq!(parse_reasoning_delta(&json!({ "reasoning": "" })), None);
+    }
+
+    #[test]
+    fn normalizes_chat_request_body_without_touching_messages() {
+        let messages = json!([
+            { "role": "system", "content": "sys" },
+            { "role": "user", "content": "prefix" }
+        ]);
+        let mut body = json!({
+            "model": "qwen/qwen3.8-27b",
+            "reasoning": { "effort": "medium" },
+            "temperature": null,
+            "tools": null,
+            "messages": messages.clone()
+        });
+        normalize_chat_request_body(&mut body);
+        assert_eq!(body.get("reasoning"), None);
+        assert_eq!(body.get("reasoning_effort"), Some(&json!("medium")));
+        assert_eq!(body.get("temperature"), None);
+        assert_eq!(body.get("tools"), None);
+        assert_eq!(body.get("messages"), Some(&messages));
+
+        let mut existing = json!({
+            "reasoning": { "effort": "low" },
+            "reasoning_effort": "high",
+            "reasoning_extra": null,
+            "max_tokens": null
+        });
+        normalize_chat_request_body(&mut existing);
+        assert_eq!(existing.get("reasoning"), None);
+        assert_eq!(existing.get("reasoning_effort"), Some(&json!("high")));
+        assert_eq!(existing.get("max_tokens"), None);
+        assert_eq!(existing.get("reasoning_extra"), Some(&Value::Null));
     }
 }

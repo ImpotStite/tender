@@ -1,0 +1,1509 @@
+#![allow(dead_code)]
+
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc::UnboundedSender;
+
+pub type HarnessFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyUsageEvent {
+    pub model: String,
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+    pub cached_tokens: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProxyConfig {
+    pub upstream_endpoint: String,
+    pub upstream_api_key: String,
+    pub local_token: String,
+    pub mirror_reasoning_content: bool,
+}
+
+#[derive(Debug)]
+pub struct ProxyHandle {
+    pub port: u16,
+    pub local_token: String,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ProxyHandle {
+    pub fn new(
+        port: u16,
+        local_token: String,
+        shutdown: tokio::sync::oneshot::Sender<()>,
+        task: tokio::task::JoinHandle<()>,
+    ) -> Self {
+        Self {
+            port,
+            local_token,
+            shutdown: Some(shutdown),
+            task: Some(task),
+        }
+    }
+
+    pub fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}/v1", self.port)
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for ProxyHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentMode {
+    #[default]
+    Chat,
+    Build,
+    Plan,
+}
+
+impl AgentMode {
+    pub fn is_agent(self) -> bool {
+        !matches!(self, Self::Chat)
+    }
+
+    pub fn opencode_agent(self) -> Option<&'static str> {
+        match self {
+            Self::Chat => None,
+            Self::Build => Some("build"),
+            Self::Plan => Some("plan"),
+        }
+    }
+
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Chat => "CHAT",
+            Self::Build => "AGENT · BUILD",
+            Self::Plan => "AGENT · PLAN",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PermissionPolicy {
+    Strict,
+    #[default]
+    Ask,
+    Auto,
+}
+
+impl PermissionPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Ask => "ask",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "strict" => Some(Self::Strict),
+            "ask" => Some(Self::Ask),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PermissionDecision {
+    Once,
+    Always,
+    Reject,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum HarnessStatus {
+    #[default]
+    Stopped,
+    Starting,
+    Ready {
+        version: String,
+    },
+    Busy,
+    Compacting,
+    Error(String),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelOverride {
+    pub context: Option<u32>,
+    pub input: Option<f64>,
+    pub cached: Option<f64>,
+    pub output: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolCallStatus {
+    #[default]
+    Pending,
+    Running,
+    Completed,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallItem {
+    pub id: String,
+    pub message_id: String,
+    pub tool: String,
+    pub title: Option<String>,
+    pub status: ToolCallStatus,
+    pub input_summary: String,
+    pub input_detail: String,
+    pub output: Option<String>,
+    pub diff: Option<String>,
+    pub error: Option<String>,
+    pub started_ms: Option<u64>,
+    pub ended_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentItem {
+    pub id: String,
+    pub agent: String,
+    pub description: String,
+    pub status: ToolCallStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionRequest {
+    pub id: String,
+    pub session_id: String,
+    pub permission: String,
+    pub patterns: Vec<String>,
+    pub always: Vec<String>,
+    pub filepath: Option<String>,
+    pub command: Option<String>,
+    pub diff: Option<String>,
+    pub call_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionOption {
+    pub label: String,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionItem {
+    pub header: String,
+    pub question: String,
+    pub options: Vec<QuestionOption>,
+    #[serde(default)]
+    pub multiple: bool,
+    #[serde(default)]
+    pub custom: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionRequest {
+    pub id: String,
+    pub session_id: String,
+    pub questions: Vec<QuestionItem>,
+    pub call_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDiff {
+    pub file: String,
+    pub patch: String,
+    pub additions: u32,
+    pub deletions: u32,
+    pub status: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentSessionSummary {
+    pub id: String,
+    pub title: String,
+    pub directory: String,
+    pub parent_id: Option<String>,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+    pub cost: f64,
+    pub tokens_in: u32,
+    pub tokens_out: u32,
+    pub tokens_cached: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentRole {
+    User,
+    Assistant,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentMessage {
+    pub id: String,
+    pub session_id: String,
+    pub role: AgentRole,
+    pub text: String,
+    pub reasoning: String,
+    pub tools: Vec<ToolCallItem>,
+    pub subagents: Vec<SubagentItem>,
+    pub created_ms: u64,
+    pub completed_ms: Option<u64>,
+    pub tokens_in: u32,
+    pub tokens_out: u32,
+    pub tokens_cached: u32,
+    pub cost: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptRequest {
+    pub text: String,
+    pub provider_id: String,
+    pub model_id: String,
+    pub agent: Option<String>,
+    pub variant: Option<String>,
+    pub system: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AgentEvent {
+    Connected,
+    SessionCreated(AgentSessionSummary),
+    SessionUpdated(AgentSessionSummary),
+    SessionDeleted {
+        session_id: String,
+    },
+    SessionBusy {
+        session_id: String,
+    },
+    SessionIdle {
+        session_id: String,
+    },
+    SessionCompacting {
+        session_id: String,
+    },
+    SessionCompacted {
+        session_id: String,
+    },
+    SessionDiff {
+        session_id: String,
+        diffs: Vec<FileDiff>,
+    },
+    TextDelta {
+        session_id: String,
+        message_id: String,
+        part_id: String,
+        delta: String,
+    },
+    ReasoningDelta {
+        session_id: String,
+        message_id: String,
+        part_id: String,
+        delta: String,
+    },
+    ToolUpdated {
+        session_id: String,
+        tool: ToolCallItem,
+    },
+    SubagentUpdated {
+        session_id: String,
+        subagent: SubagentItem,
+    },
+    StepFinished {
+        session_id: String,
+        message_id: String,
+        reason: String,
+        tokens_in: u32,
+        tokens_out: u32,
+        tokens_cached: u32,
+        cost: f64,
+    },
+    PermissionAsked(PermissionRequest),
+    PermissionResolved {
+        session_id: String,
+        request_id: String,
+        decision: PermissionDecision,
+    },
+    QuestionAsked(QuestionRequest),
+    QuestionResolved {
+        session_id: String,
+        request_id: String,
+    },
+    Error {
+        session_id: Option<String>,
+        message: String,
+    },
+    Disconnected {
+        reason: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ContextGauge {
+    pub used_tokens: u32,
+    pub window_tokens: u32,
+}
+
+impl ContextGauge {
+    pub fn percent(self) -> u32 {
+        if self.window_tokens == 0 {
+            return 0;
+        }
+        ((u64::from(self.used_tokens) * 100) / u64::from(self.window_tokens)).min(100) as u32
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QuestionPromptState {
+    pub question_index: usize,
+    pub selected_option: usize,
+    pub custom_input: String,
+    pub custom_mode: bool,
+    pub answers: Vec<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AgentState {
+    pub mode: AgentMode,
+    pub policy: PermissionPolicy,
+    pub status: HarnessStatus,
+    pub session_id: Option<String>,
+    pub sessions: Vec<AgentSessionSummary>,
+    pub pending_permissions: VecDeque<PermissionRequest>,
+    pub active_question: Option<QuestionRequest>,
+    pub question_state: QuestionPromptState,
+    pub gauge: ContextGauge,
+    pub compacting: bool,
+    pub logs: VecDeque<String>,
+    pub tools: Vec<ToolCallItem>,
+    pub subagents: Vec<SubagentItem>,
+    pub diffs: Vec<FileDiff>,
+}
+
+/// Backend-agnostic control interface implemented by OpenCode (and future ACP adapters).
+pub trait HarnessClient: Send + Sync {
+    fn health(&self) -> HarnessFuture<'_, String>;
+    fn list_sessions(&self) -> HarnessFuture<'_, Vec<AgentSessionSummary>>;
+    fn create_session(&self, title: Option<&str>) -> HarnessFuture<'_, AgentSessionSummary>;
+    fn get_messages<'a>(&'a self, session_id: &'a str) -> HarnessFuture<'a, Vec<AgentMessage>>;
+    fn send_prompt<'a>(&'a self, session_id: &'a str, req: PromptRequest) -> HarnessFuture<'a, ()>;
+    fn abort<'a>(&'a self, session_id: &'a str) -> HarnessFuture<'a, ()>;
+    fn revert<'a>(
+        &'a self,
+        session_id: &'a str,
+        message_id: &'a str,
+    ) -> HarnessFuture<'a, AgentSessionSummary>;
+    fn fork<'a>(
+        &'a self,
+        session_id: &'a str,
+        message_id: Option<&'a str>,
+    ) -> HarnessFuture<'a, AgentSessionSummary>;
+    fn delete_session<'a>(&'a self, session_id: &'a str) -> HarnessFuture<'a, ()>;
+    fn get_diff<'a>(
+        &'a self,
+        session_id: &'a str,
+        message_id: Option<&'a str>,
+    ) -> HarnessFuture<'a, Vec<FileDiff>>;
+    fn reply_permission<'a>(
+        &'a self,
+        request_id: &'a str,
+        decision: PermissionDecision,
+        message: Option<&'a str>,
+    ) -> HarnessFuture<'a, ()>;
+    fn reply_question<'a>(
+        &'a self,
+        request_id: &'a str,
+        answers: Vec<Vec<String>>,
+    ) -> HarnessFuture<'a, ()>;
+    fn reject_question<'a>(&'a self, request_id: &'a str) -> HarnessFuture<'a, ()>;
+    fn subscribe_events(&self, tx: UnboundedSender<AgentEvent>) -> HarnessFuture<'_, ()>;
+}
+
+/// Wire DTOs matching real `opencode 1.19.5` HTTP JSON and SSE payloads.
+pub mod wire {
+    use std::collections::BTreeMap;
+
+    use serde::Deserialize;
+
+    use super::{
+        AgentMessage, AgentRole, AgentSessionSummary, FileDiff, PermissionDecision,
+        PermissionRequest, QuestionItem, QuestionOption, QuestionRequest, SubagentItem,
+        ToolCallItem, ToolCallStatus,
+    };
+
+    fn clamp_u32(val: u64) -> u32 {
+        val.min(u64::from(u32::MAX)) as u32
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+    pub struct WireHealth {
+        pub healthy: bool,
+        pub version: String,
+    }
+
+    #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+    pub struct WireTokenCache {
+        #[serde(default)]
+        pub read: u64,
+        #[serde(default)]
+        pub write: u64,
+    }
+
+    #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+    pub struct WireTokens {
+        #[serde(default)]
+        pub total: Option<u64>,
+        #[serde(default)]
+        pub input: u64,
+        #[serde(default)]
+        pub output: u64,
+        #[serde(default)]
+        pub reasoning: u64,
+        #[serde(default)]
+        pub cache: WireTokenCache,
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+    pub struct WireSessionTime {
+        pub created: u64,
+        pub updated: u64,
+        #[serde(default)]
+        pub compacting: Option<u64>,
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+    pub struct WireRevert {
+        #[serde(rename = "messageID")]
+        pub message_id: String,
+        #[serde(rename = "partID", default)]
+        pub part_id: Option<String>,
+        #[serde(default)]
+        pub snapshot: Option<String>,
+        #[serde(default)]
+        pub diff: Option<String>,
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq)]
+    pub struct WireSession {
+        pub id: String,
+        #[serde(default)]
+        pub slug: String,
+        #[serde(rename = "projectID", default)]
+        pub project_id: String,
+        #[serde(default)]
+        pub directory: String,
+        #[serde(rename = "parentID", default)]
+        pub parent_id: Option<String>,
+        #[serde(default)]
+        pub title: String,
+        #[serde(default)]
+        pub version: String,
+        #[serde(default)]
+        pub cost: f64,
+        #[serde(default)]
+        pub tokens: Option<WireTokens>,
+        pub time: WireSessionTime,
+        #[serde(default)]
+        pub revert: Option<WireRevert>,
+    }
+
+    impl WireSession {
+        pub fn into_summary(self) -> AgentSessionSummary {
+            let tokens = self.tokens.unwrap_or_default();
+            AgentSessionSummary {
+                id: self.id,
+                title: self.title,
+                directory: self.directory,
+                parent_id: self.parent_id,
+                created_ms: self.time.created,
+                updated_ms: self.time.updated,
+                cost: self.cost,
+                tokens_in: clamp_u32(tokens.input),
+                tokens_out: clamp_u32(tokens.output),
+                tokens_cached: clamp_u32(tokens.cache.read),
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+    pub struct WireErrorData {
+        #[serde(default)]
+        pub message: String,
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+    pub struct WireApiError {
+        pub name: String,
+        #[serde(default)]
+        pub data: WireErrorData,
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+    pub struct WireUserTime {
+        pub created: u64,
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+    pub struct WireAssistantTime {
+        pub created: u64,
+        #[serde(default)]
+        pub completed: Option<u64>,
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq)]
+    #[serde(tag = "role")]
+    pub enum WireMessageInfo {
+        #[serde(rename = "user")]
+        User {
+            id: String,
+            #[serde(rename = "sessionID")]
+            session_id: String,
+            time: WireUserTime,
+            #[serde(default)]
+            agent: String,
+        },
+        #[serde(rename = "assistant")]
+        Assistant {
+            id: String,
+            #[serde(rename = "sessionID")]
+            session_id: String,
+            #[serde(rename = "parentID", default)]
+            parent_id: String,
+            time: WireAssistantTime,
+            #[serde(default)]
+            cost: f64,
+            #[serde(default)]
+            tokens: Option<WireTokens>,
+            #[serde(default)]
+            error: Option<WireApiError>,
+            #[serde(default)]
+            finish: Option<String>,
+        },
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+    pub struct WireSnapshotFileDiff {
+        #[serde(default)]
+        pub file: String,
+        #[serde(default)]
+        pub patch: String,
+        #[serde(default)]
+        pub additions: u32,
+        #[serde(default)]
+        pub deletions: u32,
+        #[serde(default)]
+        pub status: Option<String>,
+    }
+
+    impl WireSnapshotFileDiff {
+        pub fn into_domain(self) -> FileDiff {
+            FileDiff {
+                file: self.file,
+                patch: self.patch,
+                additions: self.additions,
+                deletions: self.deletions,
+                status: self.status,
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+    pub struct WireToolMetadata {
+        #[serde(default)]
+        pub diff: Option<String>,
+        #[serde(default)]
+        pub filediff: Option<WireSnapshotFileDiff>,
+        #[serde(default)]
+        pub filepath: Option<String>,
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+    pub struct WireToolTimeStart {
+        pub start: u64,
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+    pub struct WireToolTimeRange {
+        pub start: u64,
+        pub end: u64,
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+    #[serde(tag = "status", rename_all = "lowercase")]
+    pub enum WireToolState {
+        Pending {
+            #[serde(default)]
+            input: BTreeMap<String, serde_json::Value>,
+            #[serde(default)]
+            raw: String,
+        },
+        Running {
+            #[serde(default)]
+            input: BTreeMap<String, serde_json::Value>,
+            #[serde(default)]
+            title: Option<String>,
+            #[serde(default)]
+            metadata: Option<WireToolMetadata>,
+            #[serde(default)]
+            time: Option<WireToolTimeStart>,
+        },
+        Completed {
+            #[serde(default)]
+            input: BTreeMap<String, serde_json::Value>,
+            #[serde(default)]
+            output: String,
+            #[serde(default)]
+            title: String,
+            #[serde(default)]
+            metadata: Option<WireToolMetadata>,
+            #[serde(default)]
+            time: Option<WireToolTimeRange>,
+        },
+        Error {
+            #[serde(default)]
+            input: BTreeMap<String, serde_json::Value>,
+            #[serde(default)]
+            error: String,
+            #[serde(default)]
+            metadata: Option<WireToolMetadata>,
+            #[serde(default)]
+            time: Option<WireToolTimeRange>,
+        },
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq)]
+    #[serde(tag = "type")]
+    pub enum WirePart {
+        #[serde(rename = "text")]
+        Text {
+            id: String,
+            #[serde(rename = "sessionID")]
+            session_id: String,
+            #[serde(rename = "messageID")]
+            message_id: String,
+            #[serde(default)]
+            text: String,
+            #[serde(default)]
+            synthetic: bool,
+            #[serde(default)]
+            ignored: bool,
+        },
+        #[serde(rename = "reasoning")]
+        Reasoning {
+            id: String,
+            #[serde(rename = "sessionID")]
+            session_id: String,
+            #[serde(rename = "messageID")]
+            message_id: String,
+            #[serde(default)]
+            text: String,
+        },
+        #[serde(rename = "tool")]
+        Tool {
+            id: String,
+            #[serde(rename = "sessionID")]
+            session_id: String,
+            #[serde(rename = "messageID")]
+            message_id: String,
+            #[serde(rename = "callID")]
+            call_id: String,
+            tool: String,
+            state: WireToolState,
+        },
+        #[serde(rename = "step-start")]
+        StepStart {
+            id: String,
+            #[serde(rename = "sessionID")]
+            session_id: String,
+            #[serde(rename = "messageID")]
+            message_id: String,
+            #[serde(default)]
+            snapshot: Option<String>,
+        },
+        #[serde(rename = "step-finish")]
+        StepFinish {
+            id: String,
+            #[serde(rename = "sessionID")]
+            session_id: String,
+            #[serde(rename = "messageID")]
+            message_id: String,
+            #[serde(default)]
+            reason: String,
+            #[serde(default)]
+            snapshot: Option<String>,
+            #[serde(default)]
+            cost: f64,
+            #[serde(default)]
+            tokens: Option<WireTokens>,
+        },
+        #[serde(rename = "subtask")]
+        Subtask {
+            id: String,
+            #[serde(rename = "sessionID")]
+            session_id: String,
+            #[serde(rename = "messageID")]
+            message_id: String,
+            #[serde(default)]
+            prompt: String,
+            #[serde(default)]
+            description: String,
+            #[serde(default)]
+            agent: String,
+            #[serde(default)]
+            command: Option<String>,
+        },
+        #[serde(rename = "patch")]
+        Patch {
+            id: String,
+            #[serde(rename = "sessionID")]
+            session_id: String,
+            #[serde(rename = "messageID")]
+            message_id: String,
+            #[serde(default)]
+            hash: String,
+            #[serde(default)]
+            files: Vec<String>,
+        },
+        #[serde(rename = "compaction")]
+        Compaction {
+            id: String,
+            #[serde(rename = "sessionID")]
+            session_id: String,
+            #[serde(rename = "messageID")]
+            message_id: String,
+            #[serde(default)]
+            auto: bool,
+            #[serde(default)]
+            overflow: Option<bool>,
+        },
+        #[serde(other)]
+        Unknown,
+    }
+
+    fn summarize_tool_input(input: &BTreeMap<String, serde_json::Value>) -> (String, String) {
+        if input.is_empty() {
+            return (String::new(), String::new());
+        }
+        let summary = [
+            "filePath",
+            "path",
+            "command",
+            "pattern",
+            "url",
+            "query",
+            "description",
+        ]
+        .iter()
+        .find_map(|key| input.get(*key).and_then(serde_json::Value::as_str))
+        .or_else(|| input.values().find_map(serde_json::Value::as_str))
+        .map(|s| crate::text::one_line(s, 80))
+        .unwrap_or_else(|| {
+            let keys: Vec<&str> = input.keys().map(String::as_str).collect();
+            keys.join(", ")
+        });
+        let detail = serde_json::to_string_pretty(input).unwrap_or_default();
+        (summary, detail)
+    }
+
+    fn extract_diff(metadata: Option<&WireToolMetadata>) -> Option<String> {
+        metadata.and_then(|meta| {
+            meta.diff
+                .clone()
+                .or_else(|| meta.filediff.as_ref().map(|fd| fd.patch.clone()))
+        })
+    }
+
+    impl WirePart {
+        pub fn to_tool_call(&self) -> Option<ToolCallItem> {
+            let Self::Tool {
+                message_id,
+                call_id,
+                tool,
+                state,
+                ..
+            } = self
+            else {
+                return None;
+            };
+            let item = match state {
+                WireToolState::Pending { input, .. } => {
+                    let (input_summary, input_detail) = summarize_tool_input(input);
+                    ToolCallItem {
+                        id: call_id.clone(),
+                        message_id: message_id.clone(),
+                        tool: tool.clone(),
+                        title: None,
+                        status: ToolCallStatus::Pending,
+                        input_summary,
+                        input_detail,
+                        output: None,
+                        diff: None,
+                        error: None,
+                        started_ms: None,
+                        ended_ms: None,
+                    }
+                }
+                WireToolState::Running {
+                    input,
+                    title,
+                    metadata,
+                    time,
+                } => {
+                    let (input_summary, input_detail) = summarize_tool_input(input);
+                    ToolCallItem {
+                        id: call_id.clone(),
+                        message_id: message_id.clone(),
+                        tool: tool.clone(),
+                        title: title.clone(),
+                        status: ToolCallStatus::Running,
+                        input_summary,
+                        input_detail,
+                        output: None,
+                        diff: extract_diff(metadata.as_ref()),
+                        error: None,
+                        started_ms: time.as_ref().map(|t| t.start),
+                        ended_ms: None,
+                    }
+                }
+                WireToolState::Completed {
+                    input,
+                    output,
+                    title,
+                    metadata,
+                    time,
+                } => {
+                    let (input_summary, input_detail) = summarize_tool_input(input);
+                    ToolCallItem {
+                        id: call_id.clone(),
+                        message_id: message_id.clone(),
+                        tool: tool.clone(),
+                        title: (!title.is_empty()).then(|| title.clone()),
+                        status: ToolCallStatus::Completed,
+                        input_summary,
+                        input_detail,
+                        output: Some(output.clone()),
+                        diff: extract_diff(metadata.as_ref()),
+                        error: None,
+                        started_ms: time.as_ref().map(|t| t.start),
+                        ended_ms: time.as_ref().map(|t| t.end),
+                    }
+                }
+                WireToolState::Error {
+                    input,
+                    error,
+                    metadata,
+                    time,
+                } => {
+                    let (input_summary, input_detail) = summarize_tool_input(input);
+                    ToolCallItem {
+                        id: call_id.clone(),
+                        message_id: message_id.clone(),
+                        tool: tool.clone(),
+                        title: None,
+                        status: ToolCallStatus::Error,
+                        input_summary,
+                        input_detail,
+                        output: None,
+                        diff: extract_diff(metadata.as_ref()),
+                        error: Some(error.clone()),
+                        started_ms: time.as_ref().map(|t| t.start),
+                        ended_ms: time.as_ref().map(|t| t.end),
+                    }
+                }
+            };
+            Some(item)
+        }
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq)]
+    pub struct WireMessageEnvelope {
+        pub info: WireMessageInfo,
+        #[serde(default)]
+        pub parts: Vec<WirePart>,
+    }
+
+    impl WireMessageEnvelope {
+        pub fn into_domain(self) -> AgentMessage {
+            let (id, session_id, role, created_ms, completed_ms, tokens, cost) = match self.info {
+                WireMessageInfo::User {
+                    id,
+                    session_id,
+                    time,
+                    ..
+                } => (
+                    id,
+                    session_id,
+                    AgentRole::User,
+                    time.created,
+                    None,
+                    WireTokens::default(),
+                    0.0,
+                ),
+                WireMessageInfo::Assistant {
+                    id,
+                    session_id,
+                    time,
+                    cost,
+                    tokens,
+                    ..
+                } => (
+                    id,
+                    session_id,
+                    AgentRole::Assistant,
+                    time.created,
+                    time.completed,
+                    tokens.unwrap_or_default(),
+                    cost,
+                ),
+            };
+            let mut text = String::new();
+            let mut reasoning = String::new();
+            let mut tools = Vec::new();
+            let mut subagents = Vec::new();
+            for part in &self.parts {
+                match part {
+                    WirePart::Text {
+                        text: chunk,
+                        ignored: false,
+                        ..
+                    } => {
+                        if !text.is_empty() && !chunk.is_empty() {
+                            text.push('\n');
+                        }
+                        text.push_str(chunk);
+                    }
+                    WirePart::Reasoning { text: chunk, .. } => {
+                        if !reasoning.is_empty() && !chunk.is_empty() {
+                            reasoning.push('\n');
+                        }
+                        reasoning.push_str(chunk);
+                    }
+                    WirePart::Tool { .. } => {
+                        if let Some(item) = part.to_tool_call() {
+                            tools.push(item);
+                        }
+                    }
+                    WirePart::Subtask {
+                        id,
+                        description,
+                        agent,
+                        ..
+                    } => {
+                        subagents.push(SubagentItem {
+                            id: id.clone(),
+                            agent: agent.clone(),
+                            description: description.clone(),
+                            status: ToolCallStatus::Running,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            AgentMessage {
+                id,
+                session_id,
+                role,
+                text,
+                reasoning,
+                tools,
+                subagents,
+                created_ms,
+                completed_ms,
+                tokens_in: clamp_u32(tokens.input),
+                tokens_out: clamp_u32(tokens.output),
+                tokens_cached: clamp_u32(tokens.cache.read),
+                cost,
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+    pub struct WirePermissionMetadata {
+        #[serde(default)]
+        pub filepath: Option<String>,
+        #[serde(default)]
+        pub command: Option<String>,
+        #[serde(default)]
+        pub diff: Option<String>,
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+    pub struct WirePermissionTool {
+        #[serde(rename = "messageID")]
+        pub message_id: String,
+        #[serde(rename = "callID")]
+        pub call_id: String,
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+    pub struct WirePermissionRequest {
+        pub id: String,
+        #[serde(rename = "sessionID")]
+        pub session_id: String,
+        pub permission: String,
+        #[serde(default)]
+        pub patterns: Vec<String>,
+        #[serde(default)]
+        pub metadata: WirePermissionMetadata,
+        #[serde(default)]
+        pub always: Vec<String>,
+        #[serde(default)]
+        pub tool: Option<WirePermissionTool>,
+    }
+
+    impl WirePermissionRequest {
+        pub fn into_domain(self) -> PermissionRequest {
+            PermissionRequest {
+                id: self.id,
+                session_id: self.session_id,
+                permission: self.permission,
+                patterns: self.patterns,
+                always: self.always,
+                filepath: self.metadata.filepath,
+                command: self.metadata.command,
+                diff: self.metadata.diff,
+                call_id: self.tool.map(|tool| tool.call_id),
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+    pub struct WireQuestionOption {
+        pub label: String,
+        pub description: String,
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+    pub struct WireQuestionInfo {
+        pub question: String,
+        pub header: String,
+        #[serde(default)]
+        pub options: Vec<WireQuestionOption>,
+        #[serde(default)]
+        pub multiple: bool,
+        #[serde(default)]
+        pub custom: Option<bool>,
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+    pub struct WireQuestionRequest {
+        pub id: String,
+        #[serde(rename = "sessionID")]
+        pub session_id: String,
+        #[serde(default)]
+        pub questions: Vec<WireQuestionInfo>,
+        #[serde(default)]
+        pub tool: Option<WirePermissionTool>,
+    }
+
+    impl WireQuestionRequest {
+        pub fn into_domain(self) -> QuestionRequest {
+            QuestionRequest {
+                id: self.id,
+                session_id: self.session_id,
+                questions: self
+                    .questions
+                    .into_iter()
+                    .map(|q| QuestionItem {
+                        header: q.header,
+                        question: q.question,
+                        options: q
+                            .options
+                            .into_iter()
+                            .map(|opt| QuestionOption {
+                                label: opt.label,
+                                description: opt.description,
+                            })
+                            .collect(),
+                        multiple: q.multiple,
+                        custom: q.custom.unwrap_or(true),
+                    })
+                    .collect(),
+                call_id: self.tool.map(|tool| tool.call_id),
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+    #[serde(tag = "type", rename_all = "lowercase")]
+    pub enum WireSessionStatus {
+        Idle,
+        Busy,
+        Retry {
+            #[serde(default)]
+            attempt: u32,
+            #[serde(default)]
+            message: String,
+        },
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq)]
+    pub struct WireSessionEvent {
+        #[serde(rename = "sessionID")]
+        pub session_id: String,
+        pub info: WireSession,
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+    pub struct WireSessionIdProps {
+        #[serde(rename = "sessionID")]
+        pub session_id: String,
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+    pub struct WireSessionStatusEvent {
+        #[serde(rename = "sessionID")]
+        pub session_id: String,
+        pub status: WireSessionStatus,
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+    pub struct WireSessionDiffEvent {
+        #[serde(rename = "sessionID")]
+        pub session_id: String,
+        #[serde(default)]
+        pub diff: Vec<WireSnapshotFileDiff>,
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+    pub struct WireSessionErrorEvent {
+        #[serde(rename = "sessionID", default)]
+        pub session_id: Option<String>,
+        #[serde(default)]
+        pub error: Option<WireApiError>,
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq)]
+    pub struct WireMessageUpdatedEvent {
+        #[serde(rename = "sessionID")]
+        pub session_id: String,
+        pub info: WireMessageInfo,
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq)]
+    pub struct WireMessagePartUpdatedEvent {
+        #[serde(rename = "sessionID")]
+        pub session_id: String,
+        pub part: WirePart,
+        #[serde(default)]
+        pub time: Option<u64>,
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+    pub struct WireMessagePartDeltaEvent {
+        #[serde(rename = "sessionID")]
+        pub session_id: String,
+        #[serde(rename = "messageID")]
+        pub message_id: String,
+        #[serde(rename = "partID")]
+        pub part_id: String,
+        pub field: String,
+        pub delta: String,
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+    pub struct WirePermissionRepliedEvent {
+        #[serde(rename = "sessionID")]
+        pub session_id: String,
+        #[serde(rename = "requestID")]
+        pub request_id: String,
+        pub reply: PermissionDecision,
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+    pub struct WireQuestionRepliedEvent {
+        #[serde(rename = "sessionID")]
+        pub session_id: String,
+        #[serde(rename = "requestID")]
+        pub request_id: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum WireEvent {
+        ServerConnected,
+        ServerHeartbeat,
+        SessionCreated(WireSessionEvent),
+        SessionUpdated(WireSessionEvent),
+        SessionDeleted(WireSessionEvent),
+        SessionStatus(WireSessionStatusEvent),
+        SessionIdle(WireSessionIdProps),
+        SessionDiff(WireSessionDiffEvent),
+        SessionCompacted(WireSessionIdProps),
+        SessionError(WireSessionErrorEvent),
+        MessageUpdated(WireMessageUpdatedEvent),
+        MessagePartUpdated(WireMessagePartUpdatedEvent),
+        MessagePartDelta(WireMessagePartDeltaEvent),
+        PermissionAsked(WirePermissionRequest),
+        PermissionReplied(WirePermissionRepliedEvent),
+        QuestionAsked(WireQuestionRequest),
+        QuestionReplied(WireQuestionRepliedEvent),
+        QuestionRejected(WireQuestionRepliedEvent),
+        Ignored { kind: String },
+    }
+
+    #[derive(Deserialize)]
+    struct RawEventEnvelope {
+        #[serde(rename = "type")]
+        kind: String,
+        #[serde(default)]
+        properties: serde_json::Value,
+    }
+
+    impl WireEvent {
+        pub fn from_slice(bytes: &[u8]) -> Result<Self, serde_json::Error> {
+            let env: RawEventEnvelope = serde_json::from_slice(bytes)?;
+            let props = env.properties;
+            match env.kind.as_str() {
+                "server.connected" => Ok(Self::ServerConnected),
+                "server.heartbeat" => Ok(Self::ServerHeartbeat),
+                "session.created" => Ok(Self::SessionCreated(serde_json::from_value(props)?)),
+                "session.updated" => Ok(Self::SessionUpdated(serde_json::from_value(props)?)),
+                "session.deleted" => Ok(Self::SessionDeleted(serde_json::from_value(props)?)),
+                "session.status" => Ok(Self::SessionStatus(serde_json::from_value(props)?)),
+                "session.idle" => Ok(Self::SessionIdle(serde_json::from_value(props)?)),
+                "session.diff" => Ok(Self::SessionDiff(serde_json::from_value(props)?)),
+                "session.compacted" => Ok(Self::SessionCompacted(serde_json::from_value(props)?)),
+                "session.error" => Ok(Self::SessionError(serde_json::from_value(props)?)),
+                "message.updated" => Ok(Self::MessageUpdated(serde_json::from_value(props)?)),
+                "message.part.updated" => {
+                    Ok(Self::MessagePartUpdated(serde_json::from_value(props)?))
+                }
+                "message.part.delta" => Ok(Self::MessagePartDelta(serde_json::from_value(props)?)),
+                "permission.asked" => Ok(Self::PermissionAsked(serde_json::from_value(props)?)),
+                "permission.replied" => Ok(Self::PermissionReplied(serde_json::from_value(props)?)),
+                "question.asked" => Ok(Self::QuestionAsked(serde_json::from_value(props)?)),
+                "question.replied" => Ok(Self::QuestionReplied(serde_json::from_value(props)?)),
+                "question.rejected" => Ok(Self::QuestionRejected(serde_json::from_value(props)?)),
+                _ => Ok(Self::Ignored { kind: env.kind }),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use super::wire::*;
+    use super::*;
+
+    fn fixture_path(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("opencode")
+            .join(name)
+    }
+
+    fn read_fixture(name: &str) -> Vec<u8> {
+        let path = fixture_path(name);
+        fs::read(&path).unwrap_or_else(|err| panic!("missing fixture {}: {err}", path.display()))
+    }
+
+    #[test]
+    fn context_gauge_percent_clamps_and_handles_zero() {
+        assert_eq!(
+            ContextGauge {
+                used_tokens: 100,
+                window_tokens: 0
+            }
+            .percent(),
+            0
+        );
+        assert_eq!(
+            ContextGauge {
+                used_tokens: 131_072,
+                window_tokens: 262_144
+            }
+            .percent(),
+            50
+        );
+        assert_eq!(
+            ContextGauge {
+                used_tokens: 500_000,
+                window_tokens: 262_144
+            }
+            .percent(),
+            100
+        );
+    }
+
+    #[test]
+    fn deserializes_health_and_sessions() {
+        let health: WireHealth = serde_json::from_slice(&read_fixture("health.json")).unwrap();
+        assert!(health.healthy);
+        assert_eq!(health.version, "1.19.5");
+
+        let created: WireSession =
+            serde_json::from_slice(&read_fixture("session_create.json")).unwrap();
+        assert!(created.id.starts_with("ses_"));
+        assert_eq!(created.into_summary().title, "Spike Session");
+
+        let list: Vec<WireSession> =
+            serde_json::from_slice(&read_fixture("session_list.json")).unwrap();
+        assert_eq!(list.len(), 1);
+
+        let forked: WireSession =
+            serde_json::from_slice(&read_fixture("session_fork.json")).unwrap();
+        assert!(forked.title.contains("fork"));
+
+        let reverted: WireSession =
+            serde_json::from_slice(&read_fixture("session_revert.json")).unwrap();
+        assert!(reverted.revert.is_some());
+    }
+
+    #[test]
+    fn deserializes_messages_tools_and_diffs() {
+        let text_msgs: Vec<WireMessageEnvelope> =
+            serde_json::from_slice(&read_fixture("messages_after_text.json")).unwrap();
+        assert_eq!(text_msgs.len(), 2);
+        let assistant = text_msgs[1].clone().into_domain();
+        assert_eq!(assistant.role, AgentRole::Assistant);
+        assert!(assistant.reasoning.contains("Let me think briefly."));
+        assert!(assistant.text.contains("Hello from FortyTwo mock!"));
+        assert_eq!(assistant.tokens_cached, 64);
+
+        let tool_msgs: Vec<WireMessageEnvelope> =
+            serde_json::from_slice(&read_fixture("messages_after_tool.json")).unwrap();
+        let all_tools: Vec<ToolCallItem> = tool_msgs
+            .into_iter()
+            .flat_map(|env| env.into_domain().tools)
+            .collect();
+        assert!(all_tools.iter().any(|t| t.tool == "read"
+            && t.status == ToolCallStatus::Completed
+            && t.input_summary.contains("sample.txt")));
+        let edit_tool = all_tools
+            .iter()
+            .find(|t| t.tool == "edit")
+            .expect("edit tool present");
+        assert_eq!(edit_tool.status, ToolCallStatus::Completed);
+        assert!(edit_tool
+            .diff
+            .as_deref()
+            .is_some_and(|diff| diff.contains("+hello tender harness v2")));
+
+        let question_msgs: Vec<WireMessageEnvelope> =
+            serde_json::from_slice(&read_fixture("messages_after_question.json")).unwrap();
+        assert!(question_msgs.iter().any(|m| m
+            .parts
+            .iter()
+            .any(|p| matches!(p, WirePart::Tool { tool, .. } if tool == "question"))));
+    }
+
+    #[test]
+    fn deserializes_permissions_questions_diffs_and_errors() {
+        let perms: Vec<WirePermissionRequest> =
+            serde_json::from_slice(&read_fixture("permission_list.json")).unwrap();
+        assert_eq!(perms.len(), 1);
+        let perm = perms[0].clone().into_domain();
+        assert_eq!(perm.permission, "edit");
+        assert!(perm
+            .filepath
+            .as_deref()
+            .is_some_and(|p| p.ends_with("sample.txt")));
+        assert!(perm
+            .diff
+            .as_deref()
+            .is_some_and(|d| d.contains("+hello tender harness v2")));
+
+        let questions: Vec<WireQuestionRequest> =
+            serde_json::from_slice(&read_fixture("question_list.json")).unwrap();
+        assert_eq!(questions.len(), 1);
+        let question = questions[0].clone().into_domain();
+        assert_eq!(question.questions.len(), 1);
+        assert_eq!(question.questions[0].header, "Target");
+        assert_eq!(question.questions[0].options.len(), 2);
+
+        let empty_diff: Vec<WireSnapshotFileDiff> =
+            serde_json::from_slice(&read_fixture("session_diff.json")).unwrap();
+        assert!(empty_diff.is_empty());
+
+        let populated_diff: Vec<WireSnapshotFileDiff> = serde_json::from_str(
+            r#"[{"file":"src/main.rs","patch":"@@ -1 +1 @@\n-a\n+b","additions":1,"deletions":1,"status":"modified"}]"#,
+        )
+        .unwrap();
+        assert_eq!(populated_diff[0].clone().into_domain().additions, 1);
+
+        let err_404: WireApiError =
+            serde_json::from_slice(&read_fixture("error_404.json")).unwrap();
+        assert_eq!(err_404.name, "NotFoundError");
+
+        let err_400: WireApiError =
+            serde_json::from_slice(&read_fixture("error_400.json")).unwrap();
+        assert_eq!(err_400.name, "BadRequest");
+    }
+
+    #[test]
+    fn deserializes_entire_sse_stream_fixture() {
+        let raw = String::from_utf8(read_fixture("sse_stream.txt")).unwrap();
+        let mut count = 0usize;
+        let mut saw_connected = false;
+        let mut saw_session_created = false;
+        let mut saw_session_status = false;
+        let mut saw_session_idle = false;
+        let mut saw_part_updated = false;
+        let mut saw_part_delta = false;
+        let mut saw_perm_asked = false;
+        let mut saw_perm_replied = false;
+        let mut saw_q_asked = false;
+        let mut saw_q_replied = false;
+        let mut saw_deleted = false;
+
+        for line in raw.lines() {
+            let Some(payload) = crate::api::parse_sse_data(line) else {
+                continue;
+            };
+            let event = WireEvent::from_slice(payload.as_bytes())
+                .unwrap_or_else(|err| panic!("failed SSE line `{payload}`: {err}"));
+            count += 1;
+            match event {
+                WireEvent::ServerConnected => saw_connected = true,
+                WireEvent::SessionCreated(_) => saw_session_created = true,
+                WireEvent::SessionStatus(_) => saw_session_status = true,
+                WireEvent::SessionIdle(_) => saw_session_idle = true,
+                WireEvent::MessagePartUpdated(_) => saw_part_updated = true,
+                WireEvent::MessagePartDelta(_) => saw_part_delta = true,
+                WireEvent::PermissionAsked(_) => saw_perm_asked = true,
+                WireEvent::PermissionReplied(_) => saw_perm_replied = true,
+                WireEvent::QuestionAsked(_) => saw_q_asked = true,
+                WireEvent::QuestionReplied(_) => saw_q_replied = true,
+                WireEvent::SessionDeleted(_) => saw_deleted = true,
+                _ => {}
+            }
+        }
+
+        assert!(count >= 200, "expected >=200 SSE events, got {count}");
+        assert!(saw_connected);
+        assert!(saw_session_created);
+        assert!(saw_session_status);
+        assert!(saw_session_idle);
+        assert!(saw_part_updated);
+        assert!(saw_part_delta);
+        assert!(saw_perm_asked);
+        assert!(saw_perm_replied);
+        assert!(saw_q_asked);
+        assert!(saw_q_replied);
+        assert!(saw_deleted);
+    }
+}

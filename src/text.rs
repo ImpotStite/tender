@@ -348,6 +348,12 @@ impl ThinkFilter {
     }
 }
 
+impl Default for ThinkFilter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub fn url_spans(line: &str) -> Vec<(usize, usize, String)> {
     let mut out = Vec::new();
     let mut from = 0usize;

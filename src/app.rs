@@ -599,6 +599,8 @@ pub struct App {
     pub(crate) jump_bottom: Rect,
     /// Outer rectangle of the topmost dismissible panel drawn last frame (empty when none).
     pub(crate) modal_rect: Rect,
+    #[allow(dead_code)]
+    pub agent: crate::harness::types::AgentState,
 }
 
 #[derive(Clone, Debug)]
@@ -610,8 +612,12 @@ pub(crate) struct CodeHit {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[allow(dead_code)]
 pub(crate) enum FoldKey {
     Code(usize, usize),
+    Reasoning(usize),
+    Tool(usize, usize),
+    Diff(usize, usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -813,6 +819,7 @@ impl App {
             dragging_scroll: false,
             jump_bottom: Rect::default(),
             modal_rect: Rect::default(),
+            agent: crate::harness::types::AgentState::default(),
         };
         if api::api_key_from_settings(&settings).is_some() {
             app.spawn_models(false);
