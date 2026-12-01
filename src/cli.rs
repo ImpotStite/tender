@@ -10,6 +10,7 @@ use crate::history::{self, Conversation, Entry, Prefs};
 use crate::runtime;
 use crate::theme::ThemeId;
 
+mod agent;
 mod answer;
 mod commands;
 
@@ -45,6 +46,22 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
                 check()
             }
         }
+        "--agent" => match agent::parse_agent_once_args(args) {
+            Ok(parsed) => {
+                match compose_once_prompt(parsed.prompt.as_deref(), read_piped_stdin().as_deref()) {
+                    Some(prompt) => agent::run(&parsed, &prompt),
+                    None => {
+                        let bin = crate::APP_BIN;
+                        eprintln!("Usage: {bin} --agent --once [--allow-edits | --yolo] <message>");
+                        2
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                2
+            }
+        },
         "--once" => {
             let user_arg = once_user_text(args);
             match compose_once_prompt(user_arg.as_deref(), read_piped_stdin().as_deref()) {
@@ -146,6 +163,9 @@ fn print_usage() {
     println!("  {bin} --cli       start the command-line chat");
     println!("  {bin} --check     check the connection and list models");
     println!("  {bin} --once MSG  send a prompt and exit (supports stdin piping)");
+    println!(
+        "  {bin} --agent --once [--allow-edits | --yolo] MSG\n                    run OpenCode agent one-shot in strict/ask/auto mode"
+    );
     println!("  {bin} --version   show the version");
     println!("  {bin} --help      show this help");
     println!("  {bin} --snapshot  export TUI screenshots (docs)");
@@ -592,5 +612,46 @@ mod tests {
         assert_eq!(effort, "high");
         assert_eq!(workspace, dir);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_agent_once_args_across_policies_and_errors() {
+        let s = |v: &[&str]| v.iter().map(|item| (*item).to_string()).collect::<Vec<_>>();
+
+        let strict = agent::parse_agent_once_args(&s(&["--agent", "--once", "check", "tests"]))
+            .expect("strict parse");
+        assert!(!strict.allow_edits);
+        assert!(!strict.yolo);
+        assert_eq!(strict.prompt.as_deref(), Some("check tests"));
+
+        let edits =
+            agent::parse_agent_once_args(&s(&["--agent", "--once", "--allow-edits", "fix lint"]))
+                .expect("allow-edits parse");
+        assert!(edits.allow_edits);
+        assert!(!edits.yolo);
+        assert_eq!(edits.prompt.as_deref(), Some("fix lint"));
+
+        let yolo = agent::parse_agent_once_args(&s(&["--agent", "--once", "--yolo"]))
+            .expect("yolo with stdin");
+        assert!(!yolo.allow_edits);
+        assert!(yolo.yolo);
+        assert!(yolo.prompt.is_none());
+        assert_eq!(
+            compose_once_prompt(yolo.prompt.as_deref(), Some("diff patch")).as_deref(),
+            Some("diff patch")
+        );
+
+        assert!(agent::parse_agent_once_args(&s(&["--agent", "fix"])).is_err());
+        assert!(agent::parse_agent_once_args(&s(&[
+            "--agent",
+            "--once",
+            "--allow-edits",
+            "--yolo",
+            "fix"
+        ]))
+        .is_err());
+        assert!(
+            agent::parse_agent_once_args(&s(&["--agent", "--once", "--bogus", "fix"])).is_err()
+        );
     }
 }

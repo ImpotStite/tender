@@ -273,10 +273,18 @@ impl App {
                 self.persist_effort();
                 self.push(Message::note(format!("Effort: {eff}.")));
             }
-            PaletteAction::ExportMarkdown => match history::export(&self.conv) {
-                Ok(path) => self.push(Message::note(format!("Exported to: {}", path.display()))),
-                Err(err) => self.push(Message::error(err)),
-            },
+            PaletteAction::ExportMarkdown => {
+                if self.agent.mode.is_agent() {
+                    self.command("/export");
+                    return;
+                }
+                match history::export(&self.conv) {
+                    Ok(path) => {
+                        self.push(Message::note(format!("Exported to: {}", path.display())))
+                    }
+                    Err(err) => self.push(Message::error(err)),
+                }
+            }
             PaletteAction::CopyLastResponse => self.copy_last_response(false),
             PaletteAction::CopyLastCode => self.copy_last_response(true),
             PaletteAction::UndoLastTurn => self.command("/undo"),

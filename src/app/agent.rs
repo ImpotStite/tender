@@ -1,26 +1,26 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
-use serde_json::Value;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
 
 use crate::api;
-use crate::harness::config::{write_isolated_config, OpenCodeConfigInput};
+pub(crate) use crate::harness::config::parse_permission_policy;
+use crate::harness::config::{
+    generate_local_token, parse_mcp_servers, parse_opencode_path, write_isolated_config,
+    OpenCodeConfigInput,
+};
 use crate::harness::opencode::OpenCodeClient;
 use crate::harness::process::{HarnessProcess, SpawnOptions};
 use crate::harness::types::{
     AgentEvent, AgentMessage, AgentMode, AgentRole, AgentSessionSummary, ContextGauge, FileDiff,
-    HarnessClient, HarnessStatus, ModelOverride, PermissionDecision, PermissionPolicy,
-    PromptRequest, ProxyConfig, ProxyHandle, ProxyUsageEvent, QuestionPromptState,
+    HarnessClient, HarnessStatus, ModelOverride, PermissionDecision, PromptRequest, ProxyConfig,
+    ProxyHandle, ProxyUsageEvent, QuestionPromptState,
 };
 use crate::proxy;
 
 use super::*;
 
-static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
 const AGENT_LOG_LIMIT: usize = 500;
 
 pub(crate) struct RevertPayload {
@@ -59,46 +59,6 @@ pub(crate) struct AgentRuntime {
     pub model_overrides: BTreeMap<String, ModelOverride>,
     pub version: String,
     pub handoff_warned_75: bool,
-}
-
-fn generate_local_token() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seq = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = u64::from(std::process::id());
-    format!("tnd_{pid:08x}_{seq:08x}_{nanos:016x}")
-}
-
-pub(crate) fn parse_mcp_servers(settings: &Value) -> BTreeMap<String, Value> {
-    let mut out = BTreeMap::new();
-    let Some(map) = settings.get("mcp").and_then(Value::as_object) else {
-        return out;
-    };
-    for (name, val) in map {
-        if val.is_object() {
-            out.insert(name.clone(), val.clone());
-        }
-    }
-    out
-}
-
-pub(crate) fn parse_opencode_path(settings: &Value) -> Option<PathBuf> {
-    settings
-        .get("opencode_path")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-}
-
-pub(crate) fn parse_permission_policy(settings: &Value) -> PermissionPolicy {
-    settings
-        .get("permission_policy")
-        .and_then(Value::as_str)
-        .and_then(PermissionPolicy::parse)
-        .unwrap_or_default()
 }
 
 fn upsert_session(sessions: &mut Vec<AgentSessionSummary>, summary: AgentSessionSummary) {
@@ -376,14 +336,14 @@ impl App {
             (events, usage_events, ops)
         };
         let any = !events.is_empty() || !usage_events.is_empty() || !ops.is_empty();
+        for op in ops {
+            self.on_agent_op(op);
+        }
         for ev in events {
             self.on_agent_event(ev);
         }
         for ev in usage_events {
             self.on_proxy_usage(ev);
-        }
-        for op in ops {
-            self.on_agent_op(op);
         }
         any
     }
@@ -904,6 +864,22 @@ impl App {
             self.push(Message::error(err));
             return;
         }
+        if self.agent.session_id.is_none() {
+            let client = match self.agent_rt.as_ref() {
+                Some(rt) => rt.client.clone(),
+                None => return,
+            };
+            match self.rt.block_on(client.create_session(None)) {
+                Ok(summary) => {
+                    self.agent.session_id = Some(summary.id.clone());
+                    upsert_session(&mut self.agent.sessions, summary);
+                }
+                Err(err) => {
+                    self.push(Message::error(err));
+                    return;
+                }
+            }
+        }
         self.messages.push(Message::user(text.clone()));
         self.messages.push(Message::assistant());
         self.streaming = true;
@@ -919,32 +895,15 @@ impl App {
         self.cache_width = 0;
 
         let req = self.build_agent_prompt_request(text);
-        let session_id = self.agent.session_id.clone();
+        let Some(sid) = self.agent.session_id.clone() else {
+            return;
+        };
         let Some(ref mut rt) = self.agent_rt else {
             return;
         };
         let client = rt.client.clone();
         let op_tx = rt.op_tx.clone();
         let job = self.rt.spawn(async move {
-            let sid = match session_id {
-                Some(id) => id,
-                None => match client.create_session(None).await {
-                    Ok(summary) => {
-                        let id = summary.id.clone();
-                        let _ = op_tx.send(AgentOp::SessionActivated {
-                            summary,
-                            messages: Vec::new(),
-                            diffs: Vec::new(),
-                            note: None,
-                        });
-                        id
-                    }
-                    Err(err) => {
-                        let _ = op_tx.send(AgentOp::PromptFailed(err));
-                        return;
-                    }
-                },
-            };
             if let Err(err) = client.send_prompt(&sid, req).await {
                 let _ = op_tx.send(AgentOp::PromptFailed(err));
             }

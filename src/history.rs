@@ -737,6 +737,118 @@ pub fn export(conv: &Conversation) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+pub fn export_agent_session(
+    title: &str,
+    session_id: &str,
+    model: &str,
+    messages: &[crate::app::Message],
+    tools: &[crate::harness::types::ToolCallItem],
+    diffs: &[crate::harness::types::FileDiff],
+) -> Result<PathBuf, String> {
+    export_agent_session_to_dir(&dir(), title, session_id, model, messages, tools, diffs)
+}
+
+pub fn export_agent_session_to_dir(
+    target_dir: &std::path::Path,
+    title: &str,
+    session_id: &str,
+    model: &str,
+    messages: &[crate::app::Message],
+    tools: &[crate::harness::types::ToolCallItem],
+    diffs: &[crate::harness::types::FileDiff],
+) -> Result<PathBuf, String> {
+    if messages.is_empty() && tools.is_empty() && diffs.is_empty() {
+        return Err("There are no Agent messages, tools, or diffs to export.".to_string());
+    }
+    fs::create_dir_all(target_dir).map_err(|err| err.to_string())?;
+    let raw: String = title
+        .chars()
+        .filter(|entry| entry.is_alphanumeric() || *entry == '-' || *entry == '_' || *entry == ' ')
+        .collect();
+    let safe_title: String = raw.trim().chars().take(32).collect();
+    let safe_title = if safe_title.is_empty() {
+        "agent-session".to_string()
+    } else {
+        safe_title
+    };
+    let mut body = format!(
+        "# Tender (Agent): {title}\n\n- **Session ID** : `{session_id}`\n- **Model** : `{model}`\n\n---\n\n"
+    );
+    for msg in messages {
+        match msg.kind {
+            crate::app::Kind::User => {
+                body.push_str("### You\n\n");
+                body.push_str(&msg.body);
+                body.push_str("\n\n---\n\n");
+            }
+            crate::app::Kind::Assistant => {
+                body.push_str("### Tender\n\n");
+                if !msg.reasoning.trim().is_empty() {
+                    body.push_str("<details>\n<summary>Reasoning</summary>\n\n");
+                    body.push_str(msg.reasoning.trim());
+                    body.push_str("\n\n</details>\n\n");
+                }
+                body.push_str(&msg.body);
+                if msg.partial {
+                    body.push_str("\n\n*(response interrupted)*");
+                }
+                body.push_str("\n\n---\n\n");
+            }
+            _ => {}
+        }
+    }
+    if !tools.is_empty() {
+        body.push_str("## Tool Calls\n\n");
+        for tool in tools {
+            let summary = tool
+                .title
+                .as_deref()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or(&tool.input_summary);
+            let status = format!("{:?}", tool.status).to_lowercase();
+            body.push_str(&format!(
+                "<details>\n<summary>{} ({status}) — {summary}</summary>\n\n",
+                tool.tool
+            ));
+            if !tool.input_detail.trim().is_empty() {
+                body.push_str("**Input:**\n```json\n");
+                body.push_str(tool.input_detail.trim());
+                body.push_str("\n```\n\n");
+            }
+            if let Some(output) = tool.output.as_deref().filter(|s| !s.trim().is_empty()) {
+                body.push_str("**Output:**\n```text\n");
+                body.push_str(output.trim());
+                body.push_str("\n```\n\n");
+            }
+            if let Some(err) = tool.error.as_deref().filter(|s| !s.trim().is_empty()) {
+                body.push_str("**Error:**\n```text\n");
+                body.push_str(err.trim());
+                body.push_str("\n```\n\n");
+            }
+            body.push_str("</details>\n\n");
+        }
+    }
+    if !diffs.is_empty() {
+        body.push_str("## File Diffs\n\n");
+        for diff in diffs {
+            body.push_str(&format!(
+                "<details>\n<summary>{} (+{}/-{})</summary>\n\n```diff\n{}\n```\n\n</details>\n\n",
+                diff.file,
+                diff.additions,
+                diff.deletions,
+                diff.patch.trim()
+            ));
+        }
+    }
+    let path = target_dir.join(format!(
+        "export_agent_{}_{}.md",
+        file_component(session_id),
+        safe_title
+    ));
+    fs::write(&path, body).map_err(|err| err.to_string())?;
+    Ok(path)
+}
+
 pub fn load_settings() -> Value {
     let value = fs::read(config_path())
         .ok()
@@ -947,5 +1059,76 @@ mod tests {
 
         let custom = Prefs::from_settings(&json!({ "max_tokens": 4096 }));
         assert_eq!(custom.max_tokens, 4096);
+    }
+
+    #[test]
+    fn exports_agent_session_with_details_blocks_for_tools_and_diffs() {
+        use crate::app::{Kind, Message};
+        use crate::harness::types::{FileDiff, ToolCallItem, ToolCallStatus};
+
+        let folder =
+            std::env::temp_dir().join(format!("tender-hist-{}-agent-export", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+
+        let user = Message {
+            kind: Kind::User,
+            body: "Add unit test".into(),
+            reasoning: String::new(),
+            pending: false,
+            partial: false,
+            tokens_in: None,
+            tokens_out: None,
+            tokens_cached: None,
+            api_content: None,
+        };
+        let assistant = Message {
+            kind: Kind::Assistant,
+            body: "Added the test.".into(),
+            reasoning: "Inspect test helper first.".into(),
+            pending: false,
+            partial: false,
+            tokens_in: Some(100),
+            tokens_out: Some(20),
+            tokens_cached: None,
+            api_content: None,
+        };
+        let tool = ToolCallItem {
+            id: "call_1".into(),
+            message_id: "msg_1".into(),
+            tool: "bash".into(),
+            title: Some("cargo test".into()),
+            status: ToolCallStatus::Completed,
+            input_summary: "cargo test".into(),
+            input_detail: "{\"cmd\":\"cargo test\"}".into(),
+            output: Some("181 passed".into()),
+            diff: None,
+            error: None,
+            started_ms: Some(1),
+            ended_ms: Some(2),
+        };
+        let diff = FileDiff {
+            file: "src/lib.rs".into(),
+            patch: "@@ -1 +1 @@\n-old\n+new".into(),
+            additions: 1,
+            deletions: 1,
+            status: Some("modified".into()),
+        };
+
+        let path = export_agent_session_to_dir(
+            &folder,
+            "Agent Test",
+            "ses_42",
+            "qwen/qwen3.8-27b",
+            &[user, assistant],
+            &[tool],
+            &[diff],
+        )
+        .expect("export agent markdown");
+        let content = fs::read_to_string(&path).expect("read exported markdown");
+        assert!(content.contains("<details>\n<summary>Reasoning</summary>"));
+        assert!(content.contains("<summary>bash (completed) — cargo test</summary>"));
+        assert!(content.contains("<summary>src/lib.rs (+1/-1)</summary>"));
+        assert!(content.contains("```diff"));
+        let _ = fs::remove_dir_all(&folder);
     }
 }

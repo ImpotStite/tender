@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -9,6 +10,47 @@ use crate::api::{context_window_for_with_overrides, EFFORTS, MAX_OUTPUT_TOKENS};
 use crate::harness::types::{ModelOverride, PermissionPolicy};
 
 static TMP_SEQ: AtomicU32 = AtomicU32::new(1);
+static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub fn generate_local_token() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = u64::from(std::process::id());
+    format!("tnd_{pid:08x}_{seq:08x}_{nanos:016x}")
+}
+
+pub fn parse_mcp_servers(settings: &Value) -> BTreeMap<String, Value> {
+    let mut out = BTreeMap::new();
+    let Some(map) = settings.get("mcp").and_then(Value::as_object) else {
+        return out;
+    };
+    for (name, val) in map {
+        if val.is_object() {
+            out.insert(name.clone(), val.clone());
+        }
+    }
+    out
+}
+
+pub fn parse_opencode_path(settings: &Value) -> Option<PathBuf> {
+    settings
+        .get("opencode_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+pub fn parse_permission_policy(settings: &Value) -> PermissionPolicy {
+    settings
+        .get("permission_policy")
+        .and_then(Value::as_str)
+        .and_then(PermissionPolicy::parse)
+        .unwrap_or_default()
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct OpenCodeConfigInput {

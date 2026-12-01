@@ -19,11 +19,13 @@ Tender is not affiliated with FortyTwo Network.
 
 - **TUI** built with [Ratatui](https://github.com/ratatui/ratatui) and [Crossterm](https://github.com/crossterm-rs/crossterm). Engine is the default theme. Also available: Monad, Tokyo Night, Catppuccin Mocha, Nord, and Gruvbox Dark. Inline Markdown for headings, lists, tables, code blocks, and math.
 - **Live SSE streaming** with token rate, time to first token, and usage stats for input, output, and cached tokens.
+- **Optional Agent Mode (via OpenCode)**: switch between fast standalone **Chat** and **Agent** (`Build` / `Plan`) inside Tender, with live tool cards, collapsible file diffs, subagent indicators, context occupancy gauge, interactive permission/question modals, `/handoff`, and Markdown export (`<details>`).
+- **API key isolation for Agent Mode**: OpenCode never sees your real `FORTYTWO_API_KEY`. It receives an ephemeral per-launch local token pointing to Tender's loopback proxy (`127.0.0.1`), which normalizes reasoning parameters, injects your real API key upstream, and computes billed FortyTwo costs.
 - **Reasoning model support**: show or hide `<think>` blocks and reasoning fields with `/reasoning`. Reasoning is saved with each conversation.
 - **Context and cost estimates**: tracks each model's published context window and up to 235,929 output tokens (`1,048,576` context for `deepseek/deepseek-v4.1-flash-1017` at `$0.30 / $0.014 / $1.20` per 1M input/cached/output; `262,144` for `qwen/qwen3.8-27b` at the active temporary 80% promo `$0.085 / $0.017 / $0.51` vs `$0.425 / $0.085 / $2.55` catalog, `nvidia/nemotron-3.5-super-vl` at `$0.15 / $0.015 / $0.45`, and `:free` at `$0`).
 - **Workspace `@file` mentions**: type `@` in the TUI input to autocomplete and attach files from the current workspace directly into your prompt (configurable via `/workspace`).
 - **Conversation history** saved as JSON under `history/`. Resume with `/open`, `/title`, `/fork`, and `/export`.
-- **CLI modes**: interactive `--cli`, one-shot `--once`, and `--check`.
+- **CLI modes**: interactive `--cli`, one-shot `--once`, one-shot agent `--agent --once`, and `--check`.
 
 ---
 
@@ -34,6 +36,7 @@ Tender is not affiliated with FortyTwo Network.
 - [Rust and Cargo](https://rustup.rs/) (Rust 2021 edition or later).
 - A FortyTwo Network API key.
 - A modern terminal with ANSI and UTF-8 support, such as Windows Terminal, WezTerm, Alacritty, Kitty, or iTerm2.
+- *(Optional, Agent Mode only)* [OpenCode](https://opencode.ai/) CLI on `PATH` (or configured via `opencode_path` in `config.json`). Direct Chat mode, `--cli`, and `--once` work standalone without OpenCode.
 
 ### Install
 
@@ -57,6 +60,8 @@ cargo run --release -- --cli
 cargo run --release -- --check
 cargo run --release -- --once "Explain the Fermi paradox briefly"
 git diff | cargo run --release -- --once "Write a concise commit message"
+cargo run --release -- --agent --once "Inspect src/ and summarize test coverage"
+cargo run --release -- --agent --once --allow-edits "Fix the compiler warning in src/lib.rs"
 ```
 
 The binary is named `tender`.
@@ -71,8 +76,8 @@ No API key is bundled with the source. Set one through the first-launch menu, or
 | :--- | :--- |
 | `FORTYTWO_API_KEY` | API key. Overrides the key saved from the first-launch menu. |
 | `FORTYTWO_BASE_URL` | API endpoint. Overrides the saved endpoint. Defaults to `https://api.fortytwo.network/v1`. |
-| `TENDER_DIR` | Root folder for `history/` and `config.json`. |
-| `config.json` | Stores preferences, the API key, the endpoint, the global system prompt, and the TUI draft. |
+| `TENDER_DIR` | Root folder for `history/`, isolated `harness/`, and `config.json`. |
+| `config.json` | Stores preferences, the API key, the endpoint, the global system prompt, the TUI draft, and optional Agent settings (`opencode_path`, `permission_policy`, `model_overrides`, `mcp`). |
 
 Default data location:
 
@@ -92,36 +97,44 @@ Default data location:
 | <kbd>↑</kbd> / <kbd>↓</kbd> | Recall previous messages when the input is empty. |
 | <kbd>Tab</kbd> | Complete a command starting with `/` or a file mention starting with `@`. |
 | <kbd>Ctrl</kbd>+<kbd>P</kbd> | Open the action palette. |
-| <kbd>Ctrl</kbd>+<kbd>O</kbd> or <kbd>←</kbd> (empty input) | Open saved conversations. |
+| <kbd>Ctrl</kbd>+<kbd>O</kbd> or <kbd>←</kbd> (empty input) | Open saved conversations or Agent sessions. |
 | <kbd>Ctrl</kbd>+<kbd>F</kbd> | Search the conversation. |
 | <kbd>Ctrl</kbd>+<kbd>Y</kbd> | Copy the latest response. |
 | <kbd>Ctrl</kbd>+<kbd>T</kbd> | Toggle reasoning visibility. |
 | <kbd>F2</kbd> | Open usage and cost stats (`Ctrl+S` is unused so it cannot freeze the terminal). |
 | <kbd>F1</kbd> or <kbd>?</kbd> (empty input) | Open help. |
 | <kbd>Ctrl</kbd>+<kbd>C</kbd> | Quit and restore the terminal. |
+| <kbd>y</kbd> / <kbd>a</kbd> / <kbd>n</kbd> (permission modal) | Approve once, always allow in session, or deny tool permission. |
 
 ---
 
 ## Commands
 
-Commands work in both the TUI and CLI:
+Commands work in the TUI (Chat commands also work in `--cli`):
 
 | Command | Action |
 | :--- | :--- |
 | `/help` | Show help and available commands. |
+| `/agent [build\|plan]` | Enter Agent mode (defaults to `build`; passing text runs an initial prompt). |
+| `/build` | Switch Agent mode to `Build` (full agent with configured permission policy). |
+| `/plan` | Switch Agent mode to read-only `Plan`. |
+| `/chat` | Return to direct Chat mode. |
+| `/permissions [strict\|ask\|auto]` | View or update the Agent permission policy (saved to `config.json`). |
+| `/harness [status\|logs\|restart]` | Show OpenCode harness state/session, tail logs, or restart the process. |
+| `/handoff [goal]` | Summarize the current Agent session (goal, diffs, tool calls) into a fresh Agent session. |
 | `/system [text]` | View or set the global default system prompt (`/system reset` restores the built-in default). |
-| `/open <n>` | Resume conversation number `n`. |
-| `/delete <n>` | Permanently delete conversation number `n` from history. |
-| `/export [n]` | Export the current conversation, or conversation `n`, as Markdown. |
-| `/new` | Start a new conversation; the previous one remains saved. |
+| `/open <n>` | Resume conversation or Agent session number `n`. |
+| `/delete <n>` | Permanently delete conversation or Agent session number `n`. |
+| `/export [n]` | Export the current conversation (with Agent tool/diff `<details>` in Agent mode), or conversation `n`, as Markdown. |
+| `/new` | Start a new conversation or Agent session; previous ones remain saved. |
 | `/reasoning` | Toggle reasoning visibility. |
 | `/effort [level]` | Set the effort level. In the TUI, omitting the level opens a selection menu. |
 | `/max-tokens <n>` | Set the response token limit, from `1` to `235929`. |
 | `/model [id]` | Choose a model. In the TUI, omitting the ID opens the selection menu and refreshes the list. |
 | `/theme [name]` | Choose a theme. In the TUI, omitting the name opens a selection menu. |
 | `/title <text>` | Rename the current conversation. |
-| `/fork` | Create a branch from the current conversation. |
-| `/undo` | Undo the last turn. In the TUI, the prompt is restored to the input. |
+| `/fork` | Create a branch from the current conversation or Agent session. |
+| `/undo` | Undo/revert the last turn. In the TUI, the prompt is restored to the input. |
 | `/copy [code]` | Copy the latest response, or only its last code block. |
 | `/search <text>` | Search the conversation. In the TUI, `Ctrl+F` opens the same tool. |
 | `/cost` | Show session token usage and estimated cost. In the TUI, `F2` opens the stats panel. |
@@ -138,7 +151,7 @@ The previous French command spellings remain accepted as compatibility aliases.
 ## Tests
 
 ```bash
-cargo test
+cargo test --locked
 ```
 
 ---

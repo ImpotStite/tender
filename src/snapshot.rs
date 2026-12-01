@@ -23,7 +23,7 @@ const ROWS: u16 = 36;
 
 type Scene = fn() -> Result<App, String>;
 
-const SCENES: [(&str, Scene); 10] = [
+const SCENES: [(&str, Scene); 11] = [
     ("01-welcome", scene_welcome),
     ("02-conversation", scene_chat),
     ("03-generation", scene_streaming),
@@ -34,6 +34,7 @@ const SCENES: [(&str, Scene); 10] = [
     ("08-engine", scene_chat),
     ("09-monad", scene_monad),
     ("10-setup", scene_setup),
+    ("11-agent", scene_agent),
 ];
 
 pub fn export() -> i32 {
@@ -67,6 +68,7 @@ pub fn preview(scene: &str) -> i32 {
     let built = match scene {
         "welcome" | "" => scene_welcome(),
         "conversation" | "chat" => scene_chat(),
+        "agent" => scene_agent(),
         other => {
             eprintln!("Unknown preview scene: {other}");
             return 2;
@@ -202,6 +204,74 @@ fn scene_stats() -> Result<App, String> {
     app.stream_tok_per_sec = Some(31.2);
     app.stream_ttft_ms = Some(640);
     app.stream_rate_estimated = false;
+    Ok(app)
+}
+
+fn scene_agent() -> Result<App, String> {
+    use crate::harness::types::{
+        AgentMode, ContextGauge, FileDiff, HarnessStatus, SubagentItem, ToolCallItem,
+        ToolCallStatus,
+    };
+
+    let mut app = App::demo()?;
+    app.theme_id = ThemeId::Engine;
+    app.agent.mode = AgentMode::Build;
+    app.agent.status = HarnessStatus::Ready {
+        version: "1.19.5".to_string(),
+    };
+    app.agent.session_id = Some("ses_demo_agent".to_string());
+    app.agent.gauge = ContextGauge {
+        used_tokens: 68_400,
+        window_tokens: 262_144,
+    };
+    app.seed_turn(
+        "Check proxy tests and tighten timeout handling.",
+        "Updated `src/proxy.rs` upstream connect timeout and verified all proxy tests pass.",
+        "",
+    );
+    app.agent.subagents.push(SubagentItem {
+        id: "sub_demo".to_string(),
+        agent: "explore".to_string(),
+        description: "Audit timeout constants in src/".to_string(),
+        status: ToolCallStatus::Running,
+    });
+    app.agent.tools.push(ToolCallItem {
+        id: "call_demo_1".to_string(),
+        message_id: "msg_demo".to_string(),
+        tool: "edit".to_string(),
+        title: Some("src/proxy.rs".to_string()),
+        status: ToolCallStatus::Completed,
+        input_summary: "src/proxy.rs".to_string(),
+        input_detail: "{}".to_string(),
+        output: Some("Applied clean timeout constant.".to_string()),
+        diff: Some(
+            "@@ -16 +16 @@\n-const TIMEOUT: u64 = 10;\n+const TIMEOUT: u64 = 20;".to_string(),
+        ),
+        error: None,
+        started_ms: Some(10),
+        ended_ms: Some(42),
+    });
+    app.agent.tools.push(ToolCallItem {
+        id: "call_demo_2".to_string(),
+        message_id: "msg_demo".to_string(),
+        tool: "bash".to_string(),
+        title: Some("cargo test proxy".to_string()),
+        status: ToolCallStatus::Running,
+        input_summary: "cargo test proxy".to_string(),
+        input_detail: "{}".to_string(),
+        output: None,
+        diff: None,
+        error: None,
+        started_ms: Some(50),
+        ended_ms: None,
+    });
+    app.agent.diffs.push(FileDiff {
+        file: "src/proxy.rs".to_string(),
+        patch: "@@ -16 +16 @@\n-const TIMEOUT: u64 = 10;\n+const TIMEOUT: u64 = 20;".to_string(),
+        additions: 1,
+        deletions: 1,
+        status: Some("modified".to_string()),
+    });
     Ok(app)
 }
 
@@ -648,6 +718,10 @@ mod tests {
         commands.cursor = 1;
         commands.sug_i = 15;
         out.push(("13-commands", COLS, ROWS, commands));
+
+        // 14: Agent mode scene
+        let agent = scene_agent().expect("agent scene");
+        out.push(("14-agent", COLS, ROWS, agent));
 
         out
     }

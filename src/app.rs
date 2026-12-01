@@ -21,6 +21,7 @@ use crate::theme::ThemeId;
 
 mod agent;
 mod commands;
+mod handoff;
 mod input;
 mod palette;
 mod stream;
@@ -141,24 +142,115 @@ pub fn open_url(url: &str) {
 }
 
 #[cfg(windows)]
-fn open_windows_url(url: &str) {
+mod win32 {
     use std::ffi::c_void;
-    #[link(name = "shell32")]
+    use std::sync::OnceLock;
+
+    pub type Bool = i32;
+    pub type Uint = u32;
+    pub const GMEM_MOVEABLE: Uint = 0x0002;
+    pub const CF_UNICODETEXT: Uint = 13;
+
+    #[link(name = "kernel32")]
     extern "system" {
-        fn ShellExecuteW(
-            hwnd: *mut c_void,
-            operation: *const u16,
-            file: *const u16,
-            parameters: *const u16,
-            directory: *const u16,
-            show_cmd: i32,
-        ) -> isize;
+        fn LoadLibraryW(lib_name: *const u16) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, proc_name: *const u8) -> *const c_void;
+        pub fn GlobalAlloc(flags: Uint, bytes: usize) -> *mut c_void;
+        pub fn GlobalLock(mem: *mut c_void) -> *mut c_void;
+        pub fn GlobalUnlock(mem: *mut c_void) -> Bool;
+        pub fn GlobalFree(mem: *mut c_void) -> *mut c_void;
+        pub fn GlobalSize(mem: *mut c_void) -> usize;
     }
+
+    pub type ShellExecuteWFn = unsafe extern "system" fn(
+        *mut c_void,
+        *const u16,
+        *const u16,
+        *const u16,
+        *const u16,
+        i32,
+    ) -> isize;
+
+    #[derive(Clone, Copy)]
+    pub struct User32Clipboard {
+        pub open: unsafe extern "system" fn(*mut c_void) -> Bool,
+        pub close: unsafe extern "system" fn() -> Bool,
+        pub empty: unsafe extern "system" fn() -> Bool,
+        pub set_data: unsafe extern "system" fn(Uint, *mut c_void) -> *mut c_void,
+        pub get_data: unsafe extern "system" fn(Uint) -> *mut c_void,
+    }
+
+    fn load_dll(name: &str) -> *mut c_void {
+        let mut wide: Vec<u16> = name.encode_utf16().collect();
+        wide.push(0);
+        unsafe { LoadLibraryW(wide.as_ptr()) }
+    }
+
+    unsafe fn proc_addr(module: *mut c_void, name: &[u8]) -> Option<*const c_void> {
+        let ptr = GetProcAddress(module, name.as_ptr());
+        if ptr.is_null() {
+            None
+        } else {
+            Some(ptr)
+        }
+    }
+
+    pub fn shell_execute_w() -> Option<ShellExecuteWFn> {
+        static FN: OnceLock<Option<ShellExecuteWFn>> = OnceLock::new();
+        *FN.get_or_init(|| {
+            let module = load_dll("shell32.dll");
+            if module.is_null() {
+                return None;
+            }
+            unsafe {
+                proc_addr(module, b"ShellExecuteW\0")
+                    .map(|p| std::mem::transmute::<*const c_void, ShellExecuteWFn>(p))
+            }
+        })
+    }
+
+    pub fn user32_clipboard() -> Option<User32Clipboard> {
+        static FN: OnceLock<Option<User32Clipboard>> = OnceLock::new();
+        *FN.get_or_init(|| {
+            let module = load_dll("user32.dll");
+            if module.is_null() {
+                return None;
+            }
+            unsafe {
+                Some(User32Clipboard {
+                    open: std::mem::transmute::<*const c_void, unsafe extern "system" fn(*mut c_void) -> Bool>(
+                        proc_addr(module, b"OpenClipboard\0")?,
+                    ),
+                    close: std::mem::transmute::<*const c_void, unsafe extern "system" fn() -> Bool>(
+                        proc_addr(module, b"CloseClipboard\0")?,
+                    ),
+                    empty: std::mem::transmute::<*const c_void, unsafe extern "system" fn() -> Bool>(
+                        proc_addr(module, b"EmptyClipboard\0")?,
+                    ),
+                    set_data: std::mem::transmute::<
+                        *const c_void,
+                        unsafe extern "system" fn(Uint, *mut c_void) -> *mut c_void,
+                    >(proc_addr(module, b"SetClipboardData\0")?),
+                    get_data: std::mem::transmute::<
+                        *const c_void,
+                        unsafe extern "system" fn(Uint) -> *mut c_void,
+                    >(proc_addr(module, b"GetClipboardData\0")?),
+                })
+            }
+        })
+    }
+}
+
+#[cfg(windows)]
+fn open_windows_url(url: &str) {
+    let Some(shell_execute) = win32::shell_execute_w() else {
+        return;
+    };
     let op: Vec<u16> = "open\0".encode_utf16().collect();
     let mut target: Vec<u16> = url.encode_utf16().collect();
     target.push(0);
     unsafe {
-        ShellExecuteW(
+        shell_execute(
             std::ptr::null_mut(),
             op.as_ptr(),
             target.as_ptr(),
@@ -235,34 +327,16 @@ fn write_command_clipboard(cmd: &str, args: &[&str], text: &str) -> bool {
 
 #[cfg(windows)]
 fn copy_windows_clipboard(text: &str) -> bool {
-    use std::ffi::c_void;
-    type Bool = i32;
-    type Uint = u32;
-    const GMEM_MOVEABLE: Uint = 0x0002;
-    const CF_UNICODETEXT: Uint = 13;
-
-    #[link(name = "user32")]
-    extern "system" {
-        fn OpenClipboard(owner: *mut c_void) -> Bool;
-        fn CloseClipboard() -> Bool;
-        fn EmptyClipboard() -> Bool;
-        fn SetClipboardData(format: Uint, mem: *mut c_void) -> *mut c_void;
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GlobalAlloc(flags: Uint, bytes: usize) -> *mut c_void;
-        fn GlobalLock(mem: *mut c_void) -> *mut c_void;
-        fn GlobalUnlock(mem: *mut c_void) -> Bool;
-        fn GlobalFree(mem: *mut c_void) -> *mut c_void;
-    }
-
+    let Some(u32_clip) = win32::user32_clipboard() else {
+        return false;
+    };
     let mut wide: Vec<u16> = text.encode_utf16().collect();
     wide.push(0);
     let bytes = wide.len() * 2;
     unsafe {
         let mut opened = false;
         for _ in 0..8 {
-            if OpenClipboard(std::ptr::null_mut()) != 0 {
+            if (u32_clip.open)(std::ptr::null_mut()) != 0 {
                 opened = true;
                 break;
             }
@@ -271,24 +345,24 @@ fn copy_windows_clipboard(text: &str) -> bool {
         if !opened {
             return false;
         }
-        EmptyClipboard();
-        let mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        (u32_clip.empty)();
+        let mem = win32::GlobalAlloc(win32::GMEM_MOVEABLE, bytes);
         if mem.is_null() {
-            CloseClipboard();
+            (u32_clip.close)();
             return false;
         }
-        let ptr = GlobalLock(mem);
+        let ptr = win32::GlobalLock(mem);
         if ptr.is_null() {
-            GlobalFree(mem);
-            CloseClipboard();
+            win32::GlobalFree(mem);
+            (u32_clip.close)();
             return false;
         }
         std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr as *mut u16, wide.len());
-        GlobalUnlock(mem);
-        let ok = !SetClipboardData(CF_UNICODETEXT, mem).is_null();
-        CloseClipboard();
+        win32::GlobalUnlock(mem);
+        let ok = !(u32_clip.set_data)(win32::CF_UNICODETEXT, mem).is_null();
+        (u32_clip.close)();
         if !ok {
-            GlobalFree(mem);
+            win32::GlobalFree(mem);
         }
         ok
     }
@@ -321,46 +395,29 @@ pub fn paste_from_clipboard() -> Option<String> {
 
 #[cfg(windows)]
 fn read_windows_clipboard() -> Option<String> {
-    use std::ffi::c_void;
-    type Bool = i32;
-    type Uint = u32;
-    const CF_UNICODETEXT: Uint = 13;
-
-    #[link(name = "user32")]
-    extern "system" {
-        fn OpenClipboard(owner: *mut c_void) -> Bool;
-        fn CloseClipboard() -> Bool;
-        fn GetClipboardData(format: Uint) -> *mut c_void;
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GlobalLock(mem: *mut c_void) -> *mut c_void;
-        fn GlobalUnlock(mem: *mut c_void) -> Bool;
-        fn GlobalSize(mem: *mut c_void) -> usize;
-    }
-
+    let u32_clip = win32::user32_clipboard()?;
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
+        if (u32_clip.open)(std::ptr::null_mut()) == 0 {
             return None;
         }
-        let handle = GetClipboardData(CF_UNICODETEXT);
+        let handle = (u32_clip.get_data)(win32::CF_UNICODETEXT);
         if handle.is_null() {
-            CloseClipboard();
+            (u32_clip.close)();
             return None;
         }
-        let ptr = GlobalLock(handle) as *const u16;
+        let ptr = win32::GlobalLock(handle) as *const u16;
         if ptr.is_null() {
-            CloseClipboard();
+            (u32_clip.close)();
             return None;
         }
-        let units = std::slice::from_raw_parts(ptr, GlobalSize(handle) / 2);
+        let units = std::slice::from_raw_parts(ptr, win32::GlobalSize(handle) / 2);
         let len = units
             .iter()
             .position(|unit| *unit == 0)
             .unwrap_or(units.len());
         let text = String::from_utf16_lossy(&units[..len]);
-        GlobalUnlock(handle);
-        CloseClipboard();
+        win32::GlobalUnlock(handle);
+        (u32_clip.close)();
         Some(text.replace('\r', ""))
     }
 }

@@ -215,7 +215,7 @@ pub async fn spawn_fixture_opencode() -> (String, Arc<Mutex<Vec<(String, String,
     (format!("http://127.0.0.1:{port}"), calls)
 }
 
-async fn write_json<W: AsyncWriteExt + Unpin>(w: &mut W, status: u16, body: &[u8]) {
+pub async fn write_json<W: AsyncWriteExt + Unpin>(w: &mut W, status: u16, body: &[u8]) {
     let head = format!(
         "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()

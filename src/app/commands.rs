@@ -119,11 +119,7 @@ impl App {
                     _ => self.push(Message::error("Usage: /harness [status|logs|restart]")),
                 }
             }
-            "/handoff" => {
-                self.push(Message::note(
-                    "Use /new for now; /handoff activates once Wave 3A lands.",
-                ));
-            }
+            "/handoff" => self.run_handoff(arg),
             "/clear" | "/new" | "/nouveau" => {
                 if self.agent.mode.is_agent() {
                     self.new_agent_session();
@@ -197,6 +193,31 @@ impl App {
                 }
             }
             "/export" => {
+                if self.agent.mode.is_agent() && arg.is_empty() {
+                    let sid = self.agent.session_id.as_deref().unwrap_or("agent");
+                    let title = self
+                        .agent
+                        .sessions
+                        .iter()
+                        .find(|s| s.id == sid)
+                        .map(|s| s.title.as_str())
+                        .filter(|t| !t.trim().is_empty())
+                        .unwrap_or("Agent Session");
+                    match history::export_agent_session(
+                        title,
+                        sid,
+                        &self.model,
+                        &self.messages,
+                        &self.agent.tools,
+                        &self.agent.diffs,
+                    ) {
+                        Ok(path) => {
+                            self.push(Message::note(format!("Exported: {}.", path.display())))
+                        }
+                        Err(err) => self.push(Message::error(err)),
+                    }
+                    return;
+                }
                 let picked = if arg.is_empty() {
                     self.conv.clone()
                 } else {
