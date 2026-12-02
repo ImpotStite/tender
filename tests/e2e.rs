@@ -560,7 +560,7 @@ fn live_opencode_smoke() {
     let _ = std::fs::remove_dir_all(&ws_dir);
 }
 
-#[ignore = "requires live opencode binary + configured FortyTwo API key"]
+#[ignore = "requires live opencode binary + configured Fortytwo API key"]
 #[test]
 fn live_interactive_user_journey() {
     use std::path::PathBuf;

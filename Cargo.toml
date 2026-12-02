@@ -2,7 +2,7 @@
 name = "tender"
 version = "1.0.0"
 edition = "2021"
-description = "Tender, an unofficial terminal client for the FortyTwo Network API"
+description = "Tender, an unofficial terminal client for the Fortytwo Network API"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/ImpotStite/tender"

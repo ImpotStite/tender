@@ -257,7 +257,7 @@ pub fn build_opencode_config(input: &OpenCodeConfigInput) -> Value {
         "provider": {
             "fortytwo": {
                 "npm": "@ai-sdk/openai-compatible",
-                "name": "FortyTwo (via Tender Proxy)",
+                "name": "Fortytwo (via Tender Proxy)",
                 "options": {
                     "baseURL": input.proxy_base_url,
                     "apiKey": input.local_token,

@@ -2318,7 +2318,7 @@ pub(super) fn draw_setup(frame: &mut Frame, area: Rect, app: &App) {
             app.setup_key_cursor,
             app.setup_field == 0,
             key_error,
-            "Paste your FortyTwo API key…",
+            "Paste your Fortytwo API key…",
             field_width,
             theme,
         ),

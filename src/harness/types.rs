@@ -1476,7 +1476,7 @@ mod tests {
         let assistant = text_msgs[1].clone().into_domain();
         assert_eq!(assistant.role, AgentRole::Assistant);
         assert!(assistant.reasoning.contains("Let me think briefly."));
-        assert!(assistant.text.contains("Hello from FortyTwo mock!"));
+        assert!(assistant.text.contains("Hello from Fortytwo mock!"));
         assert_eq!(assistant.tokens_cached, 64);
 
         let tool_msgs: Vec<WireMessageEnvelope> =

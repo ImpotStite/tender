@@ -26,7 +26,7 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
-/// Spawns the local loopback normalizing HTTP proxy between OpenCode and FortyTwo.
+/// Spawns the local loopback normalizing HTTP proxy between OpenCode and Fortytwo.
 pub async fn spawn(
     config: ProxyConfig,
     usage_tx: UnboundedSender<ProxyUsageEvent>,

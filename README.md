@@ -5,9 +5,9 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-2021%2B-orange.svg)](https://www.rust-lang.org/)
 
-An unofficial terminal client, TUI and CLI, for the FortyTwo Network API (OpenAI-compatible).
+An unofficial terminal client, TUI and CLI, for the Fortytwo Network API (OpenAI-compatible).
 
-Tender is not affiliated with FortyTwo Network.
+Tender is not affiliated with Fortytwo Network.
 
 ![Welcome screen](docs/screenshots/welcome.png)
 
@@ -20,7 +20,7 @@ Tender is not affiliated with FortyTwo Network.
 - **TUI** built with [Ratatui](https://github.com/ratatui/ratatui) and [Crossterm](https://github.com/crossterm-rs/crossterm). Engine is the default theme. Also available: Monad, Tokyo Night, Catppuccin Mocha, Nord, and Gruvbox Dark. Inline Markdown for headings, lists, tables, collapsible code blocks (with 5-line syntax preview), and math.
 - **Live SSE streaming** with token rate, time to first token, and usage stats for input, output, and cached tokens.
 - **Agent Mode by default (via OpenCode)**: starts in Agent `Build` mode when `opencode` is available (falling back cleanly to standalone **Chat** otherwise), and lets you switch anytime between **Agent** (`Build` / `Plan`) and **Chat** (`/agent off` or `/chat`) with automatic context carry-over, live tool cards, collapsible file diffs, subagent indicators, context occupancy gauge, interactive permission/question modals, `/handoff`, and Markdown export (`<details>`).
-- **API key isolation for Agent Mode**: OpenCode never sees your real `FORTYTWO_API_KEY`. It receives an ephemeral per-launch local token pointing to Tender's loopback proxy (`127.0.0.1`), which normalizes reasoning parameters, injects your real API key upstream, and computes billed FortyTwo costs.
+- **API key isolation for Agent Mode**: OpenCode never sees your real `FORTYTWO_API_KEY`. It receives an ephemeral per-launch local token pointing to Tender's loopback proxy (`127.0.0.1`), which normalizes reasoning parameters, injects your real API key upstream, and computes billed Fortytwo costs.
 - **Reasoning model support**: show or hide `<think>` blocks and reasoning fields with `/reasoning`. Reasoning is saved with each conversation.
 - **Context and cost estimates**: tracks each model's published context window and up to 235,929 output tokens (`1,048,576` context for `deepseek/deepseek-v4.1-flash-1017` at `$0.30 / $0.014 / $1.20` per 1M input/cached/output; `262,144` for `qwen/qwen3.8-27b` at the active temporary 80% promo `$0.085 / $0.017 / $0.51` vs `$0.425 / $0.085 / $2.55` catalog, `nvidia/nemotron-3.5-super-vl` at `$0.15 / $0.015 / $0.45`, and any `:free` variant automatically at `$0` inheriting its base model's context window).
 - **Workspace `@file` mentions**: type `@` in the TUI input to autocomplete and attach files from the current workspace directly into your prompt (configurable via `/workspace`).
@@ -34,7 +34,7 @@ Tender is not affiliated with FortyTwo Network.
 ### Requirements
 
 - [Rust and Cargo](https://rustup.rs/) (Rust 2021 edition or later).
-- A FortyTwo Network API key.
+- A Fortytwo Network API key.
 - A modern terminal with ANSI and UTF-8 support, such as Windows Terminal, WezTerm, Alacritty, Kitty, or iTerm2.
 - *(Optional, Agent Mode only)* [OpenCode](https://opencode.ai/) CLI on `PATH` (or configured via `opencode_path` in `config.json`). Direct Chat mode, `--cli`, and `--once` work standalone without OpenCode.
 

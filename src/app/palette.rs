@@ -115,7 +115,7 @@ impl App {
         });
         items.push(PaletteItem {
             label: "Direct Chat mode (/chat)".to_string(),
-            description: "Return to fast standalone FortyTwo chat".to_string(),
+            description: "Return to fast standalone Fortytwo chat".to_string(),
             action: PaletteAction::EnterChatMode,
         });
         items.push(PaletteItem {

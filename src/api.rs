@@ -8,11 +8,11 @@ use crate::harness::types::ModelOverride;
 
 pub const DEFAULT_ENDPOINT: &str = "https://api.fortytwo.network/v1";
 
-/// Published context window shared by Qwen and Nemotron in the FortyTwo catalog.
+/// Published context window shared by Qwen and Nemotron in the Fortytwo catalog.
 pub const CONTEXT_TOKENS: u32 = 262_144;
-/// Published context window for DeepSeek V4.1 Flash in the FortyTwo catalog.
+/// Published context window for DeepSeek V4.1 Flash in the Fortytwo catalog.
 pub const DEEPSEEK_CONTEXT_TOKENS: u32 = 1_048_576;
-/// Published maximum output size shared by the current FortyTwo catalog.
+/// Published maximum output size shared by the current Fortytwo catalog.
 pub const MAX_OUTPUT_TOKENS: u32 = 235_929;
 
 /// Dollars per million tokens: input, cached input, and output.
@@ -32,7 +32,7 @@ pub const DEEPSEEK_RATES: ModelRates = ModelRates {
     promotional: false,
 };
 
-/// List prices from the FortyTwo docs. Promotions are not shown there.
+/// List prices from the Fortytwo docs. Promotions are not shown there.
 pub const QWEN_CATALOG: ModelRates = ModelRates {
     input: 0.425,
     cached: 0.085,
@@ -87,7 +87,7 @@ fn strip_free_suffix(model: &str) -> &str {
     }
 }
 
-/// Billed FortyTwo rates for `model`. IDs ending in `:free` are $0.
+/// Billed Fortytwo rates for `model`. IDs ending in `:free` are $0.
 /// Unknown paid IDs fall back to the current Qwen rates.
 pub fn rates_for(model: &str) -> ModelRates {
     if is_free_model(model) {
@@ -617,7 +617,7 @@ pub fn parse_sse_data(line: &str) -> Option<&str> {
     }
 }
 
-/// Parses OpenAI/FortyTwo `usage` objects, supporting nested `prompt_tokens_details.cached_tokens`
+/// Parses OpenAI/Fortytwo `usage` objects, supporting nested `prompt_tokens_details.cached_tokens`
 /// and top-level `cached_tokens` as a fallback.
 pub fn parse_usage_value(usage: &Value) -> Option<UsageStats> {
     let prompt = usage.get("prompt_tokens").and_then(Value::as_u64)?;
@@ -649,7 +649,7 @@ pub fn parse_reasoning_delta(delta: &Value) -> Option<&str> {
         })
 }
 
-/// Normalizes an OpenAI-compatible chat request for FortyTwo without touching `messages`.
+/// Normalizes an OpenAI-compatible chat request for Fortytwo without touching `messages`.
 #[allow(dead_code)]
 pub fn normalize_chat_request_body(body: &mut Value) {
     let Some(obj) = body.as_object_mut() else {
@@ -808,7 +808,7 @@ fn http_error(status: reqwest::StatusCode, body: &str) -> String {
         402 => "Insufficient credits.".into(),
         404 => "Model or endpoint not found.".into(),
         429 => "Too many requests. Try again shortly.".into(),
-        500..=599 => "FortyTwo Network service error.".into(),
+        500..=599 => "Fortytwo Network service error.".into(),
         _ => format!("HTTP error {}.", status.as_u16()),
     }
 }

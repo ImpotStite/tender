@@ -1003,7 +1003,7 @@ mod tests {
                         session_id, delta, ..
                     } if session_id == "ses_dce02a1daffexRkO5Pe6P3wsTG" => {
                         text_accum.push_str(&delta);
-                        if text_accum.contains("Hello from FortyTwo mock!") {
+                        if text_accum.contains("Hello from Fortytwo mock!") {
                             saw_text = true;
                         }
                     }
@@ -1031,7 +1031,7 @@ mod tests {
         assert!(saw_reasoning);
         assert!(saw_text);
         assert_eq!(
-            text_accum.matches("Hello from FortyTwo mock!").count(),
+            text_accum.matches("Hello from Fortytwo mock!").count(),
             1,
             "should not double-emit delta + snapshot: {text_accum}"
         );

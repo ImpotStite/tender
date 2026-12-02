@@ -23,7 +23,7 @@ Rien du harness n'existe encore. Un lot Vague 1 qui suppose `src/proxy.rs` ou `s
 | SSE usage | `usage.prompt_tokens`, `usage.completion_tokens`, `usage.prompt_tokens_details.cached_tokens` (pas `usage.cached_tokens` au premier niveau). |
 | SSE reasoning | `delta.reasoning` **ou** `delta.reasoning_content` (déjà dans `parse_chat_value`). |
 | Replay multi-tour | `App::transcript()` ([`src/app/stream.rs`](src/app/stream.rs)) renvoie `role` + `content` seulement. Le reasoning n'est **pas** renvoyé à l'API en mode chat. |
-| Trim contexte chat | `api::trim_chat_messages` enlève les plus anciens messages après le system. C'est le mode chat Tender. La règle proxy « ne pas muter le préfixe » s'applique aux requêtes **OpenCode → FortyTwo**, pas à ce trim. |
+| Trim contexte chat | `api::trim_chat_messages` enlève les plus anciens messages après le system. C'est le mode chat Tender. La règle proxy « ne pas muter le préfixe » s'applique aux requêtes **OpenCode → Fortytwo**, pas à ce trim. |
 | `@file` / gitignore | `git ls-files --cached --others --exclude-standard -z` déjà utilisé. Le fallback `visit()` ignore seulement `SKIP_DIRS` (`.git`, `target`, `node_modules`, …), pas un vrai `.gitignore`. |
 | `config.json` | `history::save_settings` **fusionne** les clés. `Prefs::from_settings` ignore les inconnues. Ajouter `opencode_path` etc. est rétro-compatible tant que `settings_patch()` ne les écrase pas. Schéma actuel : `config.example.json` + `api_key` / `endpoint` / `setup_complete` / `system_prompt` / `draft` côté runtime. |
 | Overlays | Pile dans [`src/ui.rs`](src/ui.rs) `draw` : help, palette, session picker, stats, choice menu, setup. `modal_open()` ne connaît pas encore de modale permission/question. |
@@ -41,7 +41,7 @@ Rien du harness n'existe encore. Un lot Vague 1 qui suppose `src/proxy.rs` ou `s
    - Cible : tools, permissions, questions, sous-agents, `/undo` harness (revert Git OpenCode, distinct du `/undo` chat actuel), `/fork` harness, changement modèle/effort par tour, liste de sessions.
    - Réutilise `reqwest` + `tokio` + `serde_json` déjà là. Les routes exactes ne sont **pas** gelées ici, elles sortent du spike Vague 0.
 3. **Mini proxy HTTP local (`127.0.0.1:<port>`)** entre OpenCode et `https://api.fortytwo.network/v1` :
-   - Normalise pour FortyTwo (déjà vrai côté chat : `reasoning_effort` top-level).
+   - Normalise pour Fortytwo (déjà vrai côté chat : `reasoning_effort` top-level).
    - Injecte `Authorization: Bearer` avec la clé Tender (`FORTYTWO_API_KEY` ou `config.json`). Jamais dans `opencode.json`.
    - Relaye `usage` vers les compteurs existants `session_in` / `session_out` / `session_cached` / `session_cost` (`/cost`, F2).
 4. **Trait `HarnessClient` + `AgentEvent`** : le TUI ne parle pas OpenCode. Un adaptateur ACP (Goose) est **Vague 4**, après un MVP Agent réellement utilisé, pas Vague 3.
@@ -51,7 +51,7 @@ Rien du harness n'existe encore. Un lot Vague 1 qui suppose `src/proxy.rs` ou `s
 │                         Tender (binaire Rust)                        │
 │                                                                      │
 │  ┌─────────────────────┐      ┌───────────────────────────────────┐  │
-│  │   TUI Ratatui       │◄────►│  Backend Chat direct (src/api.rs) │──┼──► FortyTwo API
+│  │   TUI Ratatui       │◄────►│  Backend Chat direct (src/api.rs) │──┼──► Fortytwo API
 │  │  (app / ui / input) │      └───────────────────────────────────┘  │
 │  │                     │                                             │
 │  │                     │      ┌───────────────────────────────────┐  │
@@ -119,7 +119,7 @@ Vague 4 (plus tard, pas avant usage réel du MVP)
 - **`AgentEvent` (1C ↔ 1E ↔ 2A)** : `TextDelta` / `ReasoningDelta` = fragments à concaténer. `ToolUpdated(ToolCallItem)` = snapshot complet remplacé par `id`, jamais concaténé.
 - **`config.json` (1B ↔ 1D ↔ 2A)** : clés **optionnelles** ajoutées par merge : `opencode_path` (string), `permission_policy` (`"strict" | "ask" | "auto"`), `mcp` (objet), `model_overrides` (objet `model_id -> { context, input, cached, output }`). `settings_patch()` dans `app.rs` ne doit pas les supprimer. `Prefs` continue d'ignorer les inconnues.
 - **Prompt cache proxy (1A)** : ne pas tronquer ni réécrire les anciens messages du préfixe OpenCode. Ne pas confondre avec `trim_chat_messages` du mode chat.
-- **Helper FortyTwo unique** : 1A **réutilise** les fonctions extraitees en Vague 0 depuis `src/api.rs` (usage, reasoning delta, `reasoning_effort`). Interdit de recopier `parse_chat_value`.
+- **Helper Fortytwo unique** : 1A **réutilise** les fonctions extraitees en Vague 0 depuis `src/api.rs` (usage, reasoning delta, `reasoning_effort`). Interdit de recopier `parse_chat_value`.
 - **Validation** : chaque lot passe `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --locked` **seul** avant de demander le merge.
 - **Pas de binaire OpenCode en CI** : mocks HTTP/SSE uniquement.
 
@@ -169,7 +169,7 @@ POST /permission/{id}/reply
   - `src/main.rs` : `mod proxy;` `mod harness;`
   - `src/harness/mod.rs` : `types`, `config`, `process`, `opencode` (pas `acp`).
   - `src/ui.rs` : `mod agent; mod agent_overlays;` collés à `mod markdown; mod overlays;`. Rien d'autre dans `ui.rs`.
-- [ ] **Helpers FortyTwo extraits dans `src/api.rs`** (pub(crate) ou `pub`, testés avec les tests SSE déjà présents) :
+- [ ] **Helpers Fortytwo extraits dans `src/api.rs`** (pub(crate) ou `pub`, testés avec les tests SSE déjà présents) :
   - Parser usage : `prompt_tokens` + `completion_tokens` + `prompt_tokens_details.cached_tokens`, et fallback si un jour `cached_tokens` est au premier niveau.
   - Parser reasoning delta : `reasoning` ou `reasoning_content`.
   - Normaliseur de body POST : objet `reasoning: { effort }` → `reasoning_effort` top-level, drop des `null` connus dangereux. Le chat actuel n'en a pas besoin (il émet déjà le bon champ), le proxy si.
@@ -178,7 +178,7 @@ POST /permission/{id}/reply
 - [ ] **`FoldKey`** : garder `Code(usize, usize)`, ajouter `Reasoning(usize)`, `Tool(usize, usize)`, `Diff(usize, usize)`. Mettre à jour le `match` dans `src/app/input.rs` avec des branches no-op pour les nouveaux variants (sinon `non_exhaustive` / non-compilable). Ne pas implémenter le clic tool ici.
 - [ ] Signatures publiques de rendu dans `src/ui/agent.rs` / `src/ui/agent_overlays.rs` (fonctions pures, `&Theme`, types harness). Corps = widget vide ou `Paragraph` placeholder, **testé** au `TestBackend` pour ne pas paniquer.
 
-**Critère de fin Vague 0** : `cargo test --locked` vert, fixtures versionnées, `tests/fixtures/README.md` liste les routes **observées**, helpers FortyTwo testés, prêt pour fan-out Vague 1.
+**Critère de fin Vague 0** : `cargo test --locked` vert, fixtures versionnées, `tests/fixtures/README.md` liste les routes **observées**, helpers Fortytwo testés, prêt pour fan-out Vague 1.
 
 ---
 
@@ -192,9 +192,9 @@ Tous lisent `src/harness/types.rs` et les helpers `api` en **lecture seule**.
 - [ ] `tokio::net::TcpListener` sur `127.0.0.1:0`.
 - [ ] Auth locale Bearer, sinon `401`.
 - [ ] Relai `GET /v1/models` et `POST /v1/chat/completions` (SSE chunk par chunk + JSON).
-- [ ] Appeler le normaliseur Vague 0, injecter la vraie clé FortyTwo, **ne pas** muter le préfixe de messages.
+- [ ] Appeler le normaliseur Vague 0, injecter la vraie clé Fortytwo, **ne pas** muter le préfixe de messages.
 - [ ] Pass-through SSE : réutiliser le parser usage/reasoning Vague 0, émettre `ProxyUsageEvent`. Dupliquer `reasoning` ↔ `reasoning_content` seulement si les fixtures 0A le montrent nécessaire pour OpenCode.
-- [ ] Tests : réécriture JSON/SSE + faux serveur FortyTwo (streaming, usage, 401, la clé FortyTwo n'apparaît pas dans les logs / la config).
+- [ ] Tests : réécriture JSON/SSE + faux serveur Fortytwo (streaming, usage, 401, la clé Fortytwo n'apparaît pas dans les logs / la config).
 
 ### Lot 1B - Process manager & config isolée OpenCode
 **Fichiers exclusifs** : `src/harness/process.rs`, `src/harness/config.rs`
@@ -221,7 +221,7 @@ Tous lisent `src/harness/types.rs` et les helpers `api` en **lecture seule**.
 
 - [ ] **`files.rs`** : le fallback `visit()` doit respecter `.gitignore` (crate `ignore` déjà au lockfile). Garder jail `canonicalize` + `starts_with`, `MAX_FILES` / `MAX_BYTES`, tests `tender-jail-*` existants.
 - [ ] **`api.rs`** : `model_overrides` depuis `config.json` (merge par-dessus les constantes `DEEPSEEK_RATES` / `QWEN_RATES` / `NEMOTRON_RATES`). Inconnu payant reste le fallback Qwen actuel.
-- [ ] Ne pas réécrire le parseur SSE. S'il manque un cas FortyTwo, contract PR sur les helpers 0B.
+- [ ] Ne pas réécrire le parseur SSE. S'il manque un cas Fortytwo, contract PR sur les helpers 0B.
 
 ### Lot 1E - Widgets Agent purs
 **Fichiers exclusifs** : `src/ui/agent.rs`, `src/ui/agent_overlays.rs` (corps ; signatures déjà en 0B)
@@ -241,7 +241,7 @@ Tous lisent `src/harness/types.rs` et les helpers `api` en **lecture seule**.
 
 Personne d'autre ne possède `tests/` avant 3E. 1F **crée** ce dossier.
 
-- [ ] 1B config → 1A proxy → faux FortyTwo (auth locale, usage, pas de fuite de clé).
+- [ ] 1B config → 1A proxy → faux Fortytwo (auth locale, usage, pas de fuite de clé).
 - [ ] 1C événements fixture → 1E `TestBackend`.
 - [ ] `ProxyUsageEvent` → `rates_for` (éventuellement overridé par 1D).
 - [ ] Si une couture casse : contract PR ou correctif **dans le lot propriétaire**, pas un fork des types dans `tests/`.
@@ -285,7 +285,7 @@ Couplage réel aujourd'hui : `fold_hits` / `fold_keys` / `cache_folds` / `cache_
 - [ ] Overlays permission / question **au-dessus** de la pile actuelle (setup reste last among existing, les nouvelles modales doivent gagner). Footer `HELP_KEYS` (aujourd'hui 18 entrées).
 - [ ] Session picker : badges `[chat]` / `[agent]`.
 
-**Critère MVP** : test manuel TUI réel, FortyTwo + OpenCode : `/agent` → edit fichier → approbation → commande → `/undo` harness → `/fork` harness → `/chat` → `/quit` sans `opencode.exe` zombie (Job Object / kill group).
+**Critère MVP** : test manuel TUI réel, Fortytwo + OpenCode : `/agent` → edit fichier → approbation → commande → `/undo` harness → `/fork` harness → `/chat` → `/quit` sans `opencode.exe` zombie (Job Object / kill group).
 
 ---
 

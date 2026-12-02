@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Guidelines for working effectively on **Tender** (`fortytwo-chat`), an unofficial Rust TUI & CLI client for the FortyTwo Network API.
+Guidelines for working effectively on **Tender** (`fortytwo-chat`), an unofficial Rust TUI & CLI client for the Fortytwo Network API.
 
 ## Structured Playbooks & Rules (`.agents/`)
 
