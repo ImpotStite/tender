@@ -88,9 +88,13 @@ pub fn preview(scene: &str) -> i32 {
     let _ = execute!(stdout(), SetTitle("Tender"));
     let mut terminal = ratatui::init();
     let _restore = PreviewRestore;
+    let color_mode = crate::theme::detect_color_mode();
     let deadline = Instant::now() + Duration::from_millis(ms);
     loop {
-        if terminal.draw(|frame| ui::draw(frame, &mut app)).is_err() {
+        if terminal
+            .draw(|frame| ui::draw_with_color_mode(frame, &mut app, color_mode))
+            .is_err()
+        {
             return 1;
         }
         if Instant::now() >= deadline {

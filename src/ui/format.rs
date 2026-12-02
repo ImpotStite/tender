@@ -85,6 +85,21 @@ pub(super) fn dim_backdrop(frame: &mut Frame, area: Rect, toward: Color) {
     }
 }
 
+/// Quantizes every rendered cell in `area` to the requested terminal color mode.
+pub(super) fn quantize_buffer(frame: &mut Frame, area: Rect, mode: crate::theme::ColorMode) {
+    if mode == crate::theme::ColorMode::TrueColor {
+        return;
+    }
+    let buffer = frame.buffer_mut();
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let cell = &mut buffer[(x, y)];
+            cell.fg = crate::theme::quantize_color(cell.fg, mode);
+            cell.bg = crate::theme::quantize_color(cell.bg, mode);
+        }
+    }
+}
+
 /// True when the user requests reduced motion via `TENDER_REDUCED_MOTION` or `REDUCED_MOTION`.
 pub(super) fn reduced_motion() -> bool {
     for key in ["TENDER_REDUCED_MOTION", "REDUCED_MOTION"] {

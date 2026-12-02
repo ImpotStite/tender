@@ -9,7 +9,7 @@ use ratatui::Frame;
 
 use crate::app::{App, FoldKey, Kind, Message, COMMANDS};
 use crate::text::{self, clip, display_width};
-use crate::theme::{Theme, ThemeId};
+use crate::theme::{ColorMode, Theme, ThemeId};
 
 pub mod agent;
 pub mod agent_overlays;
@@ -17,7 +17,7 @@ mod format;
 mod markdown;
 mod overlays;
 
-use format::{dim_backdrop, format_token_usage, meter_parts, reduced_motion};
+use format::{dim_backdrop, format_token_usage, meter_parts, quantize_buffer, reduced_motion};
 pub(crate) use format::{format_int, plural};
 
 #[cfg(test)]
@@ -263,6 +263,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     cache_url_hits(app);
     paint_selection(frame, app);
     draw_quit_hint(frame, area, app);
+}
+
+pub fn draw_with_color_mode(frame: &mut Frame, app: &mut App, mode: ColorMode) {
+    draw(frame, app);
+    let area = frame.area();
+    quantize_buffer(frame, area, mode);
 }
 
 fn flash_copy_icon(line: &mut Line<'static>) {
@@ -2962,5 +2968,58 @@ Check: $5437 \times 1 + 453 \times (-12) = 5437 - 5436 = 1$ ✓
         assert!(lt_spans
             .iter()
             .any(|s| s.content == "'b" && s.style.fg == Some(paint().yellow)));
+    }
+
+    #[test]
+    fn draw_with_color_mode_quantizes_ansi256_and_preserves_truecolor() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let make_app = |help: bool| {
+            let mut app = App::demo().expect("demo");
+            app.theme_id = ThemeId::Engine;
+            app.help = help;
+            app.messages.push(Message::new(Kind::User, "hi"));
+            app.messages.push(Message::new(
+                Kind::Assistant,
+                "Hi! How can I help you today?",
+            ));
+            app.messages.push(Message::new(
+                Kind::Error,
+                "Unknown command. Use /help for the list.",
+            ));
+            app
+        };
+
+        for (width, height, help) in [(70, 20, true), (24, 8, false), (40, 14, false)] {
+            let mut app = make_app(help);
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+            terminal
+                .draw(|frame| draw_with_color_mode(frame, &mut app, ColorMode::Ansi256))
+                .expect("draw ansi256");
+            for cell in terminal.backend().buffer().content() {
+                for color in [cell.fg, cell.bg] {
+                    assert!(
+                        !matches!(color, Color::Rgb(..)),
+                        "unexpected Color::Rgb in Ansi256 buffer at {width}x{height}: {color:?}"
+                    );
+                    if let Color::Indexed(idx) = color {
+                        assert!(idx >= 16, "unexpected system palette index {idx}");
+                    }
+                }
+            }
+        }
+
+        let mut tc_app = make_app(false);
+        let mut tc_terminal = Terminal::new(TestBackend::new(70, 20)).expect("terminal");
+        tc_terminal
+            .draw(|frame| draw_with_color_mode(frame, &mut tc_app, ColorMode::TrueColor))
+            .expect("draw truecolor");
+        assert!(tc_terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .any(|cell| matches!(cell.bg, Color::Rgb(..)) && matches!(cell.fg, Color::Rgb(..))));
     }
 }

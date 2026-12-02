@@ -6,7 +6,7 @@ use crossterm::event::{
 };
 use crossterm::execute;
 use crossterm::terminal::SetTitle;
-use tender::{app, cli, ui, APP_NAME};
+use tender::{app, cli, theme, ui, APP_NAME};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -25,6 +25,7 @@ fn run() -> io::Result<()> {
     let _restore = Restore;
     let _ = execute!(stdout(), EnableBracketedPaste, EnableMouseCapture);
     let mut app = app::App::new().map_err(io::Error::other)?;
+    let color_mode = theme::detect_color_mode();
     let mut dirty = true;
     let mut last_anim = ui::anim_phase();
     while !app.should_quit {
@@ -43,7 +44,7 @@ fn run() -> io::Result<()> {
             dirty = true;
         }
         if dirty {
-            terminal.draw(|frame| ui::draw(frame, &mut app))?;
+            terminal.draw(|frame| ui::draw_with_color_mode(frame, &mut app, color_mode))?;
             dirty = false;
             if let Some(text) = app.take_pending_clipboard() {
                 if !app::copy_to_clipboard(&text) {
