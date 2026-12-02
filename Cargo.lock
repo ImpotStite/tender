@@ -1309,7 +1309,7 @@ dependencies = [
 
 [[package]]
 name = "tender"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "crossterm",
  "futures-util",
