@@ -17,7 +17,8 @@ use crate::harness::process::{HarnessProcess, SpawnOptions};
 use crate::harness::types::{
     AgentEvent, AgentMessage, AgentMode, AgentRole, AgentSessionSummary, ContextGauge, FileDiff,
     HarnessClient, HarnessStatus, ModelOverride, PermissionDecision, PermissionPolicy,
-    PromptRequest, ProxyConfig, ProxyHandle, ProxyUsageEvent, QuestionPromptState,
+    PermissionRequest, PromptRequest, ProxyConfig, ProxyHandle, ProxyUsageEvent,
+    QuestionPromptState, QuestionRequest,
 };
 use crate::proxy;
 
@@ -25,6 +26,7 @@ use super::*;
 
 const AGENT_LOG_LIMIT: usize = 500;
 const CHAT_HANDOFF_MAX_CHARS: usize = 12_000;
+const AGENT_STILL_STARTING: &str = "Agent is still starting.";
 
 pub(crate) struct AgentStartBundle {
     pub proxy: ProxyHandle,
@@ -110,7 +112,12 @@ async fn start_agent_bundle(
         }
     };
     let version = process.version().to_string();
-    let client = OpenCodeClient::new(process.base_url(), http);
+    let client = OpenCodeClient::with_server_auth(
+        process.base_url(),
+        http,
+        "opencode",
+        &process.server_password,
+    );
     let session = if reuse_session_id.is_some() {
         None
     } else {
@@ -211,6 +218,25 @@ pub(crate) enum AgentOp {
     Reverted {
         gen: u64,
         result: Result<RevertPayload, String>,
+    },
+    RegenReady {
+        gen: u64,
+        prompt: String,
+        remaining: Vec<AgentMessage>,
+        diffs: Vec<FileDiff>,
+    },
+    HandoffReady {
+        summary: String,
+        session: AgentSessionSummary,
+    },
+    PermissionDenied {
+        request: PermissionRequest,
+        err: String,
+    },
+    QuestionFailed {
+        request: QuestionRequest,
+        answers: Vec<Vec<String>>,
+        err: String,
     },
     OperationFailed(String),
 }
@@ -367,49 +393,36 @@ impl App {
             return Ok(());
         }
         self.agent_auto_fallback = false;
+        if self
+            .agent_startup_job
+            .as_ref()
+            .is_some_and(|job| !job.is_finished())
+        {
+            return Err(AGENT_STILL_STARTING.to_string());
+        }
         if let Some(job) = self.agent_startup_job.take() {
-            match self.rt.block_on(job) {
+            return match self.rt.block_on(job) {
                 Ok(Ok(bundle)) => {
                     self.install_agent_bundle(bundle);
-                    return Ok(());
+                    Ok(())
                 }
                 Ok(Err(err)) => {
                     self.agent.status = HarnessStatus::Error(err.clone());
-                    return Err(err);
+                    Err(err)
                 }
                 Err(err) => {
                     let msg = format!("Agent startup failed: {err}");
                     self.agent.status = HarnessStatus::Error(msg.clone());
-                    return Err(msg);
+                    Err(msg)
                 }
-            }
+            };
         }
-        let Some(key) = api::api_key() else {
+        if api::api_key().is_none() {
             self.open_setup();
             return Err(api::MISSING_API_KEY.to_string());
-        };
-        let settings = history::load_settings();
-        self.agent.status = HarnessStatus::Starting;
-        match self.rt.block_on(start_agent_bundle(
-            api::endpoint(),
-            key,
-            settings,
-            self.agent.policy,
-            self.model.clone(),
-            self.models.clone(),
-            self.agent.session_id.clone(),
-            self.workspace.clone(),
-            history::base_dir(),
-        )) {
-            Ok(bundle) => {
-                self.install_agent_bundle(bundle);
-                Ok(())
-            }
-            Err(err) => {
-                self.agent.status = HarnessStatus::Error(err.clone());
-                Err(err)
-            }
         }
+        self.start_agent_background(false);
+        Err(AGENT_STILL_STARTING.to_string())
     }
 
     pub fn attach_agent_client(
@@ -657,6 +670,7 @@ impl App {
                 match self.rt.block_on(job) {
                     Ok(Ok(bundle)) => {
                         self.install_agent_bundle(bundle);
+                        self.pump_agent_queue();
                     }
                     Ok(Err(err)) => {
                         if auto_fallback {
@@ -708,11 +722,11 @@ impl App {
         for op in ops {
             self.on_agent_op(op);
         }
-        for ev in events {
-            self.on_agent_event(ev);
-        }
         for ev in usage_events {
             self.on_proxy_usage(ev);
+        }
+        for ev in events {
+            self.on_agent_event(ev);
         }
         any
     }
@@ -819,6 +833,36 @@ impl App {
                     self.push(Message::error(err));
                 }
             }
+            AgentOp::RegenReady {
+                gen,
+                prompt,
+                remaining,
+                diffs,
+            } => {
+                if gen != self.agent_op_gen || !self.agent.mode.is_agent() {
+                    return;
+                }
+                self.apply_agent_messages_and_diffs(remaining, diffs);
+                self.recompute_agent_gauge_from_messages();
+                self.cache_width = 0;
+                self.send_agent_prompt(prompt);
+            }
+            AgentOp::HandoffReady { summary, session } => {
+                self.start_handoff_turn(summary, session);
+            }
+            AgentOp::PermissionDenied { request, err } => {
+                self.agent.pending_permissions.push_front(request);
+                self.push(Message::error(err));
+            }
+            AgentOp::QuestionFailed {
+                request,
+                answers,
+                err,
+            } => {
+                let _answers = answers;
+                self.restore_agent_question(request);
+                self.push(Message::error(err));
+            }
             AgentOp::OperationFailed(err) => {
                 self.push(Message::error(err));
             }
@@ -852,6 +896,7 @@ impl App {
         if self.streaming && self.agent.mode.is_agent() {
             self.streaming = false;
         }
+        self.agent_hold_events = false;
         self.pending_user = None;
         self.messages.clear();
         self.message_queue.clear();
@@ -878,7 +923,10 @@ impl App {
         self.agent.subagents.clear();
         for msg in agent_messages {
             match msg.role {
-                AgentRole::User => self.messages.push(Message::user(msg.text)),
+                AgentRole::User => {
+                    let text = strip_chat_handoff_wrapper(&msg.text);
+                    self.messages.push(Message::user(text));
+                }
                 AgentRole::Assistant => {
                     let mut assistant = Message::assistant();
                     assistant.pending = false;
@@ -975,7 +1023,8 @@ impl App {
                 }
             }
             AgentEvent::SessionBusy { session_id } => {
-                if !in_agent || !self.matches_active_session(&session_id) {
+                if self.agent_hold_events || !in_agent || !self.matches_active_session(&session_id)
+                {
                     return;
                 }
                 self.agent.status = HarnessStatus::Busy;
@@ -985,6 +1034,7 @@ impl App {
                 if !in_agent || !self.matches_active_session(&session_id) {
                     return;
                 }
+                self.agent_hold_events = false;
                 for sub in &mut self.agent.subagents {
                     if sub.status == crate::harness::types::ToolCallStatus::Running {
                         sub.status = crate::harness::types::ToolCallStatus::Completed;
@@ -1009,16 +1059,7 @@ impl App {
                 self.cache_stable = usize::MAX;
                 self.cache_width = 0;
 
-                if let Some(next_text) = self.message_queue.pop_front() {
-                    if let Some(pos) = self
-                        .messages
-                        .iter()
-                        .position(|m| m.kind == Kind::Queued && m.body == next_text)
-                    {
-                        self.messages.remove(pos);
-                    }
-                    self.send(next_text);
-                }
+                self.pump_agent_queue();
             }
             AgentEvent::SessionCompacting { session_id } => {
                 if !in_agent || !self.matches_active_session(&session_id) {
@@ -1088,7 +1129,11 @@ impl App {
             AgentEvent::TextDelta {
                 session_id, delta, ..
             } => {
-                if !in_agent || !self.matches_active_session(&session_id) || delta.is_empty() {
+                if self.agent_hold_events
+                    || !in_agent
+                    || !self.matches_active_session(&session_id)
+                    || delta.is_empty()
+                {
                     return;
                 }
                 let now = Instant::now();
@@ -1113,7 +1158,11 @@ impl App {
             AgentEvent::ReasoningDelta {
                 session_id, delta, ..
             } => {
-                if !in_agent || !self.matches_active_session(&session_id) || delta.is_empty() {
+                if self.agent_hold_events
+                    || !in_agent
+                    || !self.matches_active_session(&session_id)
+                    || delta.is_empty()
+                {
                     return;
                 }
                 if self.reasoning_start.is_none() {
@@ -1131,7 +1180,8 @@ impl App {
                 self.stick_if_needed();
             }
             AgentEvent::ToolUpdated { session_id, tool } => {
-                if !in_agent || !self.matches_active_session(&session_id) {
+                if self.agent_hold_events || !in_agent || !self.matches_active_session(&session_id)
+                {
                     return;
                 }
                 upsert_tool(&mut self.agent.tools, tool.clone());
@@ -1329,6 +1379,14 @@ impl App {
         };
     }
 
+    fn restore_agent_question(&mut self, request: QuestionRequest) {
+        if self.agent.active_question.is_some() {
+            self.pending_questions.push_front(request);
+        } else {
+            self.activate_question(request);
+        }
+    }
+
     fn promote_next_question(&mut self) {
         if self.agent.active_question.is_none() {
             if let Some(next) = self.pending_questions.pop_front() {
@@ -1388,15 +1446,29 @@ impl App {
                 used_tokens: used,
                 window_tokens,
             };
-            if let Some(message) = self
-                .messages
-                .iter_mut()
-                .rev()
-                .find(|m| m.kind == Kind::Assistant)
-            {
-                message.tokens_in = Some(event.prompt_tokens);
-                message.tokens_out = Some(event.completion_tokens);
-                message.tokens_cached = event.cached_tokens;
+            let skip_unscoped = event.request_id.is_some()
+                && !self.streaming
+                && !self
+                    .messages
+                    .iter()
+                    .any(|m| m.kind == Kind::Assistant && m.pending);
+            if !skip_unscoped {
+                if let Some(message) = self
+                    .messages
+                    .iter_mut()
+                    .rev()
+                    .find(|m| m.kind == Kind::Assistant)
+                {
+                    let smaller_aux = !self.streaming
+                        && message
+                            .tokens_in
+                            .is_some_and(|prev| event.prompt_tokens < prev);
+                    if !smaller_aux {
+                        message.tokens_in = Some(event.prompt_tokens);
+                        message.tokens_out = Some(event.completion_tokens);
+                        message.tokens_cached = event.cached_tokens;
+                    }
+                }
             }
             self.cache_stable = usize::MAX;
             self.cache_width = 0;
@@ -1415,21 +1487,60 @@ impl App {
         }
     }
 
-    pub(super) fn send_agent_prompt(&mut self, text: String) {
-        if self.streaming {
+    pub(super) fn send_agent_prompt(&mut self, text: String) -> bool {
+        self.launch_agent_prompt(text, true)
+    }
+
+    fn pump_agent_queue(&mut self) {
+        let Some(next_text) = self.message_queue.pop_front() else {
             return;
+        };
+        if self.launch_agent_prompt(next_text.clone(), false) {
+            if let Some(pos) = self
+                .messages
+                .iter()
+                .position(|m| m.kind == Kind::Queued && m.body == next_text)
+            {
+                self.messages.remove(pos);
+            }
+        } else {
+            self.message_queue.push_front(next_text);
+        }
+    }
+
+    fn launch_agent_prompt(&mut self, text: String, enqueue_if_deferred: bool) -> bool {
+        if self.streaming {
+            return false;
+        }
+        if self.agent_hold_events {
+            if enqueue_if_deferred {
+                self.queue_outgoing(text);
+            }
+            return false;
+        }
+        if let Err(err) = self.ensure_agent_started() {
+            if err == AGENT_STILL_STARTING {
+                if enqueue_if_deferred {
+                    self.queue_outgoing(text);
+                }
+            } else {
+                self.push(Message::error(err));
+            }
+            return false;
+        }
+        if enqueue_if_deferred && !self.message_queue.is_empty() {
+            self.queue_outgoing(text);
+            self.pump_agent_queue();
+            return false;
         }
         if self.history.last().map(String::as_str) != Some(text.as_str()) {
             self.history.push(text.clone());
         }
-        if let Err(err) = self.ensure_agent_started() {
-            self.push(Message::error(err));
-            return;
-        }
+        self.agent_op_gen = self.agent_op_gen.wrapping_add(1);
         if self.agent.session_id.is_none() {
             let client = match self.agent_rt.as_ref() {
                 Some(rt) => rt.client.clone(),
-                None => return,
+                None => return false,
             };
             match self.rt.block_on(client.create_session(None)) {
                 Ok(summary) => {
@@ -1438,17 +1549,27 @@ impl App {
                 }
                 Err(err) => {
                     self.push(Message::error(err));
-                    return;
+                    return false;
                 }
             }
         }
-        self.last_agent_synced_before_send = Some(self.agent_synced_msg_count);
         let prior_context =
             build_chat_to_agent_context(&self.messages, self.agent_synced_msg_count);
         let wire_text = match prior_context {
             Some(ctx) => format!("{ctx}\n\n{text}"),
             None => text.clone(),
         };
+        let req = self.build_agent_prompt_request(wire_text);
+        let Some(sid) = self.agent.session_id.clone() else {
+            return false;
+        };
+        let (client, op_tx) = {
+            let Some(rt) = self.agent_rt.as_ref() else {
+                return false;
+            };
+            (rt.client.clone(), rt.op_tx.clone())
+        };
+        self.last_agent_synced_before_send = Some(self.agent_synced_msg_count);
         let after = self.push_turn_before_queued(Message::user(text), Some(Message::assistant()));
         self.agent_synced_msg_count = after;
         self.streaming = true;
@@ -1462,25 +1583,19 @@ impl App {
         self.reasoning_start = None;
         self.reasoning_elapsed_secs = None;
         self.cache_width = 0;
-
-        let req = self.build_agent_prompt_request(wire_text);
-        let Some(sid) = self.agent.session_id.clone() else {
-            return;
-        };
-        let Some(ref mut rt) = self.agent_rt else {
-            return;
-        };
-        let client = rt.client.clone();
-        let op_tx = rt.op_tx.clone();
         let job = self.rt.spawn(async move {
             if let Err(err) = client.send_prompt(&sid, req).await {
                 let _ = op_tx.send(AgentOp::PromptFailed(err));
             }
         });
-        rt.pending_ops.push(job);
+        if let Some(rt) = self.agent_rt.as_mut() {
+            rt.pending_ops.push(job);
+        }
+        true
     }
 
     pub(super) fn abort_agent(&mut self) {
+        self.agent_hold_events = true;
         if let Some(ref mut rt) = self.agent_rt {
             if let Some(sid) = self.agent.session_id.clone() {
                 let client = rt.client.clone();
@@ -1729,17 +1844,21 @@ impl App {
         let Some(req) = self.agent.pending_permissions.pop_front() else {
             return;
         };
-        let Some(ref mut rt) = self.agent_rt else {
-            return;
+        let (client, op_tx) = {
+            let Some(rt) = self.agent_rt.as_ref() else {
+                self.agent.pending_permissions.push_front(req);
+                return;
+            };
+            (rt.client.clone(), rt.op_tx.clone())
         };
-        let client = rt.client.clone();
-        let op_tx = rt.op_tx.clone();
         let job = self.rt.spawn(async move {
             if let Err(err) = client.reply_permission(&req.id, decision, None).await {
-                let _ = op_tx.send(AgentOp::OperationFailed(err));
+                let _ = op_tx.send(AgentOp::PermissionDenied { request: req, err });
             }
         });
-        rt.pending_ops.push(job);
+        if let Some(rt) = self.agent_rt.as_mut() {
+            rt.pending_ops.push(job);
+        }
     }
 
     pub fn submit_agent_question_answer(&mut self) {
@@ -1780,23 +1899,33 @@ impl App {
             return;
         }
 
-        let request_id = req.id.clone();
+        let request = req.clone();
+        let request_id = request.id.clone();
         let answers = std::mem::take(&mut self.agent.question_state.answers);
         self.agent.active_question = None;
         self.agent.question_state = QuestionPromptState::default();
         self.promote_next_question();
 
-        let Some(ref mut rt) = self.agent_rt else {
-            return;
+        let (client, op_tx) = {
+            let Some(rt) = self.agent_rt.as_ref() else {
+                self.restore_agent_question(request);
+                return;
+            };
+            (rt.client.clone(), rt.op_tx.clone())
         };
-        let client = rt.client.clone();
-        let op_tx = rt.op_tx.clone();
+        let answers_sent = answers.clone();
         let job = self.rt.spawn(async move {
-            if let Err(err) = client.reply_question(&request_id, answers).await {
-                let _ = op_tx.send(AgentOp::OperationFailed(err));
+            if let Err(err) = client.reply_question(&request_id, answers_sent).await {
+                let _ = op_tx.send(AgentOp::QuestionFailed {
+                    request,
+                    answers,
+                    err,
+                });
             }
         });
-        rt.pending_ops.push(job);
+        if let Some(rt) = self.agent_rt.as_mut() {
+            rt.pending_ops.push(job);
+        }
     }
 
     pub fn reject_agent_question(&mut self) {
@@ -1805,17 +1934,21 @@ impl App {
         };
         self.agent.question_state = QuestionPromptState::default();
         self.promote_next_question();
-        let Some(ref mut rt) = self.agent_rt else {
-            return;
+        let (client, op_tx) = {
+            let Some(rt) = self.agent_rt.as_ref() else {
+                self.restore_agent_question(req);
+                return;
+            };
+            (rt.client.clone(), rt.op_tx.clone())
         };
-        let client = rt.client.clone();
-        let op_tx = rt.op_tx.clone();
         let job = self.rt.spawn(async move {
             if let Err(err) = client.reject_question(&req.id).await {
                 let _ = op_tx.send(AgentOp::OperationFailed(err));
             }
         });
-        rt.pending_ops.push(job);
+        if let Some(rt) = self.agent_rt.as_mut() {
+            rt.pending_ops.push(job);
+        }
     }
 }
 
@@ -1823,8 +1956,9 @@ impl App {
 mod tests {
     use super::*;
     use crate::harness::types::{
-        AgentEvent, AgentMode, FileDiff, PermissionDecision, PermissionRequest, QuestionItem,
-        QuestionOption, QuestionRequest, SubagentItem, ToolCallItem, ToolCallStatus,
+        AgentEvent, AgentMessage, AgentMode, AgentRole, FileDiff, PermissionDecision,
+        PermissionRequest, QuestionItem, QuestionOption, QuestionRequest, SubagentItem,
+        ToolCallItem, ToolCallStatus,
     };
 
     fn dummy_app() -> App {
@@ -1988,6 +2122,7 @@ mod tests {
             prompt_tokens: 200_000,
             completion_tokens: 1_000,
             cached_tokens: Some(50_000),
+            request_id: None,
         });
         assert_eq!(app.session_in, base_in + 200_000);
         assert_eq!(app.session_out, base_out + 1_000);
@@ -2005,6 +2140,7 @@ mod tests {
             prompt_tokens: 210_000,
             completion_tokens: 500,
             cached_tokens: None,
+            request_id: None,
         });
         assert!(app.toast_text().is_none());
     }
@@ -2016,6 +2152,11 @@ mod tests {
         };
 
         let mut app = dummy_app();
+        let client = OpenCodeClient::new("http://127.0.0.1:9", reqwest::Client::new());
+        let (_tx, rx) = unbounded_channel();
+        app.attach_agent_client(client, None, rx, "1.19.5", BTreeMap::new());
+        app.agent.mode = AgentMode::Build;
+        app.agent.session_id = Some("ses_1".into());
         for id in ["per_1", "per_2", "per_3"] {
             app.agent.pending_permissions.push_back(PermissionRequest {
                 id: id.into(),
@@ -2235,14 +2376,14 @@ mod tests {
     }
 
     #[test]
-    fn permissions_default_auto_and_choice_menu_workflow() {
+    fn permissions_default_ask_and_choice_menu_workflow() {
         assert_eq!(
             crate::harness::config::parse_permission_policy(&serde_json::json!({})),
-            PermissionPolicy::Auto
+            PermissionPolicy::Ask
         );
 
         let mut app = App::demo().expect("demo");
-        assert_eq!(app.agent.policy, PermissionPolicy::Auto);
+        assert_eq!(app.agent.policy, PermissionPolicy::Ask);
 
         app.command("/permissions");
         assert_eq!(app.choice_menu, Some(crate::app::ChoiceMenu::Permissions));
@@ -2257,11 +2398,15 @@ mod tests {
         ));
         assert_eq!(app.agent.policy, PermissionPolicy::Strict);
         assert_eq!(app.toast_text(), Some("Permissions: strict."));
-        // Restore default Auto policy so the shared cfg!(test) config.json is not left as strict for parallel tests.
         app.execute_palette_action(crate::app::PaletteAction::SetPermissions(
             PermissionPolicy::Auto,
         ));
         assert_eq!(app.agent.policy, PermissionPolicy::Auto);
+        // Missing policy is Ask. Put that back so later tests do not see Auto or Strict.
+        app.execute_palette_action(crate::app::PaletteAction::SetPermissions(
+            PermissionPolicy::Ask,
+        ));
+        assert_eq!(app.agent.policy, PermissionPolicy::Ask);
     }
 
     #[test]
@@ -2338,6 +2483,7 @@ mod tests {
             prompt_tokens: 120_000,
             completion_tokens: 8_000,
             cached_tokens: Some(40_000),
+            request_id: None,
         });
         assert_eq!(app.session_cost, 0.0);
         assert_eq!(app.agent.gauge.window_tokens, 1_048_576);
@@ -2347,6 +2493,7 @@ mod tests {
             prompt_tokens: 10_000,
             completion_tokens: 1_000,
             cached_tokens: None,
+            request_id: None,
         });
         assert_eq!(app.session_cost, 0.0);
         assert_eq!(app.agent.gauge.window_tokens, 1_048_576);
@@ -2383,6 +2530,7 @@ mod tests {
             prompt_tokens: 1000,
             completion_tokens: 500,
             cached_tokens: None,
+            request_id: None,
         });
         assert!(app.messages.is_empty());
         assert_eq!(app.session_in, 0);
@@ -2506,5 +2654,248 @@ mod tests {
             Some("q_2")
         );
         assert!(app.pending_questions.is_empty());
+    }
+
+    fn one_option_question(id: &str) -> QuestionRequest {
+        QuestionRequest {
+            id: id.into(),
+            session_id: "ses_1".into(),
+            questions: vec![QuestionItem {
+                header: "Mode".into(),
+                question: "Pick".into(),
+                options: vec![QuestionOption {
+                    label: "A".into(),
+                    description: String::new(),
+                }],
+                multiple: false,
+                custom: false,
+            }],
+            call_id: None,
+        }
+    }
+
+    #[test]
+    fn abort_holds_late_text_until_the_turn_goes_idle() {
+        let mut app = dummy_app();
+        let client = OpenCodeClient::new("http://127.0.0.1:9", reqwest::Client::new());
+        let (_tx, rx) = unbounded_channel();
+        app.attach_agent_client(client, None, rx, "1.19.5", BTreeMap::new());
+        app.agent.mode = AgentMode::Build;
+        app.agent.session_id = Some("ses_1".into());
+        app.streaming = true;
+        app.messages.push(Message::user("fix"));
+        let mut assistant = Message::assistant();
+        assistant.body = "partial".into();
+        app.messages.push(assistant);
+
+        app.abort_agent();
+        assert!(app.agent_hold_events);
+        assert!(!app.streaming);
+        let before = app.messages.len();
+        app.on_agent_event(AgentEvent::SessionBusy {
+            session_id: "ses_1".into(),
+        });
+        assert!(!app.streaming);
+        app.on_agent_event(AgentEvent::TextDelta {
+            session_id: "ses_1".into(),
+            message_id: "m".into(),
+            part_id: "p".into(),
+            delta: " late".into(),
+        });
+        assert_eq!(app.messages.len(), before);
+        assert!(app.messages.iter().all(|m| !m.body.contains("late")));
+
+        app.messages.push(Message::queued("next"));
+        app.message_queue.push_back("next".into());
+        app.on_agent_event(AgentEvent::SessionIdle {
+            session_id: "ses_1".into(),
+        });
+        assert!(!app.agent_hold_events);
+        assert!(app.streaming);
+        assert!(app
+            .messages
+            .iter()
+            .any(|m| m.kind == Kind::User && m.body == "next"));
+        assert!(!app.messages.iter().any(|m| m.kind == Kind::Queued));
+        assert!(app.messages.iter().all(|m| !m.body.contains("late")));
+    }
+
+    #[test]
+    fn held_prompt_is_queued_instead_of_starting() {
+        let mut app = dummy_app();
+        app.agent_hold_events = true;
+        assert!(!app.send_agent_prompt("later".into()));
+        assert!(!app.streaming);
+        assert_eq!(app.message_queue.len(), 1);
+        assert_eq!(app.message_queue[0], "later");
+        assert!(app
+            .messages
+            .iter()
+            .any(|m| m.kind == Kind::Queued && m.body == "later"));
+    }
+
+    #[test]
+    fn a_new_prompt_waits_behind_one_already_queued() {
+        let mut app = dummy_app();
+        let client = OpenCodeClient::new("http://127.0.0.1:9", reqwest::Client::new());
+        let (_tx, rx) = unbounded_channel();
+        app.attach_agent_client(client, None, rx, "1.19.5", BTreeMap::new());
+        app.agent.mode = AgentMode::Build;
+        app.agent.session_id = Some("ses_1".into());
+        app.message_queue.push_back("first".into());
+        app.messages.push(Message::queued("first"));
+        assert!(!app.send_agent_prompt("second".into()));
+        assert!(app.streaming);
+        assert!(app
+            .messages
+            .iter()
+            .any(|m| m.kind == Kind::User && m.body == "first"));
+        assert!(!app
+            .messages
+            .iter()
+            .any(|m| m.kind == Kind::Queued && m.body == "first"));
+        assert_eq!(
+            app.message_queue.front().map(String::as_str),
+            Some("second")
+        );
+    }
+
+    #[test]
+    fn slash_agent_text_queues_while_streaming_or_held() {
+        let mut app = dummy_app();
+        let client = OpenCodeClient::new("http://127.0.0.1:9", reqwest::Client::new());
+        let (_tx, rx) = unbounded_channel();
+        app.attach_agent_client(client, None, rx, "1.19.5", BTreeMap::new());
+        app.agent.mode = AgentMode::Build;
+        app.agent.session_id = Some("ses_1".into());
+        app.streaming = true;
+        app.command("/agent inspect the logs");
+        assert_eq!(
+            app.message_queue.front().map(String::as_str),
+            Some("inspect the logs")
+        );
+        assert!(app.streaming);
+
+        app.streaming = false;
+        app.agent_hold_events = true;
+        app.command("/agent second item");
+        assert!(app.message_queue.iter().any(|text| text == "second item"));
+        assert!(!app.streaming);
+    }
+
+    #[test]
+    fn apply_agent_messages_strips_chat_handoff_preamble() {
+        let mut app = dummy_app();
+        let wrapped = concat!(
+            "[Conversation history from Chat mode]\nUser: hi\n\n",
+            "[End of prior conversation history]\n\nWrite the file",
+        );
+        app.apply_agent_messages_and_diffs(
+            vec![AgentMessage {
+                id: "1".into(),
+                session_id: "ses_1".into(),
+                role: AgentRole::User,
+                text: wrapped.into(),
+                reasoning: String::new(),
+                tools: Vec::new(),
+                subagents: Vec::new(),
+                created_ms: 0,
+                completed_ms: None,
+                tokens_in: 0,
+                tokens_out: 0,
+                tokens_cached: 0,
+                cost: 0.0,
+            }],
+            Vec::new(),
+        );
+        assert_eq!(app.messages.len(), 1);
+        assert_eq!(app.messages[0].body, "Write the file");
+        assert!(!app.messages[0]
+            .body
+            .contains("Conversation history from Chat mode"));
+    }
+
+    #[test]
+    fn proxy_usage_does_not_clobber_a_settled_turn() {
+        let mut app = dummy_app();
+        let mut assistant = Message::assistant();
+        assistant.pending = false;
+        assistant.tokens_in = Some(1_000);
+        assistant.tokens_out = Some(100);
+        app.messages.push(assistant);
+        app.streaming = false;
+        app.session_in = 0;
+        app.session_out = 0;
+
+        app.on_proxy_usage(ProxyUsageEvent {
+            model: "qwen/qwen3.8-27b".into(),
+            prompt_tokens: 50,
+            completion_tokens: 10,
+            cached_tokens: None,
+            request_id: Some("req_aux".into()),
+        });
+        assert_eq!(app.session_in, 50);
+        assert_eq!(app.session_out, 10);
+        assert_eq!(app.messages[0].tokens_in, Some(1_000));
+        assert_eq!(app.messages[0].tokens_out, Some(100));
+
+        app.on_proxy_usage(ProxyUsageEvent {
+            model: "qwen/qwen3.8-27b".into(),
+            prompt_tokens: 40,
+            completion_tokens: 5,
+            cached_tokens: None,
+            request_id: None,
+        });
+        assert_eq!(app.session_in, 90);
+        assert_eq!(app.messages[0].tokens_in, Some(1_000));
+        assert_eq!(app.messages[0].tokens_out, Some(100));
+    }
+
+    #[test]
+    fn permission_reply_without_runtime_keeps_the_request() {
+        let mut app = dummy_app();
+        app.agent.pending_permissions.push_back(PermissionRequest {
+            id: "per_1".into(),
+            session_id: "ses_1".into(),
+            permission: "edit".into(),
+            patterns: vec!["a.rs".into()],
+            always: vec![],
+            filepath: Some("a.rs".into()),
+            command: None,
+            diff: None,
+            call_id: None,
+        });
+        app.reply_agent_permission(PermissionDecision::Once);
+        assert_eq!(app.agent.pending_permissions.len(), 1);
+        assert_eq!(app.agent.pending_permissions[0].id, "per_1");
+    }
+
+    #[test]
+    fn question_answer_without_runtime_restores_the_question() {
+        let mut app = dummy_app();
+        app.on_agent_event(AgentEvent::QuestionAsked(one_option_question("que_1")));
+        app.on_agent_event(AgentEvent::QuestionAsked(one_option_question("que_2")));
+        app.submit_agent_question_answer();
+        assert_eq!(
+            app.agent.active_question.as_ref().map(|q| q.id.as_str()),
+            Some("que_2")
+        );
+        assert_eq!(
+            app.pending_questions.front().map(|q| q.id.as_str()),
+            Some("que_1")
+        );
+
+        app.agent.active_question = None;
+        app.pending_questions.clear();
+        app.on_agent_op(AgentOp::QuestionFailed {
+            request: one_option_question("que_9"),
+            answers: vec![vec!["A".into()]],
+            err: "network".into(),
+        });
+        assert_eq!(
+            app.agent.active_question.as_ref().map(|q| q.id.as_str()),
+            Some("que_9")
+        );
+        assert!(app.messages.iter().any(|m| m.kind == Kind::Error));
     }
 }

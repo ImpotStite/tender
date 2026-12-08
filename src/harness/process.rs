@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,7 @@ pub struct SpawnOptions {
 pub struct HarnessProcess {
     base_url: String,
     version: String,
+    pub server_password: String,
     child: Option<Child>,
     logs: Arc<Mutex<VecDeque<String>>>,
     log_tasks: Vec<JoinHandle<()>>,
@@ -93,7 +95,72 @@ fn apply_isolated_env_std(cmd: &mut std::process::Command, xdg_root: &Path) {
         .env("XDG_STATE_HOME", xdg_state_dir(xdg_root));
 }
 
-fn apply_isolated_env_tokio(cmd: &mut Command, xdg_cfg: &Path, xdg_root: &Path) {
+fn xdg_dirs(run_dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    (
+        run_dir.join("xdg_data"),
+        run_dir.join("xdg_cache"),
+        run_dir.join("xdg_state"),
+    )
+}
+
+fn isolated_xdg_homes(
+    config_root: &Path,
+    ephemeral_run_dir: Option<&Path>,
+) -> (PathBuf, PathBuf, PathBuf) {
+    match ephemeral_run_dir {
+        Some(run_dir) => xdg_dirs(run_dir),
+        None => (
+            xdg_data_dir(config_root),
+            xdg_cache_dir(config_root),
+            xdg_state_dir(config_root),
+        ),
+    }
+}
+
+static PASSWORD_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn generate_server_password() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = u128::from(std::process::id());
+    let seq = u128::from(PASSWORD_SEQ.fetch_add(1, Ordering::Relaxed));
+    let mut state = nanos
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(pid.wrapping_mul(0x6C62_272E_07BB_0142))
+        .wrapping_add(seq.rotate_left(17));
+    let mut out = String::with_capacity(64);
+    for _ in 0..4 {
+        state = state
+            .wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            .wrapping_add(0x94D0_49BB_1331_11EB)
+            .rotate_left(13);
+        let lo = u64::try_from(state & 0xFFFF_FFFF_FFFF_FFFF).unwrap_or(0);
+        let hi = u64::try_from((state >> 64) & 0xFFFF_FFFF_FFFF_FFFF).unwrap_or(0);
+        push_hex16(&mut out, lo ^ hi);
+    }
+    out
+}
+
+fn push_hex16(out: &mut String, value: u64) {
+    const HEX: [char; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    ];
+    for shift in (0..64).step_by(4).rev() {
+        let nibble = u8::try_from((value >> shift) & 0xf).unwrap_or(0);
+        out.push(HEX[usize::from(nibble)]);
+    }
+}
+
+fn apply_isolated_env_tokio(
+    cmd: &mut Command,
+    xdg_cfg: &Path,
+    xdg_data: &Path,
+    xdg_cache: &Path,
+    xdg_state: &Path,
+    server_password: Option<&str>,
+) {
     for var in [
         "FORTYTWO_API_KEY",
         "OPENCODE_SERVER_PASSWORD",
@@ -110,9 +177,13 @@ fn apply_isolated_env_tokio(cmd: &mut Command, xdg_cfg: &Path, xdg_root: &Path) 
         .env("NO_PROXY", &no_proxy)
         .env("no_proxy", &no_proxy)
         .env("XDG_CONFIG_HOME", xdg_cfg)
-        .env("XDG_DATA_HOME", xdg_data_dir(xdg_root))
-        .env("XDG_CACHE_HOME", xdg_cache_dir(xdg_root))
-        .env("XDG_STATE_HOME", xdg_state_dir(xdg_root));
+        .env("XDG_DATA_HOME", xdg_data)
+        .env("XDG_CACHE_HOME", xdg_cache)
+        .env("XDG_STATE_HOME", xdg_state);
+    if let Some(password) = server_password {
+        cmd.env("OPENCODE_SERVER_USERNAME", "opencode")
+            .env("OPENCODE_SERVER_PASSWORD", password);
+    }
 }
 
 fn parse_version_output(bin: &Path, output: std::process::Output) -> Result<String, String> {
@@ -184,7 +255,15 @@ pub async fn detect_binary_async(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    apply_isolated_env_tokio(&mut cmd, &xdg_config_dir(&probe_dir), &probe_dir);
+    let (xdg_data, xdg_cache, xdg_state) = isolated_xdg_homes(&probe_dir, None);
+    apply_isolated_env_tokio(
+        &mut cmd,
+        &xdg_config_dir(&probe_dir),
+        &xdg_data,
+        &xdg_cache,
+        &xdg_state,
+        None,
+    );
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -316,6 +395,65 @@ async fn drain_log_tasks(tasks: &mut Vec<JoinHandle<()>>) {
     .await;
 }
 
+#[cfg(windows)]
+fn is_batch_script(bin: &Path) -> bool {
+    bin.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+}
+
+#[cfg(windows)]
+fn batch_command_line(bin: &Path, args: &[&str]) -> String {
+    let mut line = String::new();
+    push_cmd_quoted(&mut line, &bin.to_string_lossy());
+    for arg in args {
+        line.push(' ');
+        if arg.is_empty()
+            || arg.chars().any(|ch| {
+                ch.is_whitespace() || matches!(ch, '"' | '&' | '|' | '<' | '>' | '^' | '%')
+            })
+        {
+            push_cmd_quoted(&mut line, arg);
+        } else {
+            line.push_str(arg);
+        }
+    }
+    line
+}
+
+#[cfg(windows)]
+fn push_cmd_quoted(out: &mut String, arg: &str) {
+    out.push('"');
+    for ch in arg.chars() {
+        if ch == '"' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+}
+
+#[cfg(windows)]
+fn command_for_bin(bin: &Path, args: &[&str]) -> Command {
+    if is_batch_script(bin) {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.raw_arg("/C");
+        cmd.raw_arg(batch_command_line(bin, args));
+        cmd
+    } else {
+        let mut cmd = Command::new(bin);
+        cmd.args(args);
+        cmd
+    }
+}
+
+#[cfg(not(windows))]
+fn command_for_bin(bin: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    cmd
+}
+
 impl HarnessProcess {
     pub async fn spawn(options: SpawnOptions) -> Result<Self, String> {
         let (bin, version) = detect_binary_async(
@@ -323,10 +461,11 @@ impl HarnessProcess {
             Some(&options.config_root),
         )
         .await?;
+        let server_password = generate_server_password();
 
         let mut last_err = String::new();
         for attempt in 0..3 {
-            match Self::spawn_attempt(&bin, &version, &options).await {
+            match Self::spawn_attempt(&bin, &version, &options, &server_password).await {
                 Ok(mut proc) => {
                     proc.ephemeral_run_dir = options.ephemeral_run_dir.clone();
                     return Ok(proc);
@@ -355,6 +494,7 @@ impl HarnessProcess {
         bin: &Path,
         version: &str,
         options: &SpawnOptions,
+        server_password: &str,
     ) -> Result<Self, String> {
         let port = allocate_free_port()?;
         let base_url = format!("http://127.0.0.1:{port}");
@@ -362,25 +502,39 @@ impl HarnessProcess {
             .xdg_config_override
             .clone()
             .unwrap_or_else(|| xdg_config_dir(&options.config_root));
+        let (xdg_data, xdg_cache, xdg_state) =
+            isolated_xdg_homes(&options.config_root, options.ephemeral_run_dir.as_deref());
+        for dir in [&xdg_data, &xdg_cache, &xdg_state] {
+            std::fs::create_dir_all(dir)
+                .map_err(|err| format!("Could not create {}: {err}", dir.display()))?;
+        }
 
-        let mut cmd = Command::new(bin);
-        cmd.args([
+        let port_string = port.to_string();
+        let serve_args = [
             "serve",
             "--hostname",
             "127.0.0.1",
             "--port",
-            &port.to_string(),
+            port_string.as_str(),
             "--pure",
             "--print-logs",
             "--log-level",
             "WARN",
-        ])
-        .current_dir(&options.workspace)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-        apply_isolated_env_tokio(&mut cmd, &xdg_cfg, &options.config_root);
+        ];
+        let mut cmd = command_for_bin(bin, &serve_args);
+        cmd.current_dir(&options.workspace)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        apply_isolated_env_tokio(
+            &mut cmd,
+            &xdg_cfg,
+            &xdg_data,
+            &xdg_cache,
+            &xdg_state,
+            Some(server_password),
+        );
 
         #[cfg(windows)]
         {
@@ -393,9 +547,20 @@ impl HarnessProcess {
             cmd.process_group(0);
         }
 
+        #[cfg(windows)]
+        let job =
+            WindowsJob::create().map_err(|err| format!("Could not create Windows job: {err}"))?;
+
         let mut child = cmd
             .spawn()
             .map_err(|err| format!("Failed to start {}: {err}", bin.display()))?;
+
+        #[cfg(windows)]
+        if let Err(err) = job.assign(&child) {
+            let _ = child.start_kill();
+            let _ = child.kill().await;
+            return Err(format!("Could not assign opencode to a Windows job: {err}"));
+        }
 
         let logs = Arc::new(Mutex::new(VecDeque::new()));
         let mut log_tasks = Vec::new();
@@ -406,24 +571,16 @@ impl HarnessProcess {
             log_tasks.push(spawn_pipe_reader(stderr, Arc::clone(&logs)));
         }
 
-        #[cfg(windows)]
-        let job = match WindowsJob::attach(&child) {
-            Ok(job) => Some(job),
-            Err(err) => {
-                push_log(&logs, format!("warning: Win32 job attach failed: {err}"));
-                None
-            }
-        };
-
         let mut proc = Self {
             base_url: base_url.clone(),
             version: version.to_string(),
+            server_password: server_password.to_string(),
             child: Some(child),
             logs,
             log_tasks,
             ephemeral_run_dir: None,
             #[cfg(windows)]
-            job,
+            job: Some(job),
         };
 
         let client = reqwest::Client::builder()
@@ -432,6 +589,12 @@ impl HarnessProcess {
             .no_proxy()
             .build()
             .map_err(|err| format!("Could not create healthcheck client: {err}"))?;
+        let auth_header = format!(
+            "Basic {}",
+            crate::harness::opencode::encode_base64(
+                format!("opencode:{server_password}").as_bytes()
+            )
+        );
 
         let health_url = format!("{base_url}/global/health");
         let start = Instant::now();
@@ -445,7 +608,12 @@ impl HarnessProcess {
                     ));
                 }
             }
-            if let Ok(resp) = client.get(&health_url).send().await {
+            if let Ok(resp) = client
+                .get(&health_url)
+                .header(reqwest::header::AUTHORIZATION, &auth_header)
+                .send()
+                .await
+            {
                 if resp.status().is_success() {
                     if let Ok(health) = resp.json::<WireHealth>().await {
                         if health.healthy {
@@ -542,7 +710,7 @@ unsafe impl Sync for WindowsJob {}
 
 #[cfg(windows)]
 impl WindowsJob {
-    fn attach(child: &Child) -> Result<Self, String> {
+    fn create() -> Result<Self, String> {
         use std::ffi::c_void;
 
         const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
@@ -596,13 +764,9 @@ impl WindowsJob {
                 info: *const c_void,
                 info_len: u32,
             ) -> i32;
-            fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
             fn CloseHandle(object: *mut c_void) -> i32;
         }
 
-        let Some(raw_proc) = child.raw_handle() else {
-            return Err("child process handle unavailable".to_string());
-        };
         unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if job.is_null() {
@@ -620,12 +784,32 @@ impl WindowsJob {
                 CloseHandle(job);
                 return Err("SetInformationJobObject failed".to_string());
             }
-            if AssignProcessToJobObject(job, raw_proc) == 0 {
-                CloseHandle(job);
-                return Err("AssignProcessToJobObject failed".to_string());
-            }
             Ok(Self { handle: job })
         }
+    }
+
+    fn assign(&self, child: &Child) -> Result<(), String> {
+        use std::ffi::c_void;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        }
+        let Some(raw_proc) = child.raw_handle() else {
+            return Err("child process handle unavailable".to_string());
+        };
+        let assigned = unsafe { AssignProcessToJobObject(self.handle, raw_proc) };
+        if assigned == 0 {
+            Err("AssignProcessToJobObject failed".to_string())
+        } else {
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    fn attach(child: &Child) -> Result<Self, String> {
+        let job = Self::create()?;
+        job.assign(child)?;
+        Ok(job)
     }
 }
 
@@ -648,6 +832,44 @@ impl Drop for WindowsJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xdg_dirs_follow_the_process_run_dir() {
+        let run = PathBuf::from("run").join("p7-3");
+        let (data, cache, state) = xdg_dirs(&run);
+        assert_eq!(data, run.join("xdg_data"));
+        assert_eq!(cache, run.join("xdg_cache"));
+        assert_eq!(state, run.join("xdg_state"));
+
+        let root = PathBuf::from("harness");
+        let shared = isolated_xdg_homes(&root, None);
+        assert_eq!(shared.0, xdg_data_dir(&root));
+        assert_eq!(shared.1, xdg_cache_dir(&root));
+        assert_eq!(shared.2, xdg_state_dir(&root));
+
+        let isolated = isolated_xdg_homes(&root, Some(&run));
+        assert_eq!(isolated, (data, cache, state));
+    }
+
+    #[test]
+    fn server_password_is_64_hex_chars() {
+        let password = generate_server_password();
+        assert_eq!(password.len(), 64);
+        assert!(password.chars().all(|ch| ch.is_ascii_hexdigit()));
+        assert_ne!(password, generate_server_password());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn batch_command_line_quotes_cmd_path() {
+        let line = batch_command_line(
+            Path::new(r"C:\Program Files\opencode.cmd"),
+            &["serve", "--port", "1"],
+        );
+        assert_eq!(line, r#""C:\Program Files\opencode.cmd" serve --port 1"#);
+        assert!(!is_batch_script(Path::new(r"C:\Tools\opencode.exe")));
+        assert!(is_batch_script(Path::new(r"C:\Tools\opencode.bat")));
+    }
 
     #[test]
     fn detect_binary_reports_missing_override_path() {
@@ -683,6 +905,7 @@ mod tests {
         let proc = HarnessProcess {
             base_url: "http://127.0.0.1:0".to_string(),
             version: "test".to_string(),
+            server_password: "test-secret".to_string(),
             child: Some(child),
             logs: Arc::new(Mutex::new(VecDeque::new())),
             log_tasks: Vec::new(),

@@ -576,6 +576,8 @@ pub struct App {
     pub effort: String,
     pub max_tokens: u32,
     pub model: String,
+    pub(crate) model_overrides:
+        std::collections::BTreeMap<String, crate::harness::types::ModelOverride>,
     pub default_system_prompt: String,
     pub models: Vec<String>,
     pub session_in: u32,
@@ -687,6 +689,7 @@ pub struct App {
     pub(crate) agent_auto_fallback: bool,
     pub(crate) agent_synced_msg_count: usize,
     pub(crate) agent_op_gen: u64,
+    pub(crate) agent_hold_events: bool,
     pub(crate) last_agent_synced_before_send: Option<usize>,
     pub(crate) pending_questions:
         std::collections::VecDeque<crate::harness::types::QuestionRequest>,
@@ -812,6 +815,7 @@ impl App {
             effort,
             max_tokens,
             model,
+            model_overrides: api::parse_model_overrides(&settings),
             default_system_prompt,
             models: Vec::new(),
             session_in: 0,
@@ -930,6 +934,7 @@ impl App {
             agent_auto_fallback: false,
             agent_synced_msg_count: 0,
             agent_op_gen: 0,
+            agent_hold_events: false,
             last_agent_synced_before_send: None,
             pending_questions: std::collections::VecDeque::new(),
             session_cost_tracked: false,
@@ -955,6 +960,7 @@ impl App {
 
     pub fn open_setup(&mut self) {
         let settings = history::load_settings();
+        self.model_overrides = api::parse_model_overrides(&settings);
         let env_key = std::env::var("FORTYTWO_API_KEY").unwrap_or_default();
         let env_key = env_key.trim();
         self.setup_env_override = !env_key.is_empty();
@@ -1321,11 +1327,17 @@ impl App {
         let Some(last) = self.messages.iter().rev().find(|m| m.kind != Kind::Queued) else {
             return;
         };
-        if last.kind != Kind::Assistant
-            || (last.body.trim().is_empty() && last.reasoning.trim().is_empty())
-        {
+        let keep = match last.kind {
+            Kind::Assistant => !(last.body.trim().is_empty() && last.reasoning.trim().is_empty()),
+            Kind::Error | Kind::Note => {
+                !last.body.trim().is_empty() && last.body.trim() != "Interrupted."
+            }
+            _ => false,
+        };
+        if !keep {
             return;
         }
+        let kind = last.kind;
         let body = last.body.clone();
         let reasoning = last.reasoning.clone();
         let tokens_in = last.tokens_in;
@@ -1341,7 +1353,7 @@ impl App {
         if !same_user {
             self.conv.messages.push(history::Entry::user(user));
         }
-        let mut assistant = history::Entry::assistant(body, partial);
+        let mut assistant = history::Entry::assistant(body, kind == Kind::Assistant && partial);
         assistant.reasoning = reasoning;
         assistant.tokens_in = tokens_in;
         assistant.tokens_out = tokens_out;
@@ -1393,6 +1405,7 @@ impl App {
         self.stop();
         self.save_conv_if_started();
         self.pending_user = None;
+        self.history_pos = None;
         self.messages.clear();
         for entry in &conv.messages {
             match entry.role {
@@ -1437,6 +1450,7 @@ impl App {
         self.stop();
         self.save_conv_if_started();
         self.pending_user = None;
+        self.history_pos = None;
         self.messages.clear();
         self.clear_transient_session_state();
         self.agent_synced_msg_count = 0;
@@ -1735,6 +1749,30 @@ mod tests {
         app.setup_open = false;
         app.booting = false;
         app
+    }
+
+    /// A workspace that `@` completion can see. A temp dir inside this git
+    /// checkout is hidden by `git ls-files --exclude-standard`, so fall back
+    /// to the crate root and always delete the folder.
+    struct MentionDir(std::path::PathBuf);
+
+    impl Drop for MentionDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn mention_dir(name: &str) -> MentionDir {
+        let temp = std::env::temp_dir().join(name);
+        let in_repo = temp.ancestors().any(|dir| dir.join(".git").is_dir());
+        if !in_repo && std::fs::create_dir_all(&temp).is_ok() {
+            return MentionDir(temp);
+        }
+        let _ = std::fs::remove_dir_all(&temp);
+        let local = std::env::current_dir().unwrap().join(name);
+        let _ = std::fs::remove_dir_all(&local);
+        std::fs::create_dir_all(&local).unwrap();
+        MentionDir(local)
     }
 
     #[test]
@@ -2628,36 +2666,30 @@ mod tests {
 
     #[test]
     fn completing_an_at_mention_keeps_the_surrounding_text() {
-        let folder = std::env::temp_dir().join(format!("tender-ws-{}-mention", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
-        std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("unique_tender_note.txt"), "hello").unwrap();
+        let folder = mention_dir(&format!("tender-ws-{}-mention", std::process::id()));
+        std::fs::write(folder.0.join("unique_tender_note.txt"), "hello").unwrap();
         let mut app = chat_app();
-        app.workspace = folder.clone();
+        app.workspace = folder.0.clone();
         app.input = "see @uni please".to_string();
         app.cursor = 8;
         app.complete();
         assert!(app.input.contains("@unique_tender_note.txt"));
         assert!(app.input.starts_with("see "));
         assert!(app.input.contains(" please"));
-        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
     fn completing_an_at_mention_replaces_the_rest_of_the_token() {
-        let folder = std::env::temp_dir().join(format!("tender-ws-{}-mid", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
-        std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("unique_tender_note.txt"), "hello").unwrap();
+        let folder = mention_dir(&format!("tender-ws-{}-mid", std::process::id()));
+        std::fs::write(folder.0.join("unique_tender_note.txt"), "hello").unwrap();
         let mut app = chat_app();
-        app.workspace = folder.clone();
+        app.workspace = folder.0.clone();
         app.input = "see @unile.txt please".to_string();
         app.cursor = 7;
         app.complete();
         assert!(app.input.contains("@unique_tender_note.txt"));
         assert!(!app.input.contains("le.txt"));
         assert!(app.input.contains(" please"));
-        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
@@ -3138,5 +3170,116 @@ mod tests {
         )));
         assert!(app.session_rename.is_none());
         assert!(!app.session_picker_open);
+    }
+
+    #[test]
+    fn history_older_clamps_a_position_past_the_end() {
+        let mut app = chat_app();
+        app.messages.push(Message::user("alpha"));
+        app.messages.push(Message::user("beta"));
+        app.history_pos = Some(50);
+        app.input = "draft".into();
+        app.history_older();
+        assert_eq!(app.input, "alpha");
+        assert_ne!(app.history_pos, Some(50));
+    }
+
+    #[test]
+    fn undo_edit_and_new_chat_reset_recall_and_clear_the_queue() {
+        let mut app = chat_app();
+        app.messages.push(Message::user("alpha"));
+        let mut reply = Message::assistant();
+        reply.pending = false;
+        reply.body = "one".into();
+        app.messages.push(reply);
+        app.history_pos = Some(9);
+        app.message_queue.push_back("later".into());
+        app.messages.push(Message::queued("later"));
+        app.command("/undo");
+        assert_eq!(app.history_pos, None);
+        assert!(app.message_queue.is_empty());
+        assert_eq!(app.input, "alpha");
+
+        app.messages.push(Message::user("beta"));
+        app.history_pos = Some(4);
+        app.message_queue.push_back("queued".into());
+        app.edit_message_at(app.messages.len() - 1);
+        assert_eq!(app.history_pos, None);
+        assert!(app.message_queue.is_empty());
+        assert_eq!(app.input, "beta");
+
+        app.history_pos = Some(2);
+        app.start_new_conversation();
+        assert_eq!(app.history_pos, None);
+
+        app.messages.push(Message::user("kept"));
+        app.conv.messages.push(history::Entry::user("kept"));
+        app.save_conv().expect("saved");
+        let item = app
+            .sessions()
+            .into_iter()
+            .find(|item| item.id == app.conv.id)
+            .expect("listed");
+        app.history_pos = Some(3);
+        assert!(app.load_listed(&item));
+        assert_eq!(app.history_pos, None);
+    }
+
+    #[test]
+    fn failed_stream_persists_the_error_before_recording() {
+        let mut app = chat_app();
+        app.pending_user = Some("hello".into());
+        app.messages.push(Message::user("hello"));
+        app.messages.push(Message::assistant());
+        app.streaming = true;
+        app.on_delta(Delta::Failed("Quota exceeded".into()));
+        assert!(app.pending_user.is_none());
+        assert!(app
+            .messages
+            .iter()
+            .any(|m| m.kind == Kind::Error && m.body == "Quota exceeded"));
+        assert!(app
+            .conv
+            .messages
+            .iter()
+            .any(|entry| entry.content == "Quota exceeded"));
+    }
+
+    #[test]
+    fn empty_completion_persists_the_note() {
+        let mut app = chat_app();
+        app.pending_user = Some("hello".into());
+        app.messages.push(Message::user("hello"));
+        app.messages.push(Message::assistant());
+        app.streaming = true;
+        app.on_delta(Delta::Done);
+        assert!(app.pending_user.is_none());
+        assert!(app
+            .messages
+            .iter()
+            .any(|m| { m.kind == Kind::Note && m.body == "The model returned no response." }));
+        assert!(app
+            .conv
+            .messages
+            .iter()
+            .any(|entry| entry.content == "The model returned no response."));
+    }
+
+    #[test]
+    fn fork_during_a_stream_records_the_partial_first() {
+        let mut app = chat_app();
+        app.streaming = true;
+        app.pending_user = Some("hello".into());
+        app.messages.push(Message::user("hello"));
+        let mut assistant = Message::assistant();
+        assistant.body = "partial answer".into();
+        app.messages.push(assistant);
+        app.command("/fork");
+        assert!(!app.streaming);
+        assert!(app
+            .conv
+            .messages
+            .iter()
+            .any(|entry| entry.content == "partial answer"));
     }
 }

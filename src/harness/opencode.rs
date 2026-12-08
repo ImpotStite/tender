@@ -25,6 +25,7 @@ const SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub struct OpenCodeClient {
     base_url: String,
     client: reqwest::Client,
+    auth_header: Option<String>,
 }
 
 impl OpenCodeClient {
@@ -32,7 +33,24 @@ impl OpenCodeClient {
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             client,
+            auth_header: None,
         }
+    }
+
+    pub fn set_server_auth(&mut self, username: &str, password: &str) {
+        let token = encode_base64(format!("{username}:{password}").as_bytes());
+        self.auth_header = Some(format!("Basic {token}"));
+    }
+
+    pub fn with_server_auth(
+        base_url: impl Into<String>,
+        client: reqwest::Client,
+        username: &str,
+        password: &str,
+    ) -> Self {
+        let mut this = Self::new(base_url, client);
+        this.set_server_auth(username, password);
+        this
     }
 
     pub fn base_url(&self) -> &str {
@@ -45,6 +63,14 @@ impl OpenCodeClient {
 
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base_url)
+    }
+
+    fn request(&self, method: reqwest::Method, url: String) -> reqwest::RequestBuilder {
+        let mut builder = self.client.request(method, url);
+        if let Some(header) = &self.auth_header {
+            builder = builder.header(reqwest::header::AUTHORIZATION, header);
+        }
+        builder
     }
 
     async fn send_json<T: DeserializeOwned>(
@@ -70,6 +96,37 @@ impl OpenCodeClient {
         check_response(resp).await?;
         Ok(())
     }
+}
+
+pub(crate) fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    let mut index = 0;
+    while index + 3 <= input.len() {
+        let n = (u32::from(input[index]) << 16)
+            | (u32::from(input[index + 1]) << 8)
+            | u32::from(input[index + 2]);
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push(TABLE[(n & 63) as usize] as char);
+        index += 3;
+    }
+    let rest = input.len() - index;
+    if rest == 1 {
+        let n = u32::from(input[index]) << 16;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push('=');
+        out.push('=');
+    } else if rest == 2 {
+        let n = (u32::from(input[index]) << 16) | (u32::from(input[index + 1]) << 8);
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push('=');
+    }
+    out
 }
 
 async fn check_response(resp: reqwest::Response) -> Result<reqwest::Response, String> {
@@ -415,7 +472,7 @@ impl HarnessClient for OpenCodeClient {
     fn health(&self) -> HarnessFuture<'_, String> {
         Box::pin(async move {
             let health: WireHealth = self
-                .send_json(self.client.get(self.url("/global/health")))
+                .send_json(self.request(reqwest::Method::GET, self.url("/global/health")))
                 .await?;
             if health.healthy {
                 Ok(health.version)
@@ -428,7 +485,7 @@ impl HarnessClient for OpenCodeClient {
     fn list_sessions(&self) -> HarnessFuture<'_, Vec<AgentSessionSummary>> {
         Box::pin(async move {
             let sessions: Vec<WireSession> = self
-                .send_json(self.client.get(self.url("/session")))
+                .send_json(self.request(reqwest::Method::GET, self.url("/session")))
                 .await?;
             Ok(sessions
                 .into_iter()
@@ -445,7 +502,10 @@ impl HarnessClient for OpenCodeClient {
                 _ => json!({}),
             };
             let session: WireSession = self
-                .send_json(self.client.post(self.url("/session")).json(&body))
+                .send_json(
+                    self.request(reqwest::Method::POST, self.url("/session"))
+                        .json(&body),
+                )
                 .await?;
             Ok(session.into_summary())
         })
@@ -454,12 +514,14 @@ impl HarnessClient for OpenCodeClient {
     fn get_messages<'a>(&'a self, session_id: &'a str) -> HarnessFuture<'a, Vec<AgentMessage>> {
         Box::pin(async move {
             let path = format!("/session/{session_id}/message");
-            let envelopes: Vec<WireMessageEnvelope> =
-                self.send_json(self.client.get(self.url(&path))).await?;
+            let envelopes: Vec<WireMessageEnvelope> = self
+                .send_json(self.request(reqwest::Method::GET, self.url(&path)))
+                .await?;
             let revert_cutoff = self
-                .send_json::<WireSession>(
-                    self.client.get(self.url(&format!("/session/{session_id}"))),
-                )
+                .send_json::<WireSession>(self.request(
+                    reqwest::Method::GET,
+                    self.url(&format!("/session/{session_id}")),
+                ))
                 .await
                 .ok()
                 .and_then(|session| session.revert.map(|rev| rev.message_id));
@@ -493,15 +555,19 @@ impl HarnessClient for OpenCodeClient {
             if let Some(system) = req.system.filter(|s| !s.is_empty()) {
                 body["system"] = Value::String(system);
             }
-            self.send_empty(self.client.post(self.url(&path)).json(&body))
-                .await
+            self.send_empty(
+                self.request(reqwest::Method::POST, self.url(&path))
+                    .json(&body),
+            )
+            .await
         })
     }
 
     fn abort<'a>(&'a self, session_id: &'a str) -> HarnessFuture<'a, ()> {
         Box::pin(async move {
             let path = format!("/session/{session_id}/abort");
-            self.send_empty(self.client.post(self.url(&path))).await
+            self.send_empty(self.request(reqwest::Method::POST, self.url(&path)))
+                .await
         })
     }
 
@@ -514,8 +580,7 @@ impl HarnessClient for OpenCodeClient {
             let path = format!("/session/{session_id}/revert");
             let session: WireSession = self
                 .send_json(
-                    self.client
-                        .post(self.url(&path))
+                    self.request(reqwest::Method::POST, self.url(&path))
                         .json(&json!({ "messageID": message_id })),
                 )
                 .await?;
@@ -535,7 +600,10 @@ impl HarnessClient for OpenCodeClient {
                 _ => json!({}),
             };
             let session: WireSession = self
-                .send_json(self.client.post(self.url(&path)).json(&body))
+                .send_json(
+                    self.request(reqwest::Method::POST, self.url(&path))
+                        .json(&body),
+                )
                 .await?;
             Ok(session.into_summary())
         })
@@ -544,7 +612,8 @@ impl HarnessClient for OpenCodeClient {
     fn delete_session<'a>(&'a self, session_id: &'a str) -> HarnessFuture<'a, ()> {
         Box::pin(async move {
             let path = format!("/session/{session_id}");
-            self.send_empty(self.client.delete(self.url(&path))).await
+            self.send_empty(self.request(reqwest::Method::DELETE, self.url(&path)))
+                .await
         })
     }
 
@@ -555,7 +624,7 @@ impl HarnessClient for OpenCodeClient {
     ) -> HarnessFuture<'a, Vec<FileDiff>> {
         Box::pin(async move {
             let path = format!("/session/{session_id}/diff");
-            let mut req = self.client.get(self.url(&path));
+            let mut req = self.request(reqwest::Method::GET, self.url(&path));
             if let Some(id) = message_id.filter(|s| !s.is_empty()) {
                 req = req.query(&[("messageID", id)]);
             }
@@ -579,8 +648,11 @@ impl HarnessClient for OpenCodeClient {
             if let Some(msg) = message.filter(|s| !s.is_empty()) {
                 body["message"] = Value::String(msg.to_string());
             }
-            self.send_empty(self.client.post(self.url(&path)).json(&body))
-                .await
+            self.send_empty(
+                self.request(reqwest::Method::POST, self.url(&path))
+                    .json(&body),
+            )
+            .await
         })
     }
 
@@ -592,8 +664,7 @@ impl HarnessClient for OpenCodeClient {
         Box::pin(async move {
             let path = format!("/question/{request_id}/reply");
             self.send_empty(
-                self.client
-                    .post(self.url(&path))
+                self.request(reqwest::Method::POST, self.url(&path))
                     .json(&json!({ "answers": answers })),
             )
             .await
@@ -603,7 +674,8 @@ impl HarnessClient for OpenCodeClient {
     fn reject_question<'a>(&'a self, request_id: &'a str) -> HarnessFuture<'a, ()> {
         Box::pin(async move {
             let path = format!("/question/{request_id}/reject");
-            self.send_empty(self.client.post(self.url(&path))).await
+            self.send_empty(self.request(reqwest::Method::POST, self.url(&path)))
+                .await
         })
     }
 
@@ -615,8 +687,7 @@ impl HarnessClient for OpenCodeClient {
             while !tx.is_closed() {
                 let connect_res = tokio::time::timeout(
                     SSE_CONNECT_TIMEOUT,
-                    self.client
-                        .get(self.url("/event"))
+                    self.request(reqwest::Method::GET, self.url("/event"))
                         .header("Accept", "text/event-stream")
                         .send(),
                 )
@@ -1039,6 +1110,27 @@ mod tests {
         assert!(saw_perm);
         assert!(saw_question);
         assert!(saw_idle);
+    }
+
+    #[test]
+    fn basic_auth_header_uses_local_base64() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"a"), "YQ==");
+        assert_eq!(encode_base64(b"ab"), "YWI=");
+        assert_eq!(encode_base64(b"abc"), "YWJj");
+        assert_eq!(encode_base64(b"hi"), "aGk=");
+        let mut client = OpenCodeClient::new("http://127.0.0.1:9", reqwest::Client::new());
+        assert!(client.auth_header.is_none());
+        client.set_server_auth("a", "b");
+        assert_eq!(client.auth_header.as_deref(), Some("Basic YTpi"));
+        let authed = OpenCodeClient::with_server_auth(
+            "http://127.0.0.1:9/",
+            reqwest::Client::new(),
+            "a",
+            "b",
+        );
+        assert_eq!(authed.base_url(), "http://127.0.0.1:9");
+        assert_eq!(authed.auth_header.as_deref(), Some("Basic YTpi"));
     }
 
     #[test]

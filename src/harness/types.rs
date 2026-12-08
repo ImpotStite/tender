@@ -15,6 +15,8 @@ pub struct ProxyUsageEvent {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
     pub cached_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +33,7 @@ pub struct ProxyHandle {
     pub local_token: String,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
+    connections: std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
 impl ProxyHandle {
@@ -39,12 +42,14 @@ impl ProxyHandle {
         local_token: String,
         shutdown: tokio::sync::oneshot::Sender<()>,
         task: tokio::task::JoinHandle<()>,
+        connections: std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     ) -> Self {
         Self {
             port,
             local_token,
             shutdown: Some(shutdown),
             task: Some(task),
+            connections,
         }
     }
 
@@ -53,11 +58,23 @@ impl ProxyHandle {
     }
 
     pub fn stop(&mut self) {
+        self.abort_connections();
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }
         if let Some(task) = self.task.take() {
             task.abort();
+        }
+        self.abort_connections();
+    }
+
+    fn abort_connections(&self) {
+        let mut guard = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        for handle in guard.drain(..) {
+            handle.abort();
         }
     }
 }

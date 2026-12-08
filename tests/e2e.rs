@@ -408,7 +408,14 @@ fn e2e_agent_full_loop_ui_modals_handoff_and_export() {
     assert!(md.contains("<summary>src/lib.rs (+1/-1)</summary>"));
 
     // Run /handoff -> resets session/diffs/tools, creates new OpenCode session, sends prompt_async.
+    // Session creation is asynchronous so the canvas stays put until the reply is drained.
     app.run_handoff("Verify everything");
+    let handoff_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < handoff_deadline && app.agent.session_id.as_deref() == Some("ses_e2e_1")
+    {
+        app.drain();
+        std::thread::sleep(Duration::from_millis(15));
+    }
     assert_ne!(app.agent.session_id.as_deref(), Some("ses_e2e_1"));
     assert!(app.agent.tools.is_empty());
     assert!(app.agent.diffs.is_empty());

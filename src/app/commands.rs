@@ -29,7 +29,11 @@ impl App {
                 } else {
                     self.enter_agent_mode(crate::harness::types::AgentMode::Build);
                     if self.agent.mode.is_agent() {
-                        self.send(arg.to_string());
+                        if self.streaming || self.agent_hold_events {
+                            self.queue_outgoing(arg.to_string());
+                        } else {
+                            self.send(arg.to_string());
+                        }
                     }
                 }
             }
@@ -306,11 +310,14 @@ impl App {
             "/search" | "/recherche" | "/cherche" => self.open_search(arg),
             "/regen" | "/retry" | "/regenerate" => self.regenerate(),
             "/undo" | "/rewind" => {
+                self.history_pos = None;
                 if self.agent.mode.is_agent() {
+                    self.discard_queue();
                     self.revert_agent_turn();
                     return;
                 }
                 self.stop();
+                self.discard_queue();
                 let Some(pos) = self.messages.iter().rposition(|msg| msg.kind == Kind::User) else {
                     self.push(Message::error("There is no message to undo."));
                     return;
@@ -361,6 +368,9 @@ impl App {
                 if self.agent.mode.is_agent() {
                     self.fork_agent_session();
                     return;
+                }
+                if self.streaming {
+                    self.stop();
                 }
                 let mut forked =
                     Conversation::new_with_system_prompt(&self.model, self.conv.system_prompt());

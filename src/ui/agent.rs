@@ -14,6 +14,64 @@ fn sanitize_single_line(s: &str, max_w: usize) -> String {
     clip(&collapsed, max_w)
 }
 
+fn clamp_line(line: Line<'static>, width: usize) -> Line<'static> {
+    let mut spans = line.spans;
+    loop {
+        let total: usize = spans
+            .iter()
+            .map(|span| display_width(span.content.as_ref()))
+            .sum();
+        if total <= width || spans.is_empty() {
+            break;
+        }
+        let over = total - width;
+        let Some(idx) = spans
+            .iter()
+            .rposition(|span| display_width(span.content.as_ref()) > 0)
+        else {
+            break;
+        };
+        let w = display_width(spans[idx].content.as_ref());
+        let keep = w.saturating_sub(over);
+        let style = spans[idx].style;
+        if keep == 0 {
+            spans.remove(idx);
+            continue;
+        }
+        let next = clip(spans[idx].content.as_ref(), keep);
+        if display_width(&next) >= w {
+            spans.remove(idx);
+            continue;
+        }
+        spans[idx] = Span::styled(next, style);
+    }
+    Line::from(spans)
+}
+
+fn clamp_lines(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
+    lines
+        .into_iter()
+        .map(|line| clamp_line(line, width))
+        .collect()
+}
+
+fn clip_parts_to_budget(parts: &mut [String], budget: usize) {
+    let mut used: usize = parts.iter().map(|part| display_width(part)).sum();
+    if used <= budget {
+        return;
+    }
+    for part in parts.iter_mut().rev() {
+        if used <= budget {
+            break;
+        }
+        let w = display_width(part);
+        let keep = w.saturating_sub(used - budget);
+        let next = clip(part, keep);
+        used = used - w + display_width(&next);
+        *part = next;
+    }
+}
+
 fn status_glyph(status: ToolCallStatus, theme: &Theme) -> (&'static str, Color) {
     match status {
         ToolCallStatus::Pending => ("○", theme.muted),
@@ -100,10 +158,10 @@ pub fn render_tool_card(
     width: usize,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
-    let safe_w = width.max(8);
+    let safe_w = width.max(1);
     let (glyph, glyph_color) = status_glyph(item.status, theme);
     let fold = if expanded { "▾" } else { "▸" };
-    let dur = format_duration(item.started_ms, item.ended_ms)
+    let mut dur = format_duration(item.started_ms, item.ended_ms)
         .map(|d| format!(" ({d})"))
         .unwrap_or_default();
 
@@ -113,22 +171,34 @@ pub fn render_tool_card(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(&item.input_summary);
 
-    let prefix_w =
-        2 + display_width(fold) + 1 + display_width(glyph) + 1 + display_width(&item.tool) + 1;
-    let tail_w = display_width(&dur);
-    let avail = safe_w.saturating_sub(prefix_w + tail_w).max(4);
-    let summary = if summary_src.is_empty() {
+    let lead = "  ";
+    let fold_s = format!("{fold} ");
+    let glyph_s = format!("{glyph} ");
+    let fixed = display_width(lead) + display_width(&fold_s) + display_width(&glyph_s);
+    let rest = safe_w.saturating_sub(fixed);
+    let tool_s = clip(&item.tool, rest);
+    let after_tool = rest.saturating_sub(display_width(&tool_s));
+    if display_width(&dur) > after_tool {
+        dur = clip(&dur, after_tool);
+    }
+    let summary_budget = after_tool.saturating_sub(display_width(&dur));
+    let summary = if summary_src.is_empty() || summary_budget <= 1 {
         String::new()
     } else {
-        format!(" {}", sanitize_single_line(summary_src, avail))
+        let text = sanitize_single_line(summary_src, summary_budget - 1);
+        if text.is_empty() {
+            String::new()
+        } else {
+            format!(" {text}")
+        }
     };
 
     let header = Line::from(vec![
-        Span::styled("  ", Style::default()),
-        Span::styled(format!("{fold} "), Style::default().fg(theme.muted)),
-        Span::styled(format!("{glyph} "), Style::default().fg(glyph_color)),
+        Span::styled(lead.to_string(), Style::default()),
+        Span::styled(fold_s, Style::default().fg(theme.muted)),
+        Span::styled(glyph_s, Style::default().fg(glyph_color)),
         Span::styled(
-            item.tool.clone(),
+            tool_s,
             Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
         ),
         Span::styled(summary, Style::default().fg(theme.muted)),
@@ -137,10 +207,10 @@ pub fn render_tool_card(
 
     let mut lines = vec![header];
     if !expanded {
-        return lines;
+        return clamp_lines(lines, safe_w);
     }
 
-    let body_w = safe_w.saturating_sub(6).max(4);
+    let body_w = safe_w.saturating_sub(6).max(1);
     if !item.input_detail.trim().is_empty() {
         for wrapped in wrap_words(&item.input_detail, body_w).into_iter().take(6) {
             lines.push(Line::from(vec![
@@ -191,7 +261,7 @@ pub fn render_tool_card(
         }
     }
 
-    lines
+    clamp_lines(lines, safe_w)
 }
 
 pub fn render_diff_block(
@@ -200,7 +270,7 @@ pub fn render_diff_block(
     width: usize,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
-    let safe_w = width.max(8);
+    let safe_w = width.max(1);
     let fold = if expanded { "▾" } else { "▸" };
     let status_tag = diff
         .status
@@ -208,26 +278,31 @@ pub fn render_diff_block(
         .filter(|s| !s.is_empty())
         .map(|s| format!(" [{s}]"))
         .unwrap_or_default();
-    let counts = format!(" +{} -{}", diff.additions, diff.deletions);
-    let fixed_w = 4 + display_width(&status_tag) + display_width(&counts) + 4;
-    let file_label = clip(&diff.file, safe_w.saturating_sub(fixed_w).max(6));
+    let plus_s = format!(" +{}", diff.additions);
+    let minus_s = format!(" -{}", diff.deletions);
+    let fold_s = format!("{fold} ");
+    let fixed = display_width("  ") + display_width(&fold_s);
+    let rest = safe_w.saturating_sub(fixed);
+    let mut tail = [status_tag, plus_s, minus_s];
+    let tail_w: usize = tail.iter().map(|part| display_width(part)).sum();
+    let file_label = if tail_w >= rest {
+        clip_parts_to_budget(&mut tail, rest);
+        String::new()
+    } else {
+        clip(&diff.file, rest - tail_w)
+    };
+    let [status_tag, plus_s, minus_s] = tail;
 
     let mut lines = vec![Line::from(vec![
         Span::styled("  ", Style::default()),
-        Span::styled(format!("{fold} "), Style::default().fg(theme.muted)),
+        Span::styled(fold_s, Style::default().fg(theme.muted)),
         Span::styled(
             file_label,
             Style::default().fg(theme.cyan).add_modifier(Modifier::BOLD),
         ),
         Span::styled(status_tag, Style::default().fg(theme.muted)),
-        Span::styled(
-            format!(" +{}", diff.additions),
-            Style::default().fg(theme.green),
-        ),
-        Span::styled(
-            format!(" -{}", diff.deletions),
-            Style::default().fg(theme.red),
-        ),
+        Span::styled(plus_s, Style::default().fg(theme.green)),
+        Span::styled(minus_s, Style::default().fg(theme.red)),
     ])];
 
     if expanded && !diff.patch.trim().is_empty() {
@@ -240,29 +315,47 @@ pub fn render_diff_block(
             theme,
         );
     }
-    lines
+    clamp_lines(lines, safe_w)
 }
 
 pub fn render_subagents(items: &[SubagentItem], width: usize, theme: &Theme) -> Vec<Line<'static>> {
-    let safe_w = width.max(8);
+    let safe_w = width.max(1);
     items
         .iter()
         .map(|sub| {
             let (glyph, glyph_color) = status_glyph(sub.status, theme);
-            let prefix_w = 4 + display_width(&sub.agent) + 3;
-            let desc =
-                sanitize_single_line(&sub.description, safe_w.saturating_sub(prefix_w).max(4));
-            Line::from(vec![
-                Span::styled("  ", Style::default()),
-                Span::styled(format!("{glyph} "), Style::default().fg(glyph_color)),
-                Span::styled(
-                    format!("@{}", sub.agent),
-                    Style::default()
-                        .fg(theme.purple)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(format!(" {desc}"), Style::default().fg(theme.muted)),
-            ])
+            let glyph_s = format!("{glyph} ");
+            let fixed = display_width("  ") + display_width(&glyph_s);
+            let rest = safe_w.saturating_sub(fixed);
+            let mut agent_s = format!("@{}", sub.agent);
+            if display_width(&agent_s) > rest {
+                agent_s = clip(&agent_s, rest);
+            }
+            let desc_budget = rest.saturating_sub(display_width(&agent_s));
+            let desc = if sub.description.trim().is_empty() || desc_budget <= 1 {
+                String::new()
+            } else {
+                let text = sanitize_single_line(&sub.description, desc_budget - 1);
+                if text.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {text}")
+                }
+            };
+            clamp_line(
+                Line::from(vec![
+                    Span::styled("  ", Style::default()),
+                    Span::styled(glyph_s, Style::default().fg(glyph_color)),
+                    Span::styled(
+                        agent_s,
+                        Style::default()
+                            .fg(theme.purple)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(desc, Style::default().fg(theme.muted)),
+                ]),
+                safe_w,
+            )
         })
         .collect()
 }
@@ -394,5 +487,63 @@ mod tests {
             &theme,
         );
         assert_eq!(gauge_crit.spans[1].style.fg, Some(theme.red));
+    }
+
+    fn line_cols(line: &Line<'_>) -> usize {
+        line.spans
+            .iter()
+            .map(|span| crate::text::display_width(span.content.as_ref()))
+            .sum()
+    }
+
+    #[test]
+    fn headers_stay_within_width_when_the_floor_would_overflow() {
+        let theme = Theme::get(ThemeId::DEFAULT);
+        let tool = ToolCallItem {
+            id: "call_long".into(),
+            message_id: "msg".into(),
+            tool: "edit_a_very_long_tool_name".into(),
+            title: Some("src/a/very/long/path/that/must/shrink.rs".into()),
+            status: ToolCallStatus::Completed,
+            input_summary: "src/a/very/long/path/that/must/shrink.rs".into(),
+            input_detail: String::new(),
+            output: None,
+            diff: None,
+            error: None,
+            started_ms: Some(1),
+            ended_ms: Some(4_200),
+        };
+        let diff = FileDiff {
+            file: "src/a/very/long/path/that/must/shrink.rs".into(),
+            patch: String::new(),
+            additions: 120,
+            deletions: 80,
+            status: Some("modified".into()),
+        };
+        let subagents = vec![SubagentItem {
+            id: "sub".into(),
+            agent: "explore_repository_deeply".into(),
+            description: "Walk every directory and summarize the layout".into(),
+            status: ToolCallStatus::Running,
+        }];
+        for width in [8usize, 20, 40] {
+            for line in render_tool_card(&tool, false, width, &theme) {
+                assert!(
+                    line_cols(&line) <= width,
+                    "tool header {}",
+                    line_cols(&line)
+                );
+            }
+            for line in render_diff_block(&diff, false, width, &theme) {
+                assert!(
+                    line_cols(&line) <= width,
+                    "diff header {}",
+                    line_cols(&line)
+                );
+            }
+            for line in render_subagents(&subagents, width, &theme) {
+                assert!(line_cols(&line) <= width, "subagent {}", line_cols(&line));
+            }
+        }
     }
 }

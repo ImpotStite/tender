@@ -68,28 +68,62 @@ impl App {
                 self.push(Message::error("There is no response to regenerate."));
                 return;
             };
-            if let (Some(sid), Some(rt)) = (self.agent.session_id.clone(), self.agent_rt.as_ref()) {
-                let client = rt.client.clone();
-                if let Ok(msgs) = self.rt.block_on(client.get_messages(&sid)) {
-                    if let Some(last_user) = msgs
+            let sid = self.agent.session_id.clone();
+            let endpoints = self
+                .agent_rt
+                .as_ref()
+                .map(|rt| (rt.client.clone(), rt.op_tx.clone()));
+            if let (Some(sid), Some((client, op_tx))) = (sid, endpoints) {
+                let gen = self.agent_op_gen;
+                let task_prompt = prompt.clone();
+                let job = self.rt.spawn(async move {
+                    let msgs = match client.get_messages(&sid).await {
+                        Ok(msgs) => msgs,
+                        Err(err) => {
+                            let _ = op_tx.send(super::agent::AgentOp::OperationFailed(err));
+                            return;
+                        }
+                    };
+                    let Some(last_user) = msgs
                         .iter()
                         .rev()
                         .find(|m| m.role == crate::harness::types::AgentRole::User)
-                    {
-                        if self.rt.block_on(client.revert(&sid, &last_user.id)).is_ok() {
-                            let remaining = self
-                                .rt
-                                .block_on(client.get_messages(&sid))
-                                .unwrap_or_default();
-                            let diffs = self
-                                .rt
-                                .block_on(client.get_diff(&sid, None))
-                                .unwrap_or_default();
-                            self.apply_agent_messages_and_diffs(remaining, diffs);
-                            self.recompute_agent_gauge_from_messages();
-                        }
+                    else {
+                        let _ = op_tx.send(super::agent::AgentOp::OperationFailed(
+                            "There is no turn to undo in this Agent session.".to_string(),
+                        ));
+                        return;
+                    };
+                    let user_id = last_user.id.clone();
+                    if let Err(err) = client.revert(&sid, &user_id).await {
+                        let _ = op_tx.send(super::agent::AgentOp::OperationFailed(err));
+                        return;
                     }
+                    let remaining = match client.get_messages(&sid).await {
+                        Ok(msgs) => msgs,
+                        Err(err) => {
+                            let _ = op_tx.send(super::agent::AgentOp::OperationFailed(err));
+                            return;
+                        }
+                    };
+                    let diffs = match client.get_diff(&sid, None).await {
+                        Ok(diffs) => diffs,
+                        Err(err) => {
+                            let _ = op_tx.send(super::agent::AgentOp::OperationFailed(err));
+                            return;
+                        }
+                    };
+                    let _ = op_tx.send(super::agent::AgentOp::RegenReady {
+                        gen,
+                        prompt: task_prompt,
+                        remaining,
+                        diffs,
+                    });
+                });
+                if let Some(rt) = self.agent_rt.as_mut() {
+                    rt.pending_ops.push(job);
                 }
+                return;
             }
             self.cache_width = 0;
             self.send_agent_prompt(prompt);
@@ -185,13 +219,16 @@ impl App {
         }
         let removed = api::trim_chat_messages(
             &mut payload,
-            api::prompt_budget(&self.model, self.max_tokens),
+            api::prompt_budget_with_overrides(&self.model, self.max_tokens, &self.model_overrides),
         );
         if removed > 0 {
             self.push(Message::note(format!(
                 "{} omitted to fit within the {}-token context window.",
                 crate::ui::plural(removed, "older message", "older messages"),
-                crate::ui::format_int(api::context_window_for(&self.model))
+                crate::ui::format_int(api::context_window_for_with_overrides(
+                    &self.model,
+                    &self.model_overrides,
+                )),
             )));
         }
 
@@ -412,19 +449,24 @@ impl App {
                 self.interrupt_pending = false;
                 self.stream_truncated = false;
                 self.think.reset();
-                self.record(true);
-                if let Some(message_slot) = self.pending_assistant() {
+                let followup = if let Some(message_slot) = self.pending_assistant() {
                     message_slot.pending = false;
                     if message_slot.body.trim().is_empty()
                         && message_slot.reasoning.trim().is_empty()
                     {
                         message_slot.kind = Kind::Error;
                         message_slot.body = message;
+                        None
                     } else {
                         message_slot.partial = true;
-                        self.push(Message::error(message));
+                        Some(message)
                     }
                 } else {
+                    self.push(Message::error(message));
+                    None
+                };
+                self.record(true);
+                if let Some(message) = followup {
                     self.push(Message::error(message));
                 }
                 self.discard_queue();
@@ -514,6 +556,13 @@ impl App {
         if self.stick {
             self.scroll = usize::MAX;
         }
+    }
+
+    pub(super) fn queue_outgoing(&mut self, text: String) {
+        self.message_queue.push_back(text.clone());
+        self.messages.push(Message::queued(text));
+        self.cache_width = 0;
+        self.stick = true;
     }
 
     pub(super) fn discard_queue(&mut self) {

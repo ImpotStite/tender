@@ -1,7 +1,10 @@
 use serde_json::{json, Value};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+use std::time::Duration;
 use time::macros::format_description;
 
 use crate::api::{self, EFFORTS, SYSTEM};
@@ -141,6 +144,7 @@ pub struct Conversation {
     pub effort: String,
     pub workspace: String,
     pub updated: String,
+    pub path: PathBuf,
 }
 
 #[derive(Clone, Debug)]
@@ -367,6 +371,7 @@ impl Conversation {
             effort: String::new(),
             workspace: String::new(),
             updated: created,
+            path: PathBuf::new(),
         }
     }
 
@@ -392,10 +397,52 @@ pub fn save(conv: &mut Conversation) -> Result<(), String> {
     write_conversation(conv, &dir())
 }
 
+fn other_conversation_has_id(folder: &Path, id: &str, own: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        if path == own {
+            continue;
+        }
+        let Ok(raw) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_slice::<Value>(&raw) else {
+            continue;
+        };
+        let Some(found) = value.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if file_component(found) == id {
+            return true;
+        }
+    }
+    false
+}
+
+fn conversation_save_path(folder: &Path, conv: &Conversation) -> PathBuf {
+    let expected = format!("{}.json", conv.id);
+    let name_matches =
+        conv.path.file_name().and_then(|name| name.to_str()) == Some(expected.as_str());
+    if conv.path.parent() == Some(folder) && name_matches {
+        conv.path.clone()
+    } else {
+        folder.join(expected)
+    }
+}
+
 fn write_conversation(conv: &mut Conversation, folder: &Path) -> Result<(), String> {
     fs::create_dir_all(folder)
         .map_err(|err| format!("Could not create {}: {err}", folder.display()))?;
     conv.id = file_component(&conv.id);
+    if other_conversation_has_id(folder, &conv.id, &conv.path) {
+        conv.id = free_id(conv.id.clone());
+    }
     conv.updated = now_display();
     if conv.updated.is_empty() {
         conv.updated = conv.created.clone();
@@ -439,8 +486,10 @@ fn write_conversation(conv: &mut Conversation, folder: &Path) -> Result<(), Stri
     });
     let bytes = serde_json::to_vec_pretty(&data)
         .map_err(|err| format!("Could not prepare the save: {err}"))?;
-    let path = folder.join(format!("{}.json", conv.id));
-    write_atomic(&path, &bytes)
+    let path = conversation_save_path(folder, conv);
+    write_atomic(&path, &bytes)?;
+    conv.path = path;
+    Ok(())
 }
 
 /// Writes through a temporary file with owner-only permissions on Unix so a crash mid-write
@@ -494,20 +543,23 @@ pub fn list() -> Vec<Listed> {
         if path.file_name().and_then(|value| value.to_str()) == Some("config.json") {
             continue;
         }
-        let Ok(raw) = fs::read(&path) else {
-            continue;
-        };
-        let Ok(value) = serde_json::from_slice::<Value>(&raw) else {
-            continue;
-        };
-        if !value.is_object() {
-            continue;
-        }
         let stem = path
             .file_stem()
             .and_then(|value| value.to_str())
             .unwrap_or("conv")
             .to_string();
+        let Ok(raw) = fs::read(&path) else {
+            found.push(unreadable_entry(&path, &stem));
+            continue;
+        };
+        let Ok(value) = serde_json::from_slice::<Value>(&raw) else {
+            found.push(unreadable_entry(&path, &stem));
+            continue;
+        };
+        if !value.is_object() {
+            found.push(unreadable_entry(&path, &stem));
+            continue;
+        }
         let id = value
             .get("id")
             .and_then(Value::as_str)
@@ -549,6 +601,19 @@ pub fn list() -> Vec<Listed> {
     }
     found.sort_by(cmp_activity);
     found
+}
+
+fn unreadable_entry(path: &Path, stem: &str) -> Listed {
+    let created = stem.replace('_', " ");
+    let updated = file_activity(path).unwrap_or_else(|| created.clone());
+    Listed {
+        id: stem.to_string(),
+        created,
+        updated,
+        title: "(unreadable)".to_string(),
+        count: 0,
+        path: path.to_path_buf(),
+    }
 }
 
 fn cmp_activity(left: &Listed, right: &Listed) -> std::cmp::Ordering {
@@ -656,6 +721,7 @@ pub fn load(path: &Path) -> Option<Conversation> {
             .unwrap_or("")
             .to_string(),
         updated,
+        path: path.to_path_buf(),
     };
     let auto = title_of(&conv);
     if !conv.title_custom
@@ -902,31 +968,86 @@ pub fn load_settings() -> Value {
     }
 }
 
+pub fn settings_load_error() -> Option<String> {
+    let path = config_path();
+    match fs::read(&path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => Some(format!("Could not read {}: {err}", path.display())),
+        Ok(raw) => match serde_json::from_slice::<Value>(&raw) {
+            Ok(value) if value.is_object() => None,
+            Ok(_) => Some(format!(
+                "Settings in {} are not a JSON object.",
+                path.display()
+            )),
+            Err(err) => Some(format!("Could not read {}: {err}", path.display())),
+        },
+    }
+}
+
+pub fn config_is_corrupt() -> bool {
+    settings_load_error().is_some()
+}
+
 pub fn save_settings(value: &Value) -> Result<(), String> {
     let Some(patch) = value.as_object() else {
         return Err("Settings must be a JSON object.".to_string());
     };
     let path = config_path();
-    let mut current = match fs::read(&path) {
-        Ok(raw) => serde_json::from_slice::<Value>(&raw)
-            .map_err(|err| format!("Could not read {}: {err}", path.display()))?,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => json!({}),
-        Err(err) => return Err(format!("Could not read {}: {err}", path.display())),
-    };
-    let Some(base) = current.as_object_mut() else {
-        return Err(format!(
-            "Settings in {} must be a JSON object.",
-            path.display()
-        ));
-    };
-    for (key, item) in patch {
-        base.insert(key.clone(), item.clone());
+    let lock_path = path.with_file_name("config.json.lock");
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("Could not create {}: {err}", parent.display()))?;
     }
-    let bytes = serde_json::to_vec_pretty(&current)
-        .map_err(|err| format!("Could not encode settings: {err}"))?;
-    fs::create_dir_all(base_dir())
-        .map_err(|err| format!("Could not create {}: {err}", base_dir().display()))?;
-    write_atomic(&path, &bytes)
+    let mut locked = false;
+    let result = (|| -> Result<(), String> {
+        acquire_settings_lock(&lock_path)?;
+        locked = true;
+        let mut current = read_settings_for_merge(&path)?;
+        let Some(base) = current.as_object_mut() else {
+            return Err(format!(
+                "Settings in {} must be a JSON object.",
+                path.display()
+            ));
+        };
+        for (key, item) in patch {
+            base.insert(key.clone(), item.clone());
+        }
+        let bytes = serde_json::to_vec_pretty(&current)
+            .map_err(|err| format!("Could not encode settings: {err}"))?;
+        write_atomic(&path, &bytes)
+    })();
+    if locked {
+        let _ = fs::remove_file(&lock_path);
+    }
+    result
+}
+
+fn acquire_settings_lock(lock_path: &Path) -> Result<(), String> {
+    for _ in 0..20 {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(lock_path)
+        {
+            Ok(_) => return Ok(()),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => return Err(format!("Could not lock settings: {err}")),
+        }
+    }
+    Err("Could not lock settings.".to_string())
+}
+
+fn read_settings_for_merge(path: &Path) -> Result<Value, String> {
+    match fs::read(path) {
+        Ok(raw) => match serde_json::from_slice::<Value>(&raw) {
+            Ok(value) if value.is_object() => Ok(value),
+            _ => Ok(json!({})),
+        },
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(json!({})),
+        Err(err) => Err(format!("Could not read {}: {err}", path.display())),
+    }
 }
 
 #[cfg(test)]
@@ -1213,5 +1334,77 @@ mod tests {
         assert!(agent_md.contains("````json\n```rs\nfn a() {}\n```\n````"));
         assert!(agent_md.contains("````text\n```text\nhi\n```\n````"));
         let _ = fs::remove_dir_all(&folder);
+    }
+
+    fn conversation_fixture(id: &str, title: &str) -> String {
+        format!(
+            r#"{{"id":"{id}","created":"2020-01-01 00:00:00","model":"m","title":"{title}","title_custom":true,"messages":[{{"role":"system","content":"sys"}},{{"role":"user","content":"hi"}}]}}"#
+        )
+    }
+
+    #[test]
+    fn save_does_not_replace_a_different_file_with_the_same_id() {
+        let folder = dir();
+        fs::create_dir_all(&folder).unwrap();
+        let id = format!("auditdup{}", std::process::id());
+        let first_path = folder.join(format!("{id}.json"));
+        let second_path = folder.join(format!("{id}-copy.json"));
+        let first = conversation_fixture(&id, "first-title");
+        fs::write(&first_path, &first).unwrap();
+        fs::write(&second_path, conversation_fixture(&id, "second-title")).unwrap();
+        let before = fs::read(&first_path).unwrap();
+        let mut conv = load(&second_path).expect("second conversation");
+        assert_eq!(conv.path, second_path);
+        save(&mut conv).unwrap();
+        assert_eq!(fs::read(&first_path).unwrap(), before);
+        assert_ne!(conv.id, id);
+        let written = fs::read_to_string(folder.join(format!("{}.json", conv.id))).unwrap();
+        assert!(written.contains("second-title"));
+        let _ = fs::remove_file(&first_path);
+        let _ = fs::remove_file(&second_path);
+        let _ = fs::remove_file(folder.join(format!("{}.json", conv.id)));
+    }
+
+    #[test]
+    fn list_shows_unreadable_json() {
+        let folder = dir();
+        fs::create_dir_all(&folder).unwrap();
+        let stem = format!("unreadable-{}", std::process::id());
+        let path = folder.join(format!("{stem}.json"));
+        fs::write(&path, b"{not json").unwrap();
+        let item = list().into_iter().find(|item| item.id == stem).unwrap();
+        assert_eq!(item.title, "(unreadable)");
+        assert!(load(&path).is_none());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_settings_merges_a_key_and_replaces_corrupt_json() {
+        let path = config_path();
+        let lock_path = path.with_file_name("config.json.lock");
+        let _ = fs::create_dir_all(path.parent().unwrap());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&lock_path);
+        assert!(!config_is_corrupt());
+        assert!(settings_load_error().is_none());
+
+        fs::write(&path, r#"{"keep":1}"#).unwrap();
+        save_settings(&json!({"extra": true})).unwrap();
+        assert!(!lock_path.exists());
+        let merged = load_settings();
+        assert_eq!(merged["keep"], 1);
+        assert_eq!(merged["extra"], true);
+
+        fs::write(&path, b"not-json").unwrap();
+        assert!(config_is_corrupt());
+        let err = settings_load_error().unwrap();
+        assert!(err.contains("Could not read"));
+        assert!(load_settings().as_object().unwrap().is_empty());
+        save_settings(&json!({"theme": "ink"})).unwrap();
+        assert!(!config_is_corrupt());
+        assert_eq!(load_settings()["theme"], "ink");
+        assert!(load_settings().get("keep").is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&lock_path);
     }
 }

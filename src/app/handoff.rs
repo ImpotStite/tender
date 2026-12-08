@@ -2,7 +2,9 @@ use std::time::Instant;
 
 use super::{Kind, Message};
 use crate::app::App;
-use crate::harness::types::{FileDiff, HarnessClient, ToolCallItem, ToolCallStatus};
+use crate::harness::types::{
+    AgentSessionSummary, FileDiff, HarnessClient, ToolCallItem, ToolCallStatus,
+};
 use crate::text::one_line;
 
 fn status_label(status: ToolCallStatus) -> &'static str {
@@ -102,25 +104,40 @@ impl App {
             &self.agent.tools,
             extra_goal,
         );
-        if self.agent_startup_job.is_some() {
-            let _ = self.ensure_agent_started();
-        }
-
-        let Some(client) = self.agent_rt.as_ref().map(|rt| rt.client.clone()) else {
-            self.reset_agent_canvas();
-            self.messages.push(Message::user(summary));
-            self.push(Message::note("Handoff summary prepared in fresh session."));
+        if self
+            .agent_startup_job
+            .as_ref()
+            .is_some_and(|job| !job.is_finished())
+            || self.agent_rt.is_none()
+        {
+            self.push(Message::error("The agent harness is not started."));
             return;
-        };
-
-        let created = match self.rt.block_on(client.create_session(Some("Handoff"))) {
-            Ok(session) => session,
-            Err(err) => {
-                self.push(Message::error(format!("Handoff failed: {err}")));
+        }
+        let (client, op_tx) = {
+            let Some(rt) = self.agent_rt.as_ref() else {
+                self.push(Message::error("The agent harness is not started."));
                 return;
-            }
+            };
+            (rt.client.clone(), rt.op_tx.clone())
         };
+        let job = self.rt.spawn(async move {
+            match client.create_session(Some("Handoff")).await {
+                Ok(session) => {
+                    let _ = op_tx.send(super::agent::AgentOp::HandoffReady { summary, session });
+                }
+                Err(err) => {
+                    let _ = op_tx.send(super::agent::AgentOp::OperationFailed(format!(
+                        "Handoff failed: {err}"
+                    )));
+                }
+            }
+        });
+        if let Some(rt) = self.agent_rt.as_mut() {
+            rt.pending_ops.push(job);
+        }
+    }
 
+    pub(crate) fn start_handoff_turn(&mut self, summary: String, created: AgentSessionSummary) {
         self.reset_agent_canvas();
         if !self.agent.mode.is_agent() {
             self.agent.mode = crate::harness::types::AgentMode::Build;
@@ -153,6 +170,7 @@ impl App {
         let Some(ref mut rt) = self.agent_rt else {
             return;
         };
+        let client = rt.client.clone();
         let op_tx = rt.op_tx.clone();
         let job = self.rt.spawn(async move {
             if let Err(err) = client.send_prompt(&sid, req).await {
@@ -172,7 +190,9 @@ mod tests {
 
     use super::*;
     use crate::harness::opencode::OpenCodeClient;
-    use crate::harness::types::{AgentMode, ContextGauge, FileDiff, ToolCallItem, ToolCallStatus};
+    use crate::harness::types::{
+        AgentMode, AgentSessionSummary, ContextGauge, FileDiff, ToolCallItem, ToolCallStatus,
+    };
 
     #[test]
     fn builds_structured_handoff_summary_and_resets_session_state() {
@@ -215,12 +235,54 @@ mod tests {
             window_tokens: 262_144,
         };
 
+        let summary = build_handoff_summary(
+            &app.messages,
+            &app.agent.diffs,
+            &app.agent.tools,
+            "Run full CI parity check",
+        );
+        assert!(summary.contains("## Handoff Context"));
+        assert!(summary.contains("Refactor proxy auth"));
+        assert!(summary.contains("`src/proxy.rs` (+12/-3)"));
+        assert!(summary.contains("cargo test proxy"));
+        assert!(summary.contains("Run full CI parity check"));
+
         app.run_handoff("Run full CI parity check");
+        assert_eq!(app.agent.gauge.used_tokens, 210_000);
+        assert_eq!(app.agent.diffs.len(), 1);
+        assert_eq!(app.agent.tools.len(), 1);
+        assert!(app.messages.iter().any(|m| m.kind == Kind::Error));
+        assert!(app
+            .messages
+            .iter()
+            .any(|m| m.body.contains("Refactor proxy auth")));
+
+        app.start_handoff_turn(
+            summary.clone(),
+            AgentSessionSummary {
+                id: "ses_h".into(),
+                title: "Handoff".into(),
+                directory: ".".into(),
+                parent_id: None,
+                created_ms: 0,
+                updated_ms: 0,
+                cost: 0.0,
+                tokens_in: 0,
+                tokens_out: 0,
+                tokens_cached: 0,
+            },
+        );
         assert_eq!(app.agent.gauge.used_tokens, 0);
         assert!(app.agent.diffs.is_empty());
         assert!(app.agent.tools.is_empty());
-        assert_eq!(app.messages.len(), 1);
-        let text = &app.messages[0].body;
+        assert_eq!(app.agent.session_id.as_deref(), Some("ses_h"));
+        let text = &app
+            .messages
+            .iter()
+            .find(|m| m.kind == Kind::User)
+            .expect("handoff user")
+            .body;
+        assert_eq!(text, &summary);
         assert!(text.contains("## Handoff Context"));
         assert!(text.contains("Refactor proxy auth"));
         assert!(text.contains("`src/proxy.rs` (+12/-3)"));

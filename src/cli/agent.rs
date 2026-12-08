@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::unbounded_channel;
@@ -89,19 +90,63 @@ pub(crate) fn parse_agent_once_args(args: &[String]) -> Result<AgentOnceArgs, St
 
 fn cli_permission_decision(
     permission: &str,
+    paths: &[String],
+    workspace: &Path,
     allow_edits: bool,
     yolo: bool,
 ) -> (PermissionDecision, Option<&'static str>) {
     if yolo {
         return (PermissionDecision::Always, None);
     }
-    if allow_edits && matches!(permission, "edit" | "write" | "patch" | "multiedit") {
+    if allow_edits
+        && matches!(permission, "edit" | "write" | "patch" | "multiedit")
+        && edit_paths_confined(paths, workspace)
+    {
         return (PermissionDecision::Once, None);
     }
     (
         PermissionDecision::Reject,
         Some("Denied by CLI permission policy"),
     )
+}
+
+fn edit_paths_confined(paths: &[String], workspace: &Path) -> bool {
+    let root = resolve_for_confinement(workspace);
+    let mut saw_path = false;
+    for raw in paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        saw_path = true;
+        let resolved = resolve_for_confinement(&workspace.join(trimmed));
+        if !resolved.starts_with(&root) {
+            return false;
+        }
+    }
+    saw_path
+}
+
+fn resolve_for_confinement(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                }
+            }
+            Component::Normal(part) => {
+                out.push(part);
+                if let Ok(canon) = out.canonicalize() {
+                    out = canon;
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 pub(crate) fn run(args: &AgentOnceArgs, prompt: &str) -> i32 {
@@ -182,7 +227,7 @@ pub(crate) fn run(args: &AgentOnceArgs, prompt: &str) -> i32 {
     let xdg_config_override = Some(run_dir.join("xdg_config"));
     let spawn_opts = SpawnOptions {
         binary_override,
-        workspace,
+        workspace: workspace.clone(),
         config_root,
         xdg_config_override,
         ephemeral_run_dir: Some(run_dir),
@@ -203,7 +248,12 @@ pub(crate) fn run(args: &AgentOnceArgs, prompt: &str) -> i32 {
             }
         };
 
-        let client = OpenCodeClient::new(process.base_url(), http);
+        let client = OpenCodeClient::with_server_auth(
+            process.base_url(),
+            http,
+            "opencode",
+            &process.server_password,
+        );
         let (event_tx, mut event_rx) = unbounded_channel();
         let sse_client = client.clone();
         let sse_job = tokio::spawn(async move {
@@ -308,18 +358,42 @@ pub(crate) fn run(args: &AgentOnceArgs, prompt: &str) -> i32 {
                             }
                         }
                         AgentEvent::PermissionAsked(req) if req.session_id == sid => {
+                            let mut paths = req.patterns.clone();
+                            if let Some(path) = req.filepath.clone() {
+                                paths.push(path);
+                            }
                             let (decision, msg) = cli_permission_decision(
                                 &req.permission,
+                                &paths,
+                                &workspace,
                                 args.allow_edits,
                                 args.yolo,
                             );
-                            if let Err(err) = client.reply_permission(&req.id, decision, msg).await {
+                            let replied = tokio::select! {
+                                _ = &mut ctrl_c => {
+                                    if saw_text && !ends_nl {
+                                        println!();
+                                    }
+                                    break 130;
+                                }
+                                res = client.reply_permission(&req.id, decision, msg) => res,
+                            };
+                            if let Err(err) = replied {
                                 eprintln!("{RED}Permission reply failed: {err}{RESET}");
                                 break 1;
                             }
                         }
                         AgentEvent::QuestionAsked(req) if req.session_id == sid => {
-                            if let Err(err) = client.reject_question(&req.id).await {
+                            let rejected = tokio::select! {
+                                _ = &mut ctrl_c => {
+                                    if saw_text && !ends_nl {
+                                        println!();
+                                    }
+                                    break 130;
+                                }
+                                res = client.reject_question(&req.id) => res,
+                            };
+                            if let Err(err) = rejected {
                                 eprintln!("{RED}Question reject failed: {err}{RESET}");
                                 break 1;
                             }
@@ -327,6 +401,10 @@ pub(crate) fn run(args: &AgentOnceArgs, prompt: &str) -> i32 {
                         AgentEvent::SessionIdle { session_id } if session_id == sid => {
                             if saw_text && !ends_nl {
                                 println!();
+                            }
+                            if tool_states.values().any(|status| *status == ToolCallStatus::Error)
+                            {
+                                break 1;
                             }
                             if !saw_text && tool_states.is_empty() {
                                 eprintln!("{RED}Agent finished without output.{RESET}");
@@ -372,4 +450,63 @@ pub(crate) fn run(args: &AgentOnceArgs, prompt: &str) -> i32 {
 
     proxy_handle.stop();
     code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allow_edits_once_only_when_paths_stay_in_workspace() {
+        let dir = std::env::temp_dir().join(format!("tender-perm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("perm dir");
+        let inside = dir.join("note.txt");
+        std::fs::write(&inside, b"x").expect("note");
+
+        let (decision, _) = cli_permission_decision(
+            "edit",
+            &[inside.display().to_string(), "src/new.rs".into()],
+            &dir,
+            true,
+            false,
+        );
+        assert_eq!(decision, PermissionDecision::Once);
+
+        let (decision, _) =
+            cli_permission_decision("write", &["../outside.txt".into()], &dir, true, false);
+        assert_eq!(decision, PermissionDecision::Reject);
+
+        let (decision, _) = cli_permission_decision(
+            "patch",
+            &[std::env::temp_dir().display().to_string()],
+            &dir,
+            true,
+            false,
+        );
+        assert_eq!(decision, PermissionDecision::Reject);
+
+        let (decision, _) = cli_permission_decision("multiedit", &[], &dir, true, false);
+        assert_eq!(decision, PermissionDecision::Reject);
+
+        let (decision, _) = cli_permission_decision("edit", &[String::new()], &dir, true, false);
+        assert_eq!(decision, PermissionDecision::Reject);
+
+        let (decision, _) = cli_permission_decision(
+            "external_directory",
+            &[inside.display().to_string()],
+            &dir,
+            true,
+            false,
+        );
+        assert_eq!(decision, PermissionDecision::Reject);
+
+        let (decision, _) = cli_permission_decision("bash", &["echo hi".into()], &dir, true, false);
+        assert_eq!(decision, PermissionDecision::Reject);
+
+        let (decision, _) = cli_permission_decision("edit", &[], &dir, false, true);
+        assert_eq!(decision, PermissionDecision::Always);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

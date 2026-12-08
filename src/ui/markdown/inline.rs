@@ -1,6 +1,7 @@
 use super::*;
 use crate::text::display_width;
 
+#[cfg(test)]
 pub(in crate::ui) fn inline_spans(text: &str, base_color: Color) -> Vec<Span<'static>> {
     inline_with_links(text, base_color).0
 }

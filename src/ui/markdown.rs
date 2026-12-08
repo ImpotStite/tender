@@ -6,6 +6,7 @@ mod wrap;
 #[cfg(test)]
 pub(super) use code::highlight_code_line;
 use code::{push_code_line, BlockComment};
+#[cfg(test)]
 pub(super) use inline::inline_spans;
 use inline::inline_with_links;
 pub(super) use latex::clean_latex_math;
@@ -31,6 +32,26 @@ fn push_wrapped_inline(
     links: &mut LinkHits,
 ) {
     let (inline, found) = inline_with_links(text, color);
+    push_prepared_inline(
+        lines,
+        first_prefix,
+        cont_prefix,
+        inline,
+        found,
+        wrap_width,
+        links,
+    );
+}
+
+fn push_prepared_inline(
+    lines: &mut Vec<Line<'static>>,
+    first_prefix: Vec<Span<'static>>,
+    cont_prefix: Vec<Span<'static>>,
+    inline: Vec<Span<'static>>,
+    found: Vec<(usize, usize, String)>,
+    wrap_width: usize,
+    links: &mut LinkHits,
+) {
     let wrapped = wrap_styled_spans(inline, &found, wrap_width.max(1));
     let first_w = first_prefix
         .iter()
@@ -177,7 +198,7 @@ pub(super) fn push_markdown(
     width: usize,
     color: Color,
 ) -> (CodeBlocks, LinkHits) {
-    let (blocks, links, _) = push_markdown_folded(lines, body, width, color, &[], true);
+    let (blocks, links, _) = push_markdown_folded(lines, body, width, color, &[], true, None);
     (blocks, links)
 }
 
@@ -188,6 +209,7 @@ pub(super) fn push_markdown_folded(
     color: Color,
     folded_fences: &[usize],
     allow_fold: bool,
+    live_fence: Option<usize>,
 ) -> (CodeBlocks, LinkHits, Vec<(usize, usize)>) {
     let mut in_code = false;
     let mut code_lang = String::new();
@@ -221,7 +243,7 @@ pub(super) fn push_markdown_folded(
                     n += 1;
                     j += 1;
                 }
-                let foldable = allow_fold && n > FOLD_CODE_LINES;
+                let foldable = allow_fold && n > FOLD_CODE_LINES && live_fence != Some(fence_idx);
                 let collapse = foldable && folded_fences.contains(&fence_idx);
                 let shown = FOLD_CODE_PREVIEW_LINES.min(n);
                 let hidden = n.saturating_sub(shown);
@@ -307,6 +329,10 @@ pub(super) fn push_markdown_folded(
             i += 1;
             while i < raw_lines.len() {
                 let line = raw_lines[i].trim();
+                // An unclosed display-math block must not swallow the rest of the message.
+                if line.is_empty() || line.starts_with("```") {
+                    break;
+                }
                 i += 1;
                 let (formula, closed) = match line.strip_suffix(end_marker) {
                     Some(formula) => (formula, true),
@@ -335,7 +361,7 @@ pub(super) fn push_markdown_folded(
                 table_rows.push(cells);
                 i += 1;
             }
-            render_table(lines, &table_rows, width);
+            render_table(lines, &table_rows, width, &mut links);
             continue;
         }
 
@@ -350,17 +376,28 @@ pub(super) fn push_markdown_folded(
                 4 => ("  ▷ ", paint().yellow),
                 _ => ("  · ", paint().purple),
             };
-            let style = Style::default().fg(color).add_modifier(Modifier::BOLD);
-            for (idx, row) in text::wrap_words(heading_text, width.saturating_sub(4))
-                .iter()
-                .enumerate()
-            {
-                let pfx = if idx == 0 { icon } else { "    " };
-                lines.push(Line::from(vec![
-                    Span::styled(pfx, style),
-                    Span::styled(row.clone(), style),
-                ]));
+            let icon_style = Style::default().fg(color).add_modifier(Modifier::BOLD);
+            let (mut inline, found) = inline_with_links(heading_text, color);
+            for span in &mut inline {
+                let is_link = span.style.add_modifier.contains(Modifier::UNDERLINED);
+                let is_code = span.style.bg.is_some();
+                let is_url = span.style.fg == Some(paint().muted) && !is_link;
+                span.style = span.style.add_modifier(Modifier::BOLD);
+                if !is_link && !is_code && !is_url {
+                    span.style = span.style.fg(color);
+                }
             }
+            let icon_span = Span::styled(icon, icon_style);
+            let icon_w = display_width(icon_span.content.as_ref());
+            push_prepared_inline(
+                lines,
+                vec![icon_span],
+                vec![Span::styled(" ".repeat(icon_w), icon_style)],
+                inline,
+                found,
+                width.saturating_sub(icon_w).max(1),
+                &mut links,
+            );
             if hashes == 1 {
                 let hr_len = (display_width(heading_text) + 4)
                     .min(width.saturating_sub(4))
@@ -646,15 +683,15 @@ pub(super) fn is_table_separator(row: &[String]) -> bool {
         })
 }
 
-fn cell_spans(cell: &str, is_header: bool) -> Vec<Span<'static>> {
+fn cell_content(cell: &str, is_header: bool) -> (Vec<Span<'static>>, Vec<(usize, usize, String)>) {
+    let color = if is_header { paint().cyan } else { paint().fg };
+    let (mut spans, links) = inline_with_links(cell, color);
     if is_header {
-        inline_spans(cell, paint().cyan)
-            .into_iter()
-            .map(|span| Span::styled(span.content, span.style.add_modifier(Modifier::BOLD)))
-            .collect()
-    } else {
-        inline_spans(cell, paint().fg)
+        for span in &mut spans {
+            span.style = span.style.add_modifier(Modifier::BOLD);
+        }
     }
+    (spans, links)
 }
 
 fn spans_display_width(spans: &[Span<'_>]) -> usize {
@@ -665,11 +702,23 @@ fn spans_display_width(spans: &[Span<'_>]) -> usize {
 }
 
 fn clip_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
+    clip_spans_with_links(spans, &[], width).0
+}
+
+fn clip_spans_with_links(
+    spans: Vec<Span<'static>>,
+    links: &[(usize, usize, String)],
+    width: usize,
+) -> (Vec<Span<'static>>, Vec<(u16, u16, String)>) {
     if width == 0 {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     if spans_display_width(&spans) <= width {
-        return spans;
+        let mapped = links
+            .iter()
+            .map(|(start, end, url)| (*start as u16, *end as u16, url.clone()))
+            .collect();
+        return (spans, mapped);
     }
     let mut out = Vec::new();
     let mut col = 0usize;
@@ -689,16 +738,85 @@ fn clip_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
         if cut {
             taken.push('…');
             out.push(Span::styled(taken, span.style));
-            return out;
+            break;
         }
         if !taken.is_empty() {
             out.push(Span::styled(taken, span.style));
         }
     }
-    out
+    let clipped_w = spans_display_width(&out);
+    let visible = if out.last().is_some_and(|span| span.content.ends_with('…')) {
+        clipped_w.saturating_sub(display_width("…"))
+    } else {
+        clipped_w
+    };
+    let mapped = links
+        .iter()
+        .filter_map(|(start, end, url)| {
+            if *start >= visible || visible == 0 {
+                return None;
+            }
+            let end = (*end).min(visible - 1);
+            if end < *start {
+                return None;
+            }
+            Some((*start as u16, end as u16, url.clone()))
+        })
+        .collect();
+    (out, mapped)
 }
 
-fn render_table(lines: &mut Vec<Line<'static>>, table_rows: &[Vec<String>], width: usize) {
+/// Column widths whose painted row (indent + borders + cells) stays within `width`.
+fn fit_column_widths(natural: &[usize], width: usize) -> Vec<usize> {
+    let cols = natural.len();
+    if cols == 0 {
+        return Vec::new();
+    }
+    let max_sum = width.saturating_sub(3 + 3 * cols);
+    if max_sum == 0 {
+        return vec![0; cols];
+    }
+    let floor = (max_sum / cols).min(3);
+    let mut widths = natural.to_vec();
+    let total: usize = widths.iter().sum();
+    if total > max_sum {
+        for w in &mut widths {
+            *w = ((*w as u128) * (max_sum as u128) / (total as u128)) as usize;
+        }
+    }
+    let mut total: usize = widths.iter().sum();
+    if floor > 0 {
+        for w in &mut widths {
+            if *w >= floor {
+                continue;
+            }
+            let add = floor - *w;
+            if total + add > max_sum {
+                continue;
+            }
+            *w = floor;
+            total += add;
+        }
+    }
+    while widths.iter().sum::<usize>() > max_sum {
+        let Some(widest) = widths.iter_mut().filter(|w| **w > 0).max() else {
+            break;
+        };
+        *widest -= 1;
+    }
+    widths
+}
+
+fn push_table_line(lines: &mut Vec<Line<'static>>, spans: Vec<Span<'static>>, width: usize) {
+    lines.push(Line::from(clip_spans(spans, width)));
+}
+
+fn render_table(
+    lines: &mut Vec<Line<'static>>,
+    table_rows: &[Vec<String>],
+    width: usize,
+    links: &mut LinkHits,
+) {
     if table_rows.is_empty() {
         return;
     }
@@ -708,7 +826,8 @@ fn render_table(lines: &mut Vec<Line<'static>>, table_rows: &[Vec<String>], widt
         return;
     }
 
-    let rendered_rows: Vec<Option<Vec<Vec<Span<'static>>>>> = table_rows
+    type CellLine = (Vec<Span<'static>>, Vec<(usize, usize, String)>);
+    let rendered_rows: Vec<Option<Vec<CellLine>>> = table_rows
         .iter()
         .enumerate()
         .map(|(row_idx, row)| {
@@ -720,40 +839,26 @@ fn render_table(lines: &mut Vec<Line<'static>>, table_rows: &[Vec<String>], widt
                 (0..col_count)
                     .map(|col_idx| {
                         let cell = row.get(col_idx).map(|s| s.as_str()).unwrap_or("");
-                        cell_spans(cell, is_header)
+                        cell_content(cell, is_header)
                     })
                     .collect(),
             )
         })
         .collect();
 
-    let mut col_widths = vec![3usize; col_count];
+    let mut natural = vec![0usize; col_count];
     for rendered in rendered_rows.iter().flatten() {
-        for (col_idx, spans) in rendered.iter().enumerate() {
-            col_widths[col_idx] = col_widths[col_idx].max(spans_display_width(spans));
+        for (col_idx, (spans, _)) in rendered.iter().enumerate() {
+            natural[col_idx] = natural[col_idx].max(spans_display_width(spans));
         }
     }
+    let col_widths = fit_column_widths(&natural, width);
 
-    let border_overhead = 3 + col_count * 3;
-    let avail_for_content = width.saturating_sub(border_overhead).max(col_count * 3);
-    let total_content: usize = col_widths.iter().sum();
-    if total_content > avail_for_content && total_content > 0 {
-        for w in &mut col_widths {
-            *w = ((*w * avail_for_content) / total_content).max(3);
-        }
-        while col_widths.iter().sum::<usize>() > avail_for_content {
-            let Some(widest) = col_widths.iter_mut().filter(|w| **w > 3).max() else {
-                break;
-            };
-            *widest -= 1;
-        }
-    }
-
-    lines.push(table_border(&col_widths, '┌', '┬', '┐'));
+    push_table_line(lines, table_border(&col_widths, '┌', '┬', '┐').spans, width);
 
     for (row_idx, rendered) in rendered_rows.into_iter().enumerate() {
         let Some(cells) = rendered else {
-            lines.push(table_border(&col_widths, '├', '┼', '┤'));
+            push_table_line(lines, table_border(&col_widths, '├', '┼', '┤').spans, width);
             continue;
         };
         let is_header = has_sep && row_idx == 0;
@@ -764,10 +869,12 @@ fn render_table(lines: &mut Vec<Line<'static>>, table_rows: &[Vec<String>], widt
         };
 
         let mut row_spans = vec![Span::styled("  │", Style::default().fg(paint().line))];
+        let mut row_links: Vec<(u16, u16, String)> = Vec::new();
+        let mut col = 3u16;
 
         for (col_idx, w) in col_widths.iter().enumerate() {
-            let raw_spans = cells.get(col_idx).cloned().unwrap_or_default();
-            let clipped_spans = clip_spans(raw_spans, *w);
+            let (raw_spans, raw_links) = cells.get(col_idx).cloned().unwrap_or_default();
+            let (clipped_spans, cell_links) = clip_spans_with_links(raw_spans, &raw_links, *w);
             let cell_w = spans_display_width(&clipped_spans);
             let padding = w.saturating_sub(cell_w);
             let pad_style = cell_bg
@@ -775,6 +882,18 @@ fn render_table(lines: &mut Vec<Line<'static>>, table_rows: &[Vec<String>], widt
                 .unwrap_or_default();
 
             row_spans.push(Span::styled(" ", pad_style));
+            col = col.saturating_add(1);
+            for (start, end, url) in cell_links {
+                let abs_start = col.saturating_add(start);
+                let abs_end = col.saturating_add(end);
+                if (abs_start as usize) < width {
+                    row_links.push((
+                        abs_start,
+                        abs_end.min((width.saturating_sub(1)) as u16),
+                        url,
+                    ));
+                }
+            }
             for span in clipped_spans {
                 let style = match (cell_bg, span.style.bg) {
                     (Some(bg), None) => span.style.bg(bg),
@@ -784,12 +903,26 @@ fn render_table(lines: &mut Vec<Line<'static>>, table_rows: &[Vec<String>], widt
             }
             row_spans.push(Span::styled(" ".repeat(padding + 1), pad_style));
             row_spans.push(Span::styled("│", Style::default().fg(paint().line)));
+            col = col.saturating_add(*w as u16).saturating_add(2);
         }
 
-        lines.push(Line::from(row_spans));
+        let fitted = clip_spans(row_spans, width);
+        let fitted_w = spans_display_width(&fitted);
+        let line_idx = lines.len();
+        for (start, end, url) in row_links {
+            if (start as usize) >= fitted_w || fitted_w == 0 {
+                continue;
+            }
+            let end = end.min((fitted_w - 1) as u16);
+            if end < start {
+                continue;
+            }
+            links.push((line_idx, start, end, url));
+        }
+        lines.push(Line::from(fitted));
     }
 
-    lines.push(table_border(&col_widths, '└', '┴', '┘'));
+    push_table_line(lines, table_border(&col_widths, '└', '┴', '┘').spans, width);
 }
 
 pub(crate) fn line_matches_search(line: &Line<'_>, query: &str) -> bool {

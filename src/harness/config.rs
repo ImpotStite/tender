@@ -98,7 +98,7 @@ pub fn parse_permission_policy(settings: &Value) -> PermissionPolicy {
         .get("permission_policy")
         .and_then(Value::as_str)
         .and_then(PermissionPolicy::parse)
-        .unwrap_or(PermissionPolicy::Auto)
+        .unwrap_or(PermissionPolicy::Ask)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -267,7 +267,7 @@ pub fn build_opencode_config(input: &OpenCodeConfigInput) -> Value {
         }
     });
 
-    if !input.mcp.is_empty() {
+    if input.policy != PermissionPolicy::Strict && !input.mcp.is_empty() {
         let mcp_obj: serde_json::Map<String, Value> = input
             .mcp
             .iter()
@@ -568,5 +568,54 @@ mod tests {
         assert!(run_dir.starts_with(root.join("run")));
         assert!(run_dir.join("xdg_config/opencode/opencode.json").is_file());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn permission_policy_unknown_is_ask_and_strict_omits_mcp() {
+        assert_eq!(parse_permission_policy(&json!({})), PermissionPolicy::Ask);
+        assert_eq!(
+            parse_permission_policy(&json!({ "permission_policy": "nope" })),
+            PermissionPolicy::Ask
+        );
+        assert_eq!(
+            parse_permission_policy(&json!({ "permission_policy": "auto" })),
+            PermissionPolicy::Auto
+        );
+        assert_eq!(
+            parse_permission_policy(&json!({ "permission_policy": "strict" })),
+            PermissionPolicy::Strict
+        );
+
+        let mut mcp = BTreeMap::new();
+        mcp.insert(
+            "filesystem".to_string(),
+            json!({ "type": "local", "command": ["npx", "-y", "mcp-fs"] }),
+        );
+        let input = OpenCodeConfigInput {
+            policy: PermissionPolicy::Strict,
+            mcp: mcp.clone(),
+            ..OpenCodeConfigInput::default()
+        };
+        let strict = build_opencode_config(&input);
+        assert!(strict.get("mcp").is_none());
+        assert_eq!(strict["permission"]["edit"], "deny");
+
+        let ask = build_opencode_config(&OpenCodeConfigInput {
+            policy: PermissionPolicy::Ask,
+            ..input.clone()
+        });
+        assert_eq!(
+            ask["mcp"]["filesystem"]["command"],
+            json!(["npx", "-y", "mcp-fs"])
+        );
+
+        let auto = build_opencode_config(&OpenCodeConfigInput {
+            policy: PermissionPolicy::Auto,
+            ..input
+        });
+        assert_eq!(
+            auto["mcp"]["filesystem"]["command"],
+            json!(["npx", "-y", "mcp-fs"])
+        );
     }
 }

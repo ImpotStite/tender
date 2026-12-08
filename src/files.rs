@@ -1,18 +1,23 @@
 use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+use ignore::gitignore::GitignoreBuilder;
 
 use crate::text::base64;
 
 /// Suggestions are recomputed on every frame, so the workspace walk is reused briefly.
 const INDEX_TTL: Duration = Duration::from_secs(2);
 static INDEX: Mutex<Option<(PathBuf, Instant, Vec<PathBuf>)>> = Mutex::new(None);
+static REFRESHING: AtomicBool = AtomicBool::new(false);
 
 const MAX_FILES: usize = 4_000;
 const MAX_BYTES: u64 = 256 * 1024;
 const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_ATTACHMENT_BYTES: u64 = 1024 * 1024;
 const SKIP_DIRS: &[&str] = &[
     ".git",
     "target",
@@ -92,19 +97,11 @@ pub fn expand_user(text: &str, root: &Path) -> String {
 
 /// Returns `(label, is_image)` for each `@mention` in `text` that resolves to a valid attachment.
 pub fn attached_labels(text: &str, root: &Path) -> Vec<(String, bool)> {
-    let mentions = mentions(text);
-    if mentions.is_empty() {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for (_, _, token) in &mentions {
-        if let Some((_, item)) = resolve_attachment_meta(root, token) {
-            if !out.contains(&item) {
-                out.push(item);
-            }
-        }
-    }
-    out
+    plan_mentions(text, root)
+        .0
+        .into_iter()
+        .map(|item| (item.label, item.is_image))
+        .collect()
 }
 
 pub fn user_content(text: &str, root: &Path) -> serde_json::Value {
@@ -128,28 +125,18 @@ fn expand_parts(text: &str, root: &Path) -> (String, Vec<(&'static str, Vec<u8>)
     if mentions.is_empty() {
         return (text.to_string(), Vec::new());
     }
+    let (planned, _) = plan_mentions(text, root);
     let mut body = text.to_string();
     let mut attached = Vec::new();
     let mut images = Vec::new();
-    let mut seen = HashSet::new();
-    for (_, _, token) in &mentions {
-        match read_attachment(root, token) {
-            Ok(Attachment::Text {
-                path,
-                label,
-                contents,
-            }) => {
-                if seen.insert(path) {
-                    attached.push(format!("\n\n<file path=\"{label}\">\n{contents}\n</file>"));
-                }
+    for item in planned {
+        match load_planned(&item) {
+            Ok(Attachment::Text { label, contents }) => {
+                let label = escape_file_attr(&label);
+                let contents = escape_file_body(&contents);
+                attached.push(format!("\n\n<file path=\"{label}\">\n{contents}\n</file>"));
             }
-            Ok(Attachment::Image {
-                path, mime, bytes, ..
-            }) => {
-                if seen.insert(path) {
-                    images.push((mime, bytes));
-                }
-            }
+            Ok(Attachment::Image { mime, bytes }) => images.push((mime, bytes)),
             Err(()) => {}
         }
     }
@@ -160,34 +147,65 @@ fn expand_parts(text: &str, root: &Path) -> (String, Vec<(&'static str, Vec<u8>)
     (body, images)
 }
 
+struct Planned {
+    path: PathBuf,
+    label: String,
+    is_image: bool,
+    len: u64,
+}
+
+fn plan_mentions(text: &str, root: &Path) -> (Vec<Planned>, Vec<String>) {
+    let mut used = 0u64;
+    let mut seen_paths = HashSet::new();
+    let mut seen_unresolved = HashSet::new();
+    let mut planned = Vec::new();
+    let mut unresolved = Vec::new();
+    for (_, _, token) in mentions(text) {
+        let remaining = MAX_ATTACHMENT_BYTES.saturating_sub(used);
+        match resolve_attachment_meta(root, &token, remaining) {
+            Some((path, (label, is_image), len)) => {
+                if seen_paths.insert(path.clone()) {
+                    used = used.saturating_add(len);
+                    planned.push(Planned {
+                        path,
+                        label,
+                        is_image,
+                        len,
+                    });
+                }
+            }
+            None if looks_like_file_token(&token) && seen_unresolved.insert(token.clone()) => {
+                unresolved.push(format!("@{token}"));
+            }
+            None => {}
+        }
+    }
+    (planned, unresolved)
+}
+
+fn escape_file_attr(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    for ch in label.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\n' | '\r' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn escape_file_body(contents: &str) -> String {
+    contents.replace("</file>", "<\\/file>")
+}
+
 enum Attachment {
-    Text {
-        path: PathBuf,
-        label: String,
-        contents: String,
-    },
-    Image {
-        path: PathBuf,
-        mime: &'static str,
-        bytes: Vec<u8>,
-    },
+    Text { label: String, contents: String },
+    Image { mime: &'static str, bytes: Vec<u8> },
 }
 
 pub fn unresolved_mentions(text: &str, root: &Path) -> Vec<String> {
-    let mut seen = HashSet::new();
-    mentions(text)
-        .into_iter()
-        .filter_map(|(_, _, token)| {
-            if looks_like_file_token(&token)
-                && resolve_attachment_meta(root, &token).is_none()
-                && seen.insert(token.clone())
-            {
-                Some(format!("@{token}"))
-            } else {
-                None
-            }
-        })
-        .collect()
+    plan_mentions(text, root).1
 }
 
 fn looks_like_file_token(token: &str) -> bool {
@@ -280,9 +298,16 @@ fn mentions(text: &str) -> Vec<(usize, usize, String)> {
 
 /// Resolves a `@token` inside `root`, verifying image size or UTF-8 text validity (no NUL bytes)
 /// within `MAX_BYTES` so UI attachment labels match what `read_attachment` sends.
-fn resolve_attachment_meta(root: &Path, token: &str) -> Option<(PathBuf, (String, bool))> {
+fn resolve_attachment_meta(
+    root: &Path,
+    token: &str,
+    remaining: u64,
+) -> Option<(PathBuf, (String, bool), u64)> {
     let token = token.replace('\\', "/");
-    if token.is_empty() || Path::new(&token).is_absolute() {
+    if token.is_empty()
+        || Path::new(&token).is_absolute()
+        || token.split('/').any(|part| part == "..")
+    {
         return None;
     }
     let mut candidates = Vec::new();
@@ -300,27 +325,90 @@ fn resolve_attachment_meta(root: &Path, token: &str) -> Option<(PathBuf, (String
         if !path.is_file() || !path.starts_with(&root) {
             continue;
         }
+        let Ok(rel) = path.strip_prefix(&root) else {
+            continue;
+        };
+        if rel_hits_skip_dir(rel) || ignored_by_gitignore(&root, &path) {
+            continue;
+        }
         let Ok(meta) = fs::metadata(&path) else {
             continue;
         };
-        let label = path
-            .strip_prefix(&root)
-            .unwrap_or(path.as_path())
-            .to_string_lossy()
-            .replace('\\', "/")
-            .to_string();
-        if image_mime(&path).is_some() {
-            if meta.len() > MAX_IMAGE_BYTES {
-                continue;
-            }
-            return Some((path, (label, true)));
-        }
-        if meta.len() > MAX_BYTES || !is_valid_text_file(&path) {
+        let len = meta.len();
+        if len > remaining {
             continue;
         }
-        return Some((path, (label, false)));
+        let label = rel.to_string_lossy().replace('\\', "/");
+        if image_mime(&path).is_some() {
+            if len > MAX_IMAGE_BYTES {
+                continue;
+            }
+            return Some((path, (label, true), len));
+        }
+        if len > MAX_BYTES || !is_valid_text_file(&path) {
+            continue;
+        }
+        return Some((path, (label, false), len));
     }
     None
+}
+
+fn rel_hits_skip_dir(rel: &Path) -> bool {
+    rel.components().any(|component| match component {
+        Component::ParentDir => true,
+        Component::Normal(name) => {
+            let name = name.to_string_lossy();
+            SKIP_DIRS
+                .iter()
+                .any(|skip| skip.eq_ignore_ascii_case(&name))
+        }
+        _ => false,
+    })
+}
+
+fn ignored_by_gitignore(root: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    let mut files = Vec::new();
+    let mut cursor = path.parent();
+    while let Some(dir) = cursor {
+        if !dir.starts_with(root) {
+            break;
+        }
+        let candidate = dir.join(".gitignore");
+        if candidate.is_file() {
+            files.push(candidate);
+        }
+        if dir == root {
+            break;
+        }
+        cursor = dir.parent();
+    }
+    if files.is_empty() {
+        return false;
+    }
+    files.reverse();
+    let mut builder = GitignoreBuilder::new(root);
+    for file in &files {
+        let _ = builder.add(file);
+    }
+    let Ok(gitignore) = builder.build() else {
+        return false;
+    };
+    if gitignore.matched(rel, false).is_ignore() {
+        return true;
+    }
+    let mut acc = PathBuf::new();
+    if let Some(parent) = rel.parent() {
+        for component in parent.components() {
+            acc.push(component);
+            if gitignore.matched(&acc, true).is_ignore() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn is_valid_text_file(path: &Path) -> bool {
@@ -330,21 +418,22 @@ fn is_valid_text_file(path: &Path) -> bool {
     !bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok()
 }
 
-fn read_attachment(root: &Path, token: &str) -> Result<Attachment, ()> {
-    let (path, (label, is_image)) = resolve_attachment_meta(root, token).ok_or(())?;
-    if is_image {
-        let mime = image_mime(&path).ok_or(())?;
-        let bytes = fs::read(&path).map_err(|_| ())?;
-        return Ok(Attachment::Image { path, mime, bytes });
+fn load_planned(item: &Planned) -> Result<Attachment, ()> {
+    if item.is_image {
+        let mime = image_mime(&item.path).ok_or(())?;
+        let bytes = fs::read(&item.path).map_err(|_| ())?;
+        if bytes.len() as u64 > item.len {
+            return Err(());
+        }
+        return Ok(Attachment::Image { mime, bytes });
     }
-    let bytes = fs::read(&path).map_err(|_| ())?;
-    if bytes.contains(&0) {
+    let bytes = fs::read(&item.path).map_err(|_| ())?;
+    if bytes.contains(&0) || bytes.len() as u64 > item.len {
         return Err(());
     }
     let contents = String::from_utf8(bytes).map_err(|_| ())?;
     Ok(Attachment::Text {
-        path,
-        label,
+        label: item.label.clone(),
         contents,
     })
 }
@@ -377,10 +466,21 @@ fn find_unique(root: &Path, name: &str) -> Option<PathBuf> {
     found
 }
 
-fn join_git_rel(root: &Path, rel: &str) -> PathBuf {
-    rel.split('/')
-        .filter(|part| !part.is_empty() && *part != ".")
-        .fold(root.to_path_buf(), |path, part| path.join(part))
+fn join_git_rel(root: &Path, rel: &str) -> Option<PathBuf> {
+    let mut path = root.to_path_buf();
+    for part in rel.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." || Path::new(part).is_absolute() {
+            return None;
+        }
+        path.push(part);
+        if !path.starts_with(root) {
+            return None;
+        }
+    }
+    Some(path)
 }
 
 fn git_ls_files(root: &Path) -> Option<Vec<PathBuf>> {
@@ -410,7 +510,12 @@ fn git_ls_files(root: &Path) -> Option<Vec<PathBuf>> {
         let Ok(rel) = std::str::from_utf8(entry) else {
             continue;
         };
-        let candidate = join_git_rel(root, rel);
+        let Some(candidate) = join_git_rel(root, rel) else {
+            continue;
+        };
+        if !candidate.starts_with(root) {
+            continue;
+        }
         if candidate.is_file() {
             out.push(candidate);
             if out.len() >= MAX_FILES {
@@ -423,17 +528,59 @@ fn git_ls_files(root: &Path) -> Option<Vec<PathBuf>> {
 }
 
 fn list_files(root: &Path) -> Vec<PathBuf> {
+    // A fresh cache returns immediately. A stale cache for the same root is
+    // returned too, and refreshed off the UI thread. A miss (first lookup, or
+    // another workspace) is filled here so `@` completion sees the files.
+    let stale = {
+        let index = INDEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((cached_root, at, files)) = index.as_ref() {
+            if cached_root == root && at.elapsed() < INDEX_TTL {
+                return files.clone();
+            }
+            if cached_root == root {
+                Some(files.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(stale) = stale {
+        if !REFRESHING.swap(true, Ordering::AcqRel) {
+            let root = root.to_path_buf();
+            std::thread::spawn(move || {
+                let _clear = RefreshFlag;
+                let out = git_ls_files(&root).unwrap_or_else(|| walk_fallback(&root));
+                let mut index = INDEX
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let same_root = index
+                    .as_ref()
+                    .is_some_and(|(cached_root, _, _)| cached_root == &root);
+                if same_root {
+                    *index = Some((root, Instant::now(), out));
+                }
+            });
+        }
+        return stale;
+    }
+    let out = git_ls_files(root).unwrap_or_else(|| walk_fallback(root));
     let mut index = INDEX
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((cached_root, at, files)) = index.as_ref() {
-        if cached_root == root && at.elapsed() < INDEX_TTL {
-            return files.clone();
-        }
-    }
-    let out = git_ls_files(root).unwrap_or_else(|| walk_fallback(root));
     *index = Some((root.to_path_buf(), Instant::now(), out.clone()));
     out
+}
+
+struct RefreshFlag;
+
+impl Drop for RefreshFlag {
+    fn drop(&mut self) {
+        REFRESHING.store(false, Ordering::Release);
+    }
 }
 
 fn walk_fallback(root: &Path) -> Vec<PathBuf> {
@@ -581,7 +728,7 @@ mod tests {
     #[test]
     fn join_git_rel_normalizes_separators() {
         let root = Path::new("repo");
-        let joined = join_git_rel(root, "./src/ui/markdown.rs");
+        let joined = join_git_rel(root, "./src/ui/markdown.rs").unwrap();
         assert_eq!(joined, root.join("src").join("ui").join("markdown.rs"));
         assert_eq!(
             joined
@@ -632,6 +779,68 @@ mod tests {
         assert!(rels.contains(&"src/main.rs".to_string()));
         assert!(!rels.iter().any(|r| r.contains("ignored")));
 
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn join_git_rel_rejects_parent_segments() {
+        let root = Path::new("repo");
+        assert!(join_git_rel(root, "../secret").is_none());
+        assert!(join_git_rel(root, "src/../../etc/passwd").is_none());
+        assert!(join_git_rel(root, "src/./main.rs").is_some());
+    }
+
+    #[test]
+    fn resolve_attachment_meta_rejects_gitignore_and_skip_dirs() {
+        let folder = std::env::temp_dir().join(format!("tender-gi-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(folder.join(".git")).unwrap();
+        fs::write(folder.join(".gitignore"), ".env\n").unwrap();
+        fs::write(folder.join(".env"), "SECRET").unwrap();
+        fs::write(folder.join("ok.rs"), "fn main() {}").unwrap();
+        fs::write(folder.join(".git").join("config"), "gitdir").unwrap();
+
+        assert!(resolve_attachment_meta(&folder, ".env", MAX_ATTACHMENT_BYTES).is_none());
+        assert!(resolve_attachment_meta(&folder, ".git/config", MAX_ATTACHMENT_BYTES).is_none());
+        assert!(resolve_attachment_meta(&folder, "ok.rs", MAX_ATTACHMENT_BYTES).is_some());
+        assert!(expand_user("read @ok.rs", &folder).contains("fn main()"));
+        assert!(!expand_user("read @.env", &folder).contains("SECRET"));
+        assert!(!expand_user("read @.git/config", &folder).contains("gitdir"));
+
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn attachment_sum_stops_past_one_mebibyte() {
+        let folder = std::env::temp_dir().join(format!("tender-budget-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        let chunk = vec![0u8; (MAX_ATTACHMENT_BYTES / 2) as usize + 1];
+        fs::write(folder.join("a.png"), &chunk).unwrap();
+        fs::write(folder.join("b.png"), &chunk).unwrap();
+        let text = "see @a.png and @b.png";
+        let missing = unresolved_mentions(text, &folder);
+        assert!(missing.iter().any(|item| item.contains("b.png")));
+        assert!(!missing.iter().any(|item| item.contains("a.png")));
+        let content = user_content(text, &folder);
+        let parts = content.as_array().expect("one image part");
+        assert_eq!(parts.len(), 2);
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn file_tag_escapes_quotes_newlines_and_closing_tag() {
+        assert_eq!(escape_file_attr("a\"b\nc"), "a\\\"b c");
+        assert_eq!(escape_file_body("x</file>y"), "x<\\/file>y");
+
+        let folder = std::env::temp_dir().join(format!("tender-escape-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("note.txt"), "before </file> after").unwrap();
+        let expanded = expand_user("read @note.txt", &folder);
+        assert!(expanded.contains("<\\/file>"));
+        assert_eq!(expanded.matches("</file>").count(), 1);
+        assert!(expanded.contains("<file path=\"note.txt\">"));
         let _ = fs::remove_dir_all(&folder);
     }
 }

@@ -48,7 +48,8 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
         }
         "--agent" => match agent::parse_agent_once_args(args) {
             Ok(parsed) => {
-                match compose_once_prompt(parsed.prompt.as_deref(), read_piped_stdin().as_deref()) {
+                let piped = piped_stdin_for(parsed.prompt.as_deref());
+                match compose_once_prompt(parsed.prompt.as_deref(), piped.as_deref()) {
                     Some(prompt) => agent::run(&parsed, &prompt),
                     None => {
                         let bin = crate::APP_BIN;
@@ -64,7 +65,8 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
         },
         "--once" => {
             let user_arg = once_user_text(args);
-            match compose_once_prompt(user_arg.as_deref(), read_piped_stdin().as_deref()) {
+            let piped = piped_stdin_for(user_arg.as_deref());
+            match compose_once_prompt(user_arg.as_deref(), piped.as_deref()) {
                 Some(prompt) => once(&prompt),
                 None => {
                     let bin = crate::APP_BIN;
@@ -141,6 +143,18 @@ fn apply_opened_conversation(
         workspace_launch.to_path_buf()
     };
     conv.workspace = workspace.to_string_lossy().into_owned();
+}
+
+fn needs_piped_stdin(message: Option<&str>) -> bool {
+    !message.is_some_and(|text| !text.is_empty())
+}
+
+fn piped_stdin_for(message: Option<&str>) -> Option<String> {
+    if needs_piped_stdin(message) {
+        read_piped_stdin()
+    } else {
+        None
+    }
 }
 
 fn read_piped_stdin() -> Option<String> {
@@ -236,7 +250,7 @@ fn once(prompt: &str) -> i32 {
         json!({"role": "system", "content": prefs.system_prompt}),
         json!({"role": "user", "content": crate::files::user_content(prompt, &root)}),
     ];
-    let _ = api::trim_chat_messages(&mut messages, api::prompt_budget(&model, prefs.max_tokens));
+    let _ = api::trim_chat_messages(&mut messages, cli_prompt_budget(&model, prefs.max_tokens));
     let request = api::ChatRequest {
         key,
         endpoint: api::endpoint(),
@@ -348,10 +362,14 @@ impl Repl {
             print!("{GREEN}you >{RESET} ");
             let _ = io::stdout().flush();
             let line = match read_prompt(&self.rt) {
-                Ok(Some(line)) => line,
-                Ok(None) => {
+                Ok(PromptRead::Line(line)) => line,
+                Ok(PromptRead::Eof) => {
                     println!("\nSee you soon.");
                     return 0;
+                }
+                Ok(PromptRead::Interrupted) => {
+                    println!();
+                    return 130;
                 }
                 Err(err) => {
                     eprintln!("{RED}{err}{RESET}");
@@ -421,7 +439,7 @@ impl Repl {
         }
         let removed = api::trim_chat_messages(
             &mut messages,
-            api::prompt_budget(&self.model, self.max_tokens),
+            cli_prompt_budget(&self.model, self.max_tokens),
         );
         if removed > 0 {
             println!("{DIM}{removed} older message(s) omitted to fit the context window.{RESET}");
@@ -498,7 +516,19 @@ impl Repl {
     }
 }
 
-fn read_prompt(rt: &Runtime) -> Result<Option<String>, String> {
+enum PromptRead {
+    Line(String),
+    Eof,
+    Interrupted,
+}
+
+fn cli_prompt_budget(model: &str, max_output: u32) -> u32 {
+    let settings = history::load_settings();
+    let overrides = api::parse_model_overrides(&settings);
+    api::prompt_budget_with_overrides(model, max_output, &overrides)
+}
+
+fn read_prompt(rt: &Runtime) -> Result<PromptRead, String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         let mut line = String::new();
@@ -510,14 +540,16 @@ fn read_prompt(rt: &Runtime) -> Result<Option<String>, String> {
         tokio::pin!(interrupt);
         tokio::select! {
             result = rx => match result {
-                Ok(Ok((0, _))) => Ok(None),
-                Ok(Ok((_, line))) => Ok(Some(line)),
-                Ok(Err(err)) if err.kind() == io::ErrorKind::Interrupted => Ok(None),
+                Ok(Ok((0, _))) => Ok(PromptRead::Eof),
+                Ok(Ok((_, line))) => Ok(PromptRead::Line(line)),
+                Ok(Err(err)) if err.kind() == io::ErrorKind::Interrupted => {
+                    Ok(PromptRead::Interrupted)
+                }
                 Ok(Err(err)) => Err(format!("Input error: {err}")),
                 Err(_) => Err("Input reading was interrupted.".to_string()),
             },
             signal = &mut interrupt => match signal {
-                Ok(()) => Ok(None),
+                Ok(()) => Ok(PromptRead::Interrupted),
                 Err(err) => Err(format!("Could not capture Ctrl+C: {err}")),
             }
         }
@@ -581,6 +613,13 @@ mod tests {
     fn once_joins_all_prompt_words() {
         let args = vec!["--once".into(), "hello".into(), "world".into()];
         assert_eq!(once_user_text(&args).as_deref(), Some("hello world"));
+    }
+
+    #[test]
+    fn provided_message_skips_stdin_pipe() {
+        assert!(!needs_piped_stdin(Some("hello")));
+        assert!(needs_piped_stdin(None));
+        assert!(needs_piped_stdin(Some("")));
     }
 
     #[test]

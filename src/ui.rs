@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -93,7 +93,7 @@ pub(crate) fn search_match_lines(app: &App, query: &str) -> Vec<usize> {
     matches
 }
 
-const HELP_KEYS: [(&str, &str); 21] = [
+const HELP_KEYS: [(&str, &str); 22] = [
     (
         "enter",
         "send a message or queue it while a response is streaming",
@@ -106,7 +106,7 @@ const HELP_KEYS: [(&str, &str); 21] = [
     ("y / a / n", "approve once, always, or deny tool permission"),
     (
         "left arrow",
-        "open recent conversations (when the input is empty)",
+        "open recent conversations when the input is empty or the cursor is at the start of the line",
     ),
     ("ctrl+o", "visual session manager"),
     ("ctrl+p", "action palette"),
@@ -123,6 +123,7 @@ const HELP_KEYS: [(&str, &str); 21] = [
         "esc",
         "clear selection, stop generation, clear input, or return to the bottom",
     ),
+    ("ctrl+end", "return to the bottom of the transcript"),
     ("ctrl+z", "undo the last change in the input"),
     (
         "up",
@@ -439,19 +440,41 @@ fn paint_selection(frame: &mut Frame, app: &mut App) {
 }
 
 fn draw_guard(frame: &mut Frame, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
     let width = (area.width as usize).saturating_sub(2).max(1);
-    let rows = text::wrap_words("Enlarge the window to use Tender.", width);
+    let mut rows = text::wrap_words("Enlarge the window to use Tender.", width);
+    let max_rows = area.height as usize;
+    if rows.len() > max_rows {
+        rows.truncate(max_rows);
+    }
     let top = area.y + area.height.saturating_sub(rows.len() as u16) / 2;
+    let bottom = area.y.saturating_add(area.height);
     for (index, row) in rows.iter().enumerate() {
-        let w = display_width(row) as u16;
-        let x = area.x + area.width.saturating_sub(w) / 2;
-        let rect = Rect::new(x, top + index as u16, w.max(1).min(area.width), 1);
+        let y = top.saturating_add(index as u16);
+        if y < area.y || y >= bottom {
+            continue;
+        }
+        let text_w = display_width(row) as u16;
+        let mut rect_w = text_w.max(1).min(area.width);
+        let x = area.x + area.width.saturating_sub(rect_w) / 2;
+        let room = area.x.saturating_add(area.width).saturating_sub(x);
+        rect_w = rect_w.min(room);
+        if rect_w == 0 || x < area.x {
+            continue;
+        }
+        let shown = if text_w > rect_w {
+            clip(row, rect_w as usize)
+        } else {
+            row.clone()
+        };
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                row.clone(),
+                shown,
                 Style::default().fg(paint().muted),
             ))),
-            rect,
+            Rect::new(x, y, rect_w, 1),
         );
     }
 }
@@ -852,6 +875,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
     };
     let text_width = (area.width as usize).saturating_sub(4).max(8);
     refresh_cache(app, text_width);
+    compensate_stream_fold_scroll(app, text_width);
     let Rendered {
         lines: dynamic,
         code_blocks: pending_blocks,
@@ -1055,6 +1079,128 @@ fn stable_message_count(messages: &[Message]) -> usize {
         .unwrap_or(messages.len())
 }
 
+fn pending_assistant_index(messages: &[Message]) -> Option<usize> {
+    messages
+        .iter()
+        .rposition(|message| message.kind == Kind::Assistant && message.pending)
+}
+
+/// Fences that should render collapsed. A pending assistant keeps its last fence
+/// open, because that block is still growing.
+fn folded_code_fences(
+    message: &Message,
+    msg_index: usize,
+    expanded: &HashSet<(usize, usize)>,
+    keep_tail_open: bool,
+) -> Vec<usize> {
+    if message.kind != Kind::Assistant {
+        return Vec::new();
+    }
+    let sizes = fence_sizes(&message.body);
+    let open_tail = keep_tail_open.then(|| sizes.len().checked_sub(1)).flatten();
+    sizes
+        .iter()
+        .enumerate()
+        .filter(|(index, n)| {
+            **n > FOLD_CODE_LINES
+                && !expanded.contains(&(msg_index, *index))
+                && Some(*index) != open_tail
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+thread_local! {
+    static CACHE_MSG_STARTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    static STREAM_PENDING: RefCell<Option<(String, usize)>> = const { RefCell::new(None) };
+}
+
+fn line_plain(line: &Line<'_>) -> String {
+    line.spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect()
+}
+
+fn render_message_lines(
+    app: &App,
+    msg_index: usize,
+    width: usize,
+    keep_tail_open: bool,
+) -> Vec<Line<'static>> {
+    let Some(message) = app.messages.get(msg_index) else {
+        return Vec::new();
+    };
+    let folded = folded_code_fences(message, msg_index, &app.expanded_code, keep_tail_open);
+    let mut out = Rendered::default();
+    let ctx = MsgRenderCtx::from_app(app);
+    push_message(&mut out, msg_index, message, width, false, &folded, &ctx);
+    out.lines
+}
+
+/// Lines that keep their index when the growing tail fence collapses.
+fn preserved_prefix(open: &[Line<'_>], closed: &[Line<'_>]) -> usize {
+    let mut i = 0;
+    while i < open.len() && i < closed.len() && line_plain(&open[i]) == line_plain(&closed[i]) {
+        i += 1;
+    }
+    if i < open.len() && i < closed.len() {
+        let after = i + 1;
+        let mut k = 0;
+        while after + k < open.len()
+            && after + k < closed.len()
+            && line_plain(&open[after + k]) == line_plain(&closed[after + k])
+        {
+            k += 1;
+        }
+        if k > 0 {
+            return after + k;
+        }
+    }
+    i
+}
+
+fn shrink_scroll_for_folded_tail(app: &mut App, width: usize, msg_index: usize) {
+    let finished = matches!(
+        app.messages.get(msg_index),
+        Some(message) if message.kind == Kind::Assistant && !message.pending
+    );
+    if !finished {
+        return;
+    }
+    let open = render_message_lines(app, msg_index, width, true);
+    let closed = render_message_lines(app, msg_index, width, false);
+    let delta = open.len().saturating_sub(closed.len());
+    if delta == 0 {
+        return;
+    }
+    let start = CACHE_MSG_STARTS.with(|slot| slot.borrow().get(msg_index).copied());
+    let Some(start) = start else {
+        app.scroll = app.scroll.saturating_sub(delta);
+        return;
+    };
+    let cut = start + preserved_prefix(&open, &closed);
+    if app.scroll > cut {
+        let above = delta.min(app.scroll - cut);
+        app.scroll -= above;
+    }
+}
+
+fn compensate_stream_fold_scroll(app: &mut App, width: usize) {
+    let current = pending_assistant_index(&app.messages);
+    let prev = STREAM_PENDING.with(|slot| slot.borrow().clone());
+    let conv = app.conv.id.clone();
+    if let Some((prev_conv, prev_idx)) = prev {
+        if prev_conv == conv && current != Some(prev_idx) && !app.stick && app.scroll != usize::MAX
+        {
+            shrink_scroll_for_folded_tail(app, width, prev_idx);
+        }
+    }
+    STREAM_PENDING.with(|slot| {
+        *slot.borrow_mut() = current.map(|idx| (conv, idx));
+    });
+}
+
 struct MsgRenderCtx<'a> {
     show_reasoning: bool,
     theme: Theme,
@@ -1090,6 +1236,7 @@ fn refresh_cache(app: &mut App, width: usize) {
     let mut queue = Vec::new();
     let mut folds = Vec::new();
     let mut edits = Vec::new();
+    let mut msg_starts = Vec::new();
     {
         let ctx = MsgRenderCtx::from_app(app);
         for (msg_index, message) in app.messages[..stable].iter().enumerate() {
@@ -1098,15 +1245,9 @@ fn refresh_cache(app: &mut App, width: usize) {
             } else {
                 Vec::new()
             };
-            let folded: Vec<usize> = sizes
-                .iter()
-                .enumerate()
-                .filter(|(index, n)| {
-                    **n > FOLD_CODE_LINES && !app.expanded_code.contains(&(msg_index, *index))
-                })
-                .map(|(index, _)| index)
-                .collect();
+            let folded = folded_code_fences(message, msg_index, &app.expanded_code, false);
             let start = out.lines.len();
+            msg_starts.push(start);
             let code_at = out.code_blocks.len();
             let bar_at = out.code_fold_bars.len();
             let fold_at = out.folds.len();
@@ -1156,6 +1297,7 @@ fn refresh_cache(app: &mut App, width: usize) {
             }
         }
     }
+    CACHE_MSG_STARTS.with(|slot| *slot.borrow_mut() = msg_starts);
     app.cache_lines = out.lines;
     app.cache_code_blocks = out.code_blocks;
     app.cache_links = out.links;
@@ -1176,7 +1318,8 @@ fn pending_lines(app: &App, width: usize) -> Rendered {
         let msg_index = stable + offset;
         let start = out.lines.len();
         let animate = message.kind == Kind::Assistant && message.pending;
-        push_message(&mut out, msg_index, message, width, animate, &[], &ctx);
+        let folded = folded_code_fences(message, msg_index, &app.expanded_code, animate);
+        push_message(&mut out, msg_index, message, width, animate, &folded, &ctx);
         if message.kind == Kind::Queued {
             out.queue.push((start, out.lines.len(), msg_index));
         }
@@ -1319,11 +1462,12 @@ fn push_message(
     if !message.tools.is_empty() && !body.trim().is_empty() {
         lines.push(Line::from(""));
     }
-    if animate && message.pending && body.trim().is_empty() && message.reasoning.trim().is_empty() {
+    let pulsing =
+        animate && message.pending && body.trim().is_empty() && message.reasoning.trim().is_empty();
+    if pulsing {
         body = pulse();
-    } else if animate && message.pending && blink() {
-        body.push('▍');
     }
+    let show_stream_cursor = animate && message.pending && blink() && !pulsing;
     let body_color = match message.kind {
         Kind::Error => paint().red,
         Kind::Note => paint().blue,
@@ -1357,18 +1501,24 @@ fn push_message(
                     ));
                 }
             }
-        } else if !has_agent_cards {
+        } else if !has_agent_cards && !show_stream_cursor {
             lines.push(with_rail(Line::from(""), color));
         }
     } else if message.kind == Kind::Assistant {
         let mut body_lines = Vec::new();
+        let live_fence = if animate {
+            fence_sizes(&body).len().checked_sub(1)
+        } else {
+            None
+        };
         let (blocks, md_links, md_fold_bars) = push_markdown_folded(
             &mut body_lines,
             &body,
             inner,
             body_color,
             folded_fences,
-            !animate,
+            true,
+            live_fence,
         );
         let start = lines.len();
         for line in body_lines {
@@ -1405,6 +1555,15 @@ fn push_message(
                 color,
             ));
         }
+    }
+    if show_stream_cursor {
+        lines.push(with_rail(
+            Line::from(Span::styled(
+                "▍".to_string(),
+                Style::default().fg(body_color),
+            )),
+            color,
+        ));
     }
     if !message.diffs.is_empty() && !body.trim().is_empty() {
         lines.push(Line::from(""));
@@ -2003,7 +2162,7 @@ Check: $5437 \times 1 + 453 \times (-12) = 5437 - 5436 = 1$ ✓
         assert!(fence_sizes(&body)[0] > FOLD_CODE_LINES);
         let mut lines = Vec::new();
         let (blocks, _, fold_bars) =
-            push_markdown_folded(&mut lines, &body, 40, paint().fg, &[0], true);
+            push_markdown_folded(&mut lines, &body, 40, paint().fg, &[0], true, None);
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].1.lines().count(), 20);
         assert_eq!(fold_bars.len(), 1);
@@ -2025,7 +2184,7 @@ Check: $5437 \times 1 + 453 \times (-12) = 5437 - 5436 = 1$ ✓
         assert!(rendered.contains("15 more lines"));
 
         let mut wide_lines = Vec::new();
-        push_markdown_folded(&mut wide_lines, &body, 60, paint().fg, &[0], true);
+        push_markdown_folded(&mut wide_lines, &body, 60, paint().fg, &[0], true, None);
         let wide: String = wide_lines
             .iter()
             .flat_map(|line| line.spans.iter().map(|s| s.content.as_ref()))
@@ -3021,5 +3180,203 @@ Check: $5437 \times 1 + 453 \times (-12) = 5437 - 5436 = 1$ ✓
             .content()
             .iter()
             .any(|cell| matches!(cell.bg, Color::Rgb(..)) && matches!(cell.fg, Color::Rgb(..))));
+    }
+
+    fn line_text(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    fn line_cols(line: &Line<'_>) -> usize {
+        line.spans
+            .iter()
+            .map(|span| display_width(span.content.as_ref()))
+            .sum()
+    }
+
+    #[test]
+    fn help_keys_cover_left_arrow_and_ctrl_end() {
+        assert!(HELP_KEYS.iter().any(|(key, desc)| {
+            *key == "left arrow" && desc.contains("cursor is at the start of the line")
+        }));
+        assert!(HELP_KEYS.iter().any(|(key, desc)| {
+            *key == "ctrl+end" && desc.contains("bottom of the transcript")
+        }));
+    }
+
+    #[test]
+    fn draw_guard_stays_inside_tiny_viewports() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        for (w, h) in [(1u16, 1), (3, 1), (8, 2), (24, 3), (30, 8)] {
+            let mut app = App::demo().expect("demo");
+            let mut term = Terminal::new(TestBackend::new(w, h)).expect("terminal");
+            term.draw(|frame| draw(frame, &mut app))
+                .unwrap_or_else(|err| panic!("draw {w}x{h}: {err}"));
+        }
+    }
+
+    #[test]
+    fn six_column_table_stays_within_width() {
+        let md = "| alpha | bravo | charlie | delta | echo | foxtrot |\n| --- | --- | --- | --- | --- | --- |\n| 111111 | 222222 | 333333 | 444444 | 555555 | 666666 |";
+        for width in [24usize, 40] {
+            let mut lines = Vec::new();
+            push_markdown(&mut lines, md, width, paint().fg);
+            assert!(!lines.is_empty());
+            let widths: Vec<usize> = lines.iter().map(line_cols).collect();
+            assert!(
+                widths.iter().all(|&w| w <= width),
+                "table wider than {width}: {widths:?}"
+            );
+            assert!(
+                widths.iter().all(|&w| w == widths[0]),
+                "table rows diverged at {width}: {widths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unclosed_display_math_yields_before_a_fence() {
+        for md in [
+            "$$\nE = mc^2\n\nnot math\n```rust\nfn kept() {}\n```",
+            "\\[\na + b\n```rust\nfn kept() {}\n```",
+        ] {
+            let mut lines = Vec::new();
+            push_markdown(&mut lines, md, 60, paint().fg);
+            let rendered: String = lines.iter().map(line_text).collect();
+            assert!(
+                rendered.contains("fn kept"),
+                "fence was swallowed by math: {rendered}"
+            );
+            assert!(
+                lines.iter().any(|line| line
+                    .spans
+                    .iter()
+                    .any(|span| span.content.as_ref() == CODE_COPY_ICON)),
+                "unclosed math painted the fence as math: {rendered}"
+            );
+        }
+        let mut lines = Vec::new();
+        push_markdown(
+            &mut lines,
+            "$$\nE = mc^2\n\nnot math\n```rust\nfn kept() {}\n```",
+            60,
+            paint().fg,
+        );
+        assert!(lines.iter().any(|line| {
+            line_text(line).contains("not math")
+                && line.spans.iter().any(|span| {
+                    span.content.contains("not math") && span.style.fg != Some(paint().yellow)
+                })
+        }));
+    }
+
+    #[test]
+    fn heading_and_table_links_stay_clickable_after_clip() {
+        let mut lines = Vec::new();
+        let (_, links) = push_markdown(
+            &mut lines,
+            "# Read [Guide](https://example.com/guide)\n\n| [Cell](https://example.com/cell) |\n| --- |\n| x |",
+            60,
+            paint().fg,
+        );
+        assert!(links
+            .iter()
+            .any(|(_, _, _, url)| url == "https://example.com/guide"));
+        assert!(links
+            .iter()
+            .any(|(_, _, _, url)| url == "https://example.com/cell"));
+
+        let mut clipped = Vec::new();
+        let (_, clipped_links) = push_markdown(
+            &mut clipped,
+            "| [Documentation](https://example.com/docs) |\n| --- |\n| z |",
+            16,
+            paint().fg,
+        );
+        assert!(
+            clipped_links
+                .iter()
+                .any(|(_, _, _, url)| url == "https://example.com/docs"),
+            "clipped table cell dropped its link"
+        );
+        assert!(clipped.iter().all(|line| line_cols(line) <= 16));
+    }
+
+    #[test]
+    fn stream_cursor_is_not_parsed_inside_markdown() {
+        freeze_anim(Some((true, 0)));
+        let mut app = App::demo().expect("demo");
+        app.seed_streaming(
+            "q",
+            "| A | B |\n| --- | --- |\n| 1 | 2 |\n\n```rust\nfn main() {}\n```",
+        );
+        let rendered = pending_lines(&app, 60);
+        freeze_anim(None);
+        let texts: Vec<String> = rendered.lines.iter().map(line_text).collect();
+        assert!(texts.iter().any(|text| text.contains('▍')));
+        assert!(texts.iter().all(|text| {
+            !(text.contains('▍')
+                && (text.contains('|') || text.contains('┌') || text.contains('└')))
+        }));
+    }
+
+    #[test]
+    fn pending_stream_keeps_the_growing_fence_open() {
+        let earlier = format!("```rust\n{}```\n\n", "let a = 1;\n".repeat(20));
+        let tail = format!("```rust\n{}", "let b = 2;\n".repeat(20));
+        let mut app = App::demo().expect("demo");
+        app.seed_streaming("q", &format!("{earlier}{tail}"));
+        let rendered = pending_lines(&app, 60);
+        let text: String = rendered.lines.iter().map(line_text).collect();
+        let a_count = text.matches("let a = 1").count();
+        let b_count = text.matches("let b = 2").count();
+        assert!(
+            a_count <= FOLD_CODE_PREVIEW_LINES,
+            "earlier fence should be folded, saw {a_count}"
+        );
+        assert!(
+            b_count > FOLD_CODE_LINES,
+            "growing tail should stay visible, saw {b_count}"
+        );
+    }
+
+    #[test]
+    fn finished_stream_fold_shifts_scroll_only_below_the_cut() {
+        let body = format!("intro\n\n```rust\n{}```", "let x = 1;\n".repeat(20));
+
+        let mut parked = App::demo().expect("demo");
+        parked.seed_streaming("q", &body);
+        bind_theme(parked.theme());
+        refresh_cache(&mut parked, 60);
+        compensate_stream_fold_scroll(&mut parked, 60);
+        let idx = parked.messages.len() - 1;
+        parked.messages[idx].pending = false;
+        parked.stick = false;
+        parked.scroll = 0;
+        refresh_cache(&mut parked, 60);
+        compensate_stream_fold_scroll(&mut parked, 60);
+        assert_eq!(parked.scroll, 0);
+
+        let mut reading = App::demo().expect("demo");
+        reading.seed_streaming("q", &body);
+        bind_theme(reading.theme());
+        refresh_cache(&mut reading, 60);
+        compensate_stream_fold_scroll(&mut reading, 60);
+        let idx = reading.messages.len() - 1;
+        reading.messages[idx].pending = false;
+        refresh_cache(&mut reading, 60);
+        let open = render_message_lines(&reading, idx, 60, true);
+        let closed = render_message_lines(&reading, idx, 60, false);
+        let delta = open.len().saturating_sub(closed.len());
+        assert!(delta > 0);
+        let start = CACHE_MSG_STARTS.with(|slot| slot.borrow()[idx]);
+        reading.stick = false;
+        reading.scroll = start + open.len() - 1;
+        compensate_stream_fold_scroll(&mut reading, 60);
+        assert_eq!(reading.scroll, start + open.len() - 1 - delta);
     }
 }

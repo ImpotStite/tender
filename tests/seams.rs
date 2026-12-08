@@ -228,6 +228,7 @@ fn seam_1a_proxy_usage_computes_cost_via_1d_catalog_and_overrides() {
         prompt_tokens: 1_000_000,
         completion_tokens: 1_000_000,
         cached_tokens: Some(500_000),
+        request_id: None,
     };
     let no_overrides = BTreeMap::new();
     let default_cost = rates_for_with_overrides(&usage.model, &no_overrides).cost(

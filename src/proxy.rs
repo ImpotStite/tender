@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -45,6 +46,9 @@ pub async fn spawn(
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
     let local_token = config.local_token.clone();
+    let connections: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let connections_bg = Arc::clone(&connections);
 
     let task = tokio::spawn(async move {
         loop {
@@ -61,15 +65,26 @@ pub async fn spawn(
                     let cfg = config.clone();
                     let client = http.clone();
                     let tx = usage_tx.clone();
-                    tokio::spawn(async move {
+                    let handle = tokio::spawn(async move {
                         let _ = handle_connection(stream, cfg, client, tx).await;
                     });
+                    let mut guard = connections_bg
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    guard.retain(|task| !task.is_finished());
+                    guard.push(handle);
                 }
             }
         }
     });
 
-    Ok(ProxyHandle::new(port, local_token, shutdown_tx, task))
+    Ok(ProxyHandle::new(
+        port,
+        local_token,
+        shutdown_tx,
+        task,
+        connections,
+    ))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -393,6 +408,7 @@ async fn forward_chat<W: AsyncWriteExt + Unpin>(
                         prompt_tokens: stats.prompt,
                         completion_tokens: stats.completion,
                         cached_tokens: stats.cached,
+                        request_id: None,
                     });
                 }
             }
@@ -452,6 +468,7 @@ async fn forward_chat<W: AsyncWriteExt + Unpin>(
             prompt_tokens: stats.prompt,
             completion_tokens: stats.completion,
             cached_tokens: stats.cached,
+            request_id: None,
         });
     }
     writer.write_all(b"0\r\n\r\n").await?;

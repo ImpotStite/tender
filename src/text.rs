@@ -1,7 +1,7 @@
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub fn char_width(ch: char) -> usize {
-    UnicodeWidthChar::width(ch).unwrap_or(1).max(1)
+    UnicodeWidthChar::width(ch).unwrap_or(0)
 }
 
 pub fn display_width(s: &str) -> usize {
@@ -305,13 +305,8 @@ impl ThinkFilter {
 
     pub fn finish(&mut self) -> (String, String) {
         let remainder = std::mem::take(&mut self.buf);
-        let result = if self.open {
-            (String::new(), remainder)
-        } else {
-            (remainder, String::new())
-        };
         self.reset();
-        result
+        (remainder, String::new())
     }
 
     pub fn feed(&mut self, chunk: &str) -> (String, String) {
@@ -326,10 +321,6 @@ impl ThinkFilter {
                     self.open = false;
                     continue;
                 }
-                let keep = trailing_tag_prefix_len(&self.buf, "</think>");
-                let cut = self.buf.len() - keep;
-                hidden.push_str(&self.buf[..cut]);
-                self.buf.drain(..cut);
                 break;
             }
             if let Some(start) = self.buf.find("<think>") {
@@ -451,11 +442,31 @@ mod tests {
 
         let (v2, h2) = filter.feed("nk>analyse profonde</thi");
         assert_eq!(v2, "");
-        assert_eq!(h2, "analyse profonde");
+        assert_eq!(h2, "");
 
         let (v3, h3) = filter.feed("nk> suite");
         assert_eq!(v3, " suite");
-        assert_eq!(h3, "");
+        assert_eq!(h3, "analyse profonde");
+    }
+
+    #[test]
+    fn finish_returns_unclosed_think_as_visible() {
+        let mut filter = ThinkFilter::new();
+        let (visible, hidden) = filter.feed("<think>secret");
+        assert_eq!(visible, "");
+        assert_eq!(hidden, "");
+        let (visible, hidden) = filter.finish();
+        assert!(visible.contains("secret"));
+        assert_eq!(hidden, "");
+    }
+
+    #[test]
+    fn char_width_uses_unicode_width_including_zero() {
+        assert_eq!(char_width('a'), 1);
+        assert_eq!(char_width('你'), 2);
+        assert_eq!(char_width('\u{200b}'), 0);
+        assert_eq!(char_width('\n'), 0);
+        assert_eq!(display_width("abc"), 3);
     }
 
     #[test]

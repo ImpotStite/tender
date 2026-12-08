@@ -352,9 +352,11 @@ impl App {
         if msg_index >= self.messages.len() || self.messages[msg_index].kind != Kind::User {
             return;
         }
+        self.history_pos = None;
         if self.agent.mode.is_agent() {
             let last_user_idx = self.messages.iter().rposition(|m| m.kind == Kind::User);
             if last_user_idx == Some(msg_index) {
+                self.discard_queue();
                 self.revert_agent_turn();
             } else {
                 self.toast("In Agent mode, use /undo to rewind the latest turn.");
@@ -362,6 +364,7 @@ impl App {
             return;
         }
         self.stop();
+        self.discard_queue();
         self.pending_user = None;
         let user_text = self.messages[msg_index].body.clone();
         let user_ordinal = self.messages[..msg_index]
@@ -1342,10 +1345,7 @@ impl App {
         }
 
         if self.streaming {
-            self.message_queue.push_back(raw.clone());
-            self.messages.push(Message::queued(raw));
-            self.cache_width = 0;
-            self.stick = true;
+            self.queue_outgoing(raw);
             return;
         }
 
@@ -1553,12 +1553,19 @@ impl App {
         if self.history_pos.is_none() {
             self.stash = self.input.clone();
             self.history_pos = Some(prompts.len() - 1);
-        } else if let Some(pos) = self.history_pos {
+        } else if let Some(mut pos) = self.history_pos {
+            if pos >= prompts.len() {
+                pos = prompts.len() - 1;
+            }
             if pos > 0 {
                 self.history_pos = Some(pos - 1);
+            } else {
+                self.history_pos = Some(0);
             }
         }
         if let Some(pos) = self.history_pos {
+            let pos = pos.min(prompts.len() - 1);
+            self.history_pos = Some(pos);
             self.input = prompts[pos].clone();
             self.cursor = self.input.chars().count();
             self.ensure_input_cursor_visible();

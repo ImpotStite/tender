@@ -222,8 +222,16 @@ pub fn rates_note(model: &str) -> Option<String> {
 }
 
 pub fn prompt_budget(model: &str, max_output: u32) -> u32 {
+    prompt_budget_with_overrides(model, max_output, &BTreeMap::new())
+}
+
+pub fn prompt_budget_with_overrides(
+    model: &str,
+    max_output: u32,
+    overrides: &BTreeMap<String, ModelOverride>,
+) -> u32 {
     let reserved = max_output.clamp(1, MAX_OUTPUT_TOKENS);
-    context_window_for(model).saturating_sub(reserved)
+    context_window_for_with_overrides(model, overrides).saturating_sub(reserved)
 }
 
 /// Removes the oldest turns after the system message until the prompt fits the budget.
@@ -545,27 +553,47 @@ async fn run_chat(
     let mut stream = resp.bytes_stream();
     let mut raw = Vec::new();
     let mut last_usage: Option<UsageStats> = None;
-    let mut forward_without_intermediate_usage = |line_str: &str| -> bool {
-        let mut rest = Vec::new();
-        for delta in parse_sse_line(line_str) {
-            match delta {
-                Delta::Usage(stats) => last_usage = Some(stats),
-                other => rest.push(other),
-            }
-        }
-        forward(rest, tx)
-    };
+    let mut saw_done = false;
+    let mut saw_finish = false;
     while let Some(item) = with_timeout(STREAM_IDLE_TIMEOUT, stream.next()).await? {
         let chunk = item.map_err(|err| transport_error(err, "The stream was interrupted"))?;
-        raw.extend_from_slice(&chunk);
-        while let Some(pos) = raw.iter().position(|byte| *byte == b'\n') {
-            let line: Vec<u8> = raw.drain(..=pos).collect();
-            if !forward_without_intermediate_usage(&String::from_utf8_lossy(&line)) {
+        if push_sse_chunk(&mut raw, &chunk, SSE_LINE_MAX).is_err() {
+            if !drain_sse_lines(
+                &mut raw,
+                &mut last_usage,
+                &mut saw_done,
+                &mut saw_finish,
+                tx,
+            ) {
                 return Ok(false);
             }
+            if let Some(stats) = last_usage.take() {
+                if !forward(vec![Delta::Usage(stats)], tx) {
+                    return Ok(false);
+                }
+            }
+            return Err("The stream sent a line larger than 1 MiB without a newline.".to_string());
+        }
+        if !drain_sse_lines(
+            &mut raw,
+            &mut last_usage,
+            &mut saw_done,
+            &mut saw_finish,
+            tx,
+        ) {
+            return Ok(false);
         }
     }
-    if !forward_without_intermediate_usage(&String::from_utf8_lossy(&raw)) {
+    if !take_sse_line(
+        &String::from_utf8_lossy(&raw),
+        &mut last_usage,
+        &mut saw_done,
+        &mut saw_finish,
+        tx,
+    ) {
+        return Ok(false);
+    }
+    if !saw_done && !saw_finish && !forward(vec![Delta::Truncated], tx) {
         return Ok(false);
     }
     if let Some(stats) = last_usage {
@@ -574,6 +602,93 @@ async fn run_chat(
         }
     }
     Ok(true)
+}
+
+const SSE_LINE_MAX: usize = 1024 * 1024;
+
+/// Appends `chunk` to the SSE buffer. Fails when a line would grow past `limit`
+/// without a newline, so the caller can stop the stream.
+fn push_sse_chunk(raw: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Result<(), ()> {
+    let mut pending = raw.iter().rev().take_while(|byte| **byte != b'\n').count();
+    for &byte in chunk {
+        if byte != b'\n' && pending >= limit {
+            return Err(());
+        }
+        raw.push(byte);
+        if byte == b'\n' {
+            pending = 0;
+        } else {
+            pending += 1;
+        }
+    }
+    Ok(())
+}
+
+fn drain_sse_lines(
+    raw: &mut Vec<u8>,
+    last_usage: &mut Option<UsageStats>,
+    saw_done: &mut bool,
+    saw_finish: &mut bool,
+    tx: &UnboundedSender<Delta>,
+) -> bool {
+    while let Some(pos) = raw.iter().position(|byte| *byte == b'\n') {
+        let line: Vec<u8> = raw.drain(..=pos).collect();
+        if !take_sse_line(
+            &String::from_utf8_lossy(&line),
+            last_usage,
+            saw_done,
+            saw_finish,
+            tx,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn take_sse_line(
+    line_str: &str,
+    last_usage: &mut Option<UsageStats>,
+    saw_done: &mut bool,
+    saw_finish: &mut bool,
+    tx: &UnboundedSender<Delta>,
+) -> bool {
+    let (done, finish) = sse_line_status(line_str);
+    *saw_done |= done;
+    *saw_finish |= finish;
+    let mut rest = Vec::new();
+    for delta in parse_sse_line(line_str) {
+        match delta {
+            Delta::Usage(stats) => *last_usage = Some(stats),
+            other => rest.push(other),
+        }
+    }
+    forward(rest, tx)
+}
+
+fn sse_line_status(line: &str) -> (bool, bool) {
+    let Some(rest) = line.trim().strip_prefix("data:") else {
+        return (false, false);
+    };
+    let data = rest.trim();
+    if data == "[DONE]" {
+        return (true, false);
+    }
+    let Ok(value) = serde_json::from_str::<Value>(data) else {
+        return (false, false);
+    };
+    let finish = value
+        .get("choices")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|choice| {
+            choice
+                .get("finish_reason")
+                .and_then(Value::as_str)
+                .is_some_and(|reason| !reason.is_empty())
+        });
+    (false, finish)
 }
 
 /// Sends `deltas` and reports whether the stream should keep going.
@@ -816,6 +931,8 @@ fn http_error(status: reqwest::StatusCode, body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::harness::types::ModelOverride;
+    use std::collections::BTreeMap;
 
     #[test]
     fn parses_sse_data_content() {
@@ -1034,6 +1151,39 @@ mod tests {
             1_048_576 - 2_048
         );
         assert_eq!(prompt_budget("qwen/qwen3.8-27b", 2_048), 262_144 - 2_048);
+    }
+
+    #[test]
+    fn prompt_budget_uses_override_context() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            "custom/model".to_string(),
+            ModelOverride {
+                context: Some(1000),
+                input: None,
+                cached: None,
+                output: None,
+            },
+        );
+        let reserved = 128u32;
+        assert_eq!(
+            prompt_budget_with_overrides("custom/model", reserved, &overrides),
+            1000 - reserved
+        );
+        assert_eq!(
+            prompt_budget("qwen/qwen3.8-27b", 2_048),
+            prompt_budget_with_overrides("qwen/qwen3.8-27b", 2_048, &BTreeMap::new())
+        );
+    }
+
+    #[test]
+    fn push_sse_chunk_stops_when_a_line_exceeds_the_limit() {
+        let mut raw = Vec::new();
+        assert!(push_sse_chunk(&mut raw, b"ok\n", 4).is_ok());
+        assert!(push_sse_chunk(&mut raw, b"1234", 4).is_ok());
+        assert!(push_sse_chunk(&mut raw, b"5", 4).is_err());
+        assert!(raw.ends_with(b"1234"));
+        assert!(!raw.windows(5).any(|window| window == b"12345"));
     }
 
     #[test]
