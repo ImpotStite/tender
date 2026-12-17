@@ -236,8 +236,8 @@ fn seam_1a_proxy_usage_computes_cost_via_1d_catalog_and_overrides() {
         usage.completion_tokens,
         usage.cached_tokens.unwrap_or(0),
     );
-    // 500k fresh * 0.085/1M + 500k cached * 0.017/1M + 1M out * 0.51/1M = 0.561
-    assert!((default_cost - 0.561).abs() < 1e-6);
+    // 500k fresh * 0.048/1M + 500k cached * 0.0024/1M + 1M out * 0.288/1M = 0.3132
+    assert!((default_cost - 0.3132).abs() < 1e-6);
 
     let settings = json!({
         "model_overrides": {

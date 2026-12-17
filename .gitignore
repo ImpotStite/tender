@@ -1,7 +1,6 @@
 /target/
 /shots/
 /captures/
-/historique/
 /history/
 /config.json
 /.env

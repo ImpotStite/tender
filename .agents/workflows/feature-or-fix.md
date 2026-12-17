@@ -1,12 +1,12 @@
 # Workflow — Feature or Bugfix
 
-Use this standard loop for every scoped task. If the task is a [`PLAN.md`](../../PLAN.md) harness lot, also follow [`multi-agent.md`](multi-agent.md) and do not start from this file alone.
+Use this standard loop for every scoped task. Harness, proxy, or OpenCode work also follows [`multi-agent.md`](multi-agent.md).
 
 ## 1. Scope & Plan
 - Check [`../tasks/BACKLOG.md`](../tasks/BACKLOG.md) or the user prompt to isolate **one** clear deliverable.
 - Confirm you are on a dedicated branch or T3 Code worktree (not `main`).
 - Check parallel activity (`t3_thread_list`, `t3_worktree_list` / `git worktree list`, `pull_request_list`) so you do not overlap on `src/app.rs`, `src/ui.rs`, `src/history.rs`, `Cargo.toml`, or `.agents/README.md`.
-- Read [`../../PLAN.md`](../../PLAN.md) only if the work is Agent / proxy / OpenCode / a named lot. Skip it for a chat-TUI bugfix.
+- For harness, proxy, or OpenCode work, also read [`multi-agent.md`](multi-agent.md).
 - For changes touching [`src/app.rs`](../../src/app.rs), [`src/ui.rs`](../../src/ui.rs), or >2 modules, fill out [`../tasks/PLAN_TEMPLATE.md`](../tasks/PLAN_TEMPLATE.md) (in your notes or `/plan` mode) before editing.
 
 ## 2. Targeted Exploration

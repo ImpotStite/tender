@@ -34,7 +34,7 @@ impl Prefs {
                 .map(str::to_string),
             effort: text("effort")
                 .filter(|effort| EFFORTS.contains(effort))
-                .unwrap_or("low")
+                .unwrap_or("medium")
                 .to_string(),
             max_tokens: settings
                 .get("max_tokens")

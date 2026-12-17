@@ -443,20 +443,26 @@ pub trait HarnessClient: Send + Sync {
     ) -> HarnessFuture<'a, Vec<FileDiff>>;
     fn reply_permission<'a>(
         &'a self,
+        session_id: &'a str,
         request_id: &'a str,
         decision: PermissionDecision,
         message: Option<&'a str>,
     ) -> HarnessFuture<'a, ()>;
     fn reply_question<'a>(
         &'a self,
+        session_id: &'a str,
         request_id: &'a str,
         answers: Vec<Vec<String>>,
     ) -> HarnessFuture<'a, ()>;
-    fn reject_question<'a>(&'a self, request_id: &'a str) -> HarnessFuture<'a, ()>;
+    fn reject_question<'a>(
+        &'a self,
+        session_id: &'a str,
+        request_id: &'a str,
+    ) -> HarnessFuture<'a, ()>;
     fn subscribe_events(&self, tx: UnboundedSender<AgentEvent>) -> HarnessFuture<'_, ()>;
 }
 
-/// Wire DTOs matching real `opencode 1.19.5` HTTP JSON and SSE payloads.
+/// Wire DTOs. Fixtures are OpenCode 1.19.5. Live traffic is OpenCode 2 (`/api/...`, `data` events).
 pub mod wire {
     use std::collections::BTreeMap;
 
@@ -533,9 +539,11 @@ pub mod wire {
         pub cache: WireTokenCache,
     }
 
-    #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+    #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
     pub struct WireSessionTime {
+        #[serde(default)]
         pub created: u64,
+        #[serde(default)]
         pub updated: u64,
         #[serde(default)]
         pub compacting: Option<u64>,
@@ -570,8 +578,9 @@ pub mod wire {
         pub version: String,
         #[serde(default)]
         pub cost: f64,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_lenient_option")]
         pub tokens: Option<WireTokens>,
+        #[serde(default)]
         pub time: WireSessionTime,
         #[serde(default)]
         pub revert: Option<WireRevert>,
@@ -1378,34 +1387,461 @@ pub mod wire {
         #[serde(rename = "type")]
         kind: String,
         #[serde(default)]
-        properties: serde_json::Value,
+        properties: Option<serde_json::Value>,
+        #[serde(default)]
+        data: Option<serde_json::Value>,
+    }
+
+    fn event_payload(env: &RawEventEnvelope) -> serde_json::Value {
+        if let Some(data) = env.data.as_ref().filter(|value| !value.is_null()) {
+            return data.clone();
+        }
+        env.properties.clone().unwrap_or(serde_json::Value::Null)
+    }
+
+    fn str_field(value: &serde_json::Value, key: &str) -> String {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    }
+
+    fn session_from_v2(props: &serde_json::Value) -> WireSessionEvent {
+        let session_id = str_field(props, "sessionID");
+        let info = WireSession {
+            id: if session_id.is_empty() {
+                str_field(props, "id")
+            } else {
+                session_id.clone()
+            },
+            slug: str_field(props, "slug"),
+            project_id: str_field(props, "projectID"),
+            directory: str_field(props, "directory"),
+            parent_id: props
+                .get("parentID")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+            title: str_field(props, "title"),
+            version: str_field(props, "version"),
+            cost: props
+                .get("cost")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(0.0),
+            tokens: None,
+            time: WireSessionTime::default(),
+            revert: None,
+        };
+        let session_id = if session_id.is_empty() {
+            info.id.clone()
+        } else {
+            session_id
+        };
+        WireSessionEvent { session_id, info }
+    }
+
+    fn text_delta(props: &serde_json::Value, field: &str) -> WireMessagePartDeltaEvent {
+        let ordinal = props
+            .get("ordinal")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        WireMessagePartDeltaEvent {
+            session_id: str_field(props, "sessionID"),
+            message_id: str_field(props, "assistantMessageID"),
+            part_id: format!("{field}-{ordinal}"),
+            field: field.to_string(),
+            delta: str_field(props, "delta"),
+        }
+    }
+
+    fn tool_update(props: &serde_json::Value, state: WireToolState) -> WireMessagePartUpdatedEvent {
+        let session_id = str_field(props, "sessionID");
+        let message_id = str_field(props, "assistantMessageID");
+        let id = str_field(props, "id");
+        let name = str_field(props, "name");
+        WireMessagePartUpdatedEvent {
+            session_id: session_id.clone(),
+            part: WirePart::Tool {
+                id: id.clone(),
+                session_id,
+                message_id,
+                call_id: id,
+                tool: name,
+                state,
+            },
+            time: None,
+        }
+    }
+
+    fn content_text(props: &serde_json::Value) -> String {
+        let direct = str_field(props, "text");
+        if !direct.is_empty() {
+            return direct;
+        }
+        props
+            .get("content")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        if item.get("type").and_then(serde_json::Value::as_str) == Some("text") {
+                            item.get("text").and_then(serde_json::Value::as_str)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default()
+    }
+
+    fn string_list(value: &serde_json::Value, key: &str) -> Vec<String> {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn meta_string(metadata: &serde_json::Value, key: &str) -> Option<String> {
+        metadata
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    }
+
+    fn permission_from_payload(props: serde_json::Value) -> Option<WirePermissionRequest> {
+        if props.get("permission").is_some() {
+            return serde_json::from_value(props).ok();
+        }
+        props.get("action")?;
+        let metadata = props
+            .get("metadata")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let source = props.get("source");
+        let call_id = source
+            .and_then(|src| src.get("id").or_else(|| src.get("callID")))
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+        let message_id = source
+            .and_then(|src| src.get("messageID"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let tool = call_id.map(|id| WirePermissionTool {
+            message_id,
+            call_id: id,
+        });
+        Some(WirePermissionRequest {
+            id: str_field(&props, "id"),
+            session_id: str_field(&props, "sessionID"),
+            permission: str_field(&props, "action"),
+            patterns: string_list(&props, "resources"),
+            metadata: WirePermissionMetadata {
+                filepath: meta_string(&metadata, "filepath"),
+                command: meta_string(&metadata, "command"),
+                diff: meta_string(&metadata, "diff"),
+            },
+            always: string_list(&props, "save"),
+            tool,
+        })
+    }
+
+    fn form_body(props: &serde_json::Value) -> Option<&serde_json::Value> {
+        if props
+            .get("form")
+            .and_then(|form| form.get("fields"))
+            .is_some()
+        {
+            return props.get("form");
+        }
+        props.get("fields").map(|_| props)
+    }
+
+    fn field_to_question(field: &serde_json::Value) -> Option<WireQuestionInfo> {
+        let kind = field.get("type").and_then(serde_json::Value::as_str)?;
+        if kind == "external" {
+            return None;
+        }
+        let key = str_field(field, "key");
+        let title = str_field(field, "title");
+        let description = str_field(field, "description");
+        let header = if title.is_empty() {
+            key.clone()
+        } else {
+            title.clone()
+        };
+        let question = if !description.is_empty() {
+            description
+        } else if !title.is_empty() {
+            title
+        } else {
+            key
+        };
+        let options: Vec<WireQuestionOption> = field
+            .get("options")
+            .and_then(serde_json::Value::as_array)
+            .map(|opts| {
+                opts.iter()
+                    .filter_map(|opt| {
+                        let label = str_field(opt, "label");
+                        if label.is_empty() {
+                            None
+                        } else {
+                            Some(WireQuestionOption {
+                                label,
+                                description: str_field(opt, "description"),
+                            })
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let multiple = kind == "multiselect";
+        let custom = match kind {
+            "number" | "integer" | "boolean" => Some(true),
+            "string" if options.is_empty() => Some(true),
+            _ => field.get("custom").and_then(serde_json::Value::as_bool),
+        };
+        Some(WireQuestionInfo {
+            question,
+            header,
+            options,
+            multiple,
+            custom,
+        })
+    }
+
+    fn question_from_form(props: &serde_json::Value) -> Option<WireQuestionRequest> {
+        let form = form_body(props)?;
+        let fields = form.get("fields").and_then(serde_json::Value::as_array)?;
+        let questions: Vec<WireQuestionInfo> =
+            fields.iter().filter_map(field_to_question).collect();
+        if questions.is_empty() {
+            return None;
+        }
+        let tool = form
+            .get("metadata")
+            .and_then(|meta| meta.get("tool"))
+            .and_then(|tool| {
+                let call_id = {
+                    let id = str_field(tool, "id");
+                    if id.is_empty() {
+                        str_field(tool, "callID")
+                    } else {
+                        id
+                    }
+                };
+                if call_id.is_empty() {
+                    None
+                } else {
+                    Some(WirePermissionTool {
+                        message_id: str_field(tool, "messageID"),
+                        call_id,
+                    })
+                }
+            });
+        Some(WireQuestionRequest {
+            id: str_field(form, "id"),
+            session_id: str_field(form, "sessionID"),
+            questions,
+            tool,
+        })
+    }
+
+    fn request_id_field(props: &serde_json::Value) -> String {
+        for key in ["requestID", "formID", "id"] {
+            let value = str_field(props, key);
+            if !value.is_empty() {
+                return value;
+            }
+        }
+        String::new()
+    }
+
+    fn tool_input(props: &serde_json::Value) -> BTreeMap<String, serde_json::Value> {
+        props
+            .get("input")
+            .and_then(serde_json::Value::as_object)
+            .map(|map| map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default()
     }
 
     impl WireEvent {
         pub fn from_slice(bytes: &[u8]) -> Result<Self, serde_json::Error> {
             let env: RawEventEnvelope = serde_json::from_slice(bytes)?;
-            let props = env.properties;
+            let props = event_payload(&env);
             match env.kind.as_str() {
                 "server.connected" => Ok(Self::ServerConnected),
                 "server.heartbeat" => Ok(Self::ServerHeartbeat),
-                "session.created" => Ok(Self::SessionCreated(serde_json::from_value(props)?)),
-                "session.updated" => Ok(Self::SessionUpdated(serde_json::from_value(props)?)),
-                "session.deleted" => Ok(Self::SessionDeleted(serde_json::from_value(props)?)),
+                "session.created" | "session.updated" | "session.deleted" => {
+                    let event = if props.get("info").is_some() {
+                        serde_json::from_value(props)?
+                    } else {
+                        session_from_v2(&props)
+                    };
+                    Ok(match env.kind.as_str() {
+                        "session.updated" => Self::SessionUpdated(event),
+                        "session.deleted" => Self::SessionDeleted(event),
+                        _ => Self::SessionCreated(event),
+                    })
+                }
                 "session.status" => Ok(Self::SessionStatus(serde_json::from_value(props)?)),
-                "session.idle" => Ok(Self::SessionIdle(serde_json::from_value(props)?)),
-                "session.diff" => Ok(Self::SessionDiff(serde_json::from_value(props)?)),
-                "session.compacted" => Ok(Self::SessionCompacted(serde_json::from_value(props)?)),
+                "session.idle"
+                | "session.execution.succeeded"
+                | "session.execution.interrupted" => Ok(Self::SessionIdle(WireSessionIdProps {
+                    session_id: str_field(&props, "sessionID"),
+                })),
+                "session.execution.started" => Ok(Self::SessionStatus(WireSessionStatusEvent {
+                    session_id: str_field(&props, "sessionID"),
+                    status: WireSessionStatus::Busy,
+                })),
+                "session.execution.failed" | "session.step.failed" => {
+                    let message = props
+                        .get("error")
+                        .and_then(|err| err.get("message"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("OpenCode session error.")
+                        .to_string();
+                    Ok(Self::SessionError(WireSessionErrorEvent {
+                        session_id: Some(str_field(&props, "sessionID")),
+                        error: Some(WireApiError {
+                            name: "Error".to_string(),
+                            data: WireErrorData { message },
+                        }),
+                    }))
+                }
+                "session.diff" => match serde_json::from_value(props) {
+                    Ok(event) => Ok(Self::SessionDiff(event)),
+                    Err(_) => Ok(Self::Ignored { kind: env.kind }),
+                },
+                "session.compacted" | "session.compaction.started" => {
+                    Ok(Self::SessionCompacted(WireSessionIdProps {
+                        session_id: str_field(&props, "sessionID"),
+                    }))
+                }
                 "session.error" => Ok(Self::SessionError(serde_json::from_value(props)?)),
                 "message.updated" => Ok(Self::MessageUpdated(serde_json::from_value(props)?)),
                 "message.part.updated" => {
                     Ok(Self::MessagePartUpdated(serde_json::from_value(props)?))
                 }
                 "message.part.delta" => Ok(Self::MessagePartDelta(serde_json::from_value(props)?)),
-                "permission.asked" => Ok(Self::PermissionAsked(serde_json::from_value(props)?)),
-                "permission.replied" => Ok(Self::PermissionReplied(serde_json::from_value(props)?)),
-                "question.asked" => Ok(Self::QuestionAsked(serde_json::from_value(props)?)),
-                "question.replied" => Ok(Self::QuestionReplied(serde_json::from_value(props)?)),
-                "question.rejected" => Ok(Self::QuestionRejected(serde_json::from_value(props)?)),
+                "session.text.delta" => Ok(Self::MessagePartDelta(text_delta(&props, "text"))),
+                "session.reasoning.delta" => {
+                    Ok(Self::MessagePartDelta(text_delta(&props, "reasoning")))
+                }
+                "session.tool.input.started" => Ok(Self::MessagePartUpdated(tool_update(
+                    &props,
+                    WireToolState::Running {
+                        input: BTreeMap::new(),
+                        title: None,
+                        metadata: None,
+                        time: None,
+                    },
+                ))),
+                "session.tool.called" | "session.tool.progress" => {
+                    Ok(Self::MessagePartUpdated(tool_update(
+                        &props,
+                        WireToolState::Running {
+                            input: tool_input(&props),
+                            title: None,
+                            metadata: None,
+                            time: None,
+                        },
+                    )))
+                }
+                "session.tool.success" => Ok(Self::MessagePartUpdated(tool_update(
+                    &props,
+                    WireToolState::Completed {
+                        input: tool_input(&props),
+                        output: content_text(&props),
+                        title: String::new(),
+                        metadata: None,
+                        time: None,
+                    },
+                ))),
+                "session.tool.failed" => Ok(Self::MessagePartUpdated(tool_update(
+                    &props,
+                    WireToolState::Error {
+                        input: tool_input(&props),
+                        error: props
+                            .get("error")
+                            .and_then(|err| err.get("message"))
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("tool failed")
+                            .to_string(),
+                        metadata: None,
+                        time: None,
+                    },
+                ))),
+                "session.step.ended" => {
+                    let tokens = props
+                        .get("tokens")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    let parsed: Option<WireTokens> = serde_json::from_value(tokens).ok();
+                    Ok(Self::MessagePartUpdated(WireMessagePartUpdatedEvent {
+                        session_id: str_field(&props, "sessionID"),
+                        part: WirePart::StepFinish {
+                            id: "step".to_string(),
+                            session_id: str_field(&props, "sessionID"),
+                            message_id: str_field(&props, "assistantMessageID"),
+                            reason: str_field(&props, "finish"),
+                            snapshot: None,
+                            cost: props
+                                .get("cost")
+                                .and_then(serde_json::Value::as_f64)
+                                .unwrap_or(0.0),
+                            tokens: parsed,
+                        },
+                        time: None,
+                    }))
+                }
+                "permission.asked" => match permission_from_payload(props) {
+                    Some(event) => Ok(Self::PermissionAsked(event)),
+                    None => Ok(Self::Ignored { kind: env.kind }),
+                },
+                "question.asked" => match serde_json::from_value(props) {
+                    Ok(event) => Ok(Self::QuestionAsked(event)),
+                    Err(_) => Ok(Self::Ignored { kind: env.kind }),
+                },
+                "permission.replied" => match serde_json::from_value(props) {
+                    Ok(event) => Ok(Self::PermissionReplied(event)),
+                    Err(_) => Ok(Self::Ignored { kind: env.kind }),
+                },
+                "question.replied" | "form.replied" | "question.rejected" | "form.cancelled" => {
+                    let request_id = request_id_field(&props);
+                    let event = WireQuestionRepliedEvent {
+                        session_id: str_field(&props, "sessionID"),
+                        request_id,
+                    };
+                    if env.kind.ends_with("rejected") || env.kind.ends_with("cancelled") {
+                        Ok(Self::QuestionRejected(event))
+                    } else {
+                        Ok(Self::QuestionReplied(event))
+                    }
+                }
+                "form.created" => {
+                    if let Some(event) = question_from_form(&props) {
+                        Ok(Self::QuestionAsked(event))
+                    } else {
+                        match serde_json::from_value(props) {
+                            Ok(event) => Ok(Self::QuestionAsked(event)),
+                            Err(_) => Ok(Self::Ignored { kind: env.kind }),
+                        }
+                    }
+                }
                 _ => Ok(Self::Ignored { kind: env.kind }),
             }
         }
@@ -1654,5 +2090,70 @@ mod tests {
         )
         .unwrap();
         assert_eq!(perm.metadata.command, None);
+    }
+
+    #[test]
+    fn maps_v2_permission_form_reasoning_and_tool_events() {
+        let perm = WireEvent::from_slice(
+            br#"{"type":"permission.asked","data":{"id":"per_1","sessionID":"ses_1","action":"edit","resources":["src/lib.rs"],"save":["src/*"],"metadata":{"filepath":"src/lib.rs"},"source":{"type":"tool","messageID":"msg_1","id":"call_1"}}}"#,
+        )
+        .unwrap();
+        let WireEvent::PermissionAsked(req) = perm else {
+            panic!("expected permission");
+        };
+        let domain = req.into_domain();
+        assert_eq!(domain.permission, "edit");
+        assert_eq!(domain.patterns, vec!["src/lib.rs".to_string()]);
+        assert_eq!(domain.always, vec!["src/*".to_string()]);
+        assert_eq!(domain.filepath.as_deref(), Some("src/lib.rs"));
+        assert_eq!(domain.call_id.as_deref(), Some("call_1"));
+
+        let form = WireEvent::from_slice(
+            br#"{"type":"form.created","data":{"form":{"id":"frm_1","sessionID":"ses_1","title":"Questions","metadata":{"tool":{"messageID":"msg_1","id":"call_q"}},"fields":[{"key":"q0","title":"Target","description":"Which target?","type":"string","options":[{"value":"a","label":"Proxy","description":"local"}],"custom":true},{"key":"q1","title":"Modes","type":"multiselect","options":[{"value":"b","label":"Build"}]}]}}}"#,
+        )
+        .unwrap();
+        let WireEvent::QuestionAsked(req) = form else {
+            panic!("expected form");
+        };
+        let domain = req.into_domain();
+        assert_eq!(domain.id, "frm_1");
+        assert_eq!(domain.questions.len(), 2);
+        assert_eq!(domain.questions[0].header, "Target");
+        assert_eq!(domain.questions[0].options[0].label, "Proxy");
+        assert!(!domain.questions[0].multiple);
+        assert!(domain.questions[1].multiple);
+        assert_eq!(domain.call_id.as_deref(), Some("call_q"));
+
+        let replied = WireEvent::from_slice(
+            br#"{"type":"form.replied","data":{"id":"frm_1","sessionID":"ses_1","answer":{"q0":"Proxy"}}}"#,
+        )
+        .unwrap();
+        let WireEvent::QuestionReplied(ev) = replied else {
+            panic!("expected form reply");
+        };
+        assert_eq!(ev.request_id, "frm_1");
+
+        let delta = WireEvent::from_slice(
+            br#"{"type":"session.reasoning.delta","data":{"sessionID":"ses_1","assistantMessageID":"msg_1","ordinal":0,"delta":"think"}}"#,
+        )
+        .unwrap();
+        let WireEvent::MessagePartDelta(ev) = delta else {
+            panic!("expected reasoning delta");
+        };
+        assert_eq!(ev.field, "reasoning");
+        assert_eq!(ev.part_id, "reasoning-0");
+        assert_eq!(ev.delta, "think");
+
+        let tool = WireEvent::from_slice(
+            br#"{"type":"session.tool.success","data":{"sessionID":"ses_1","assistantMessageID":"msg_1","id":"call_1","content":[{"type":"text","text":"ok"},{"type":"file","uri":"file://x","mime":"text/plain"}],"executed":true}}"#,
+        )
+        .unwrap();
+        let WireEvent::MessagePartUpdated(ev) = tool else {
+            panic!("expected tool success");
+        };
+        let item = ev.part.to_tool_call().expect("tool");
+        assert_eq!(item.output.as_deref(), Some("ok"));
+        assert_eq!(item.id, "call_1");
+        assert!(item.tool.is_empty());
     }
 }

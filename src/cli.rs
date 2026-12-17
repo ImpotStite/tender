@@ -250,13 +250,14 @@ fn once(prompt: &str) -> i32 {
         json!({"role": "system", "content": prefs.system_prompt}),
         json!({"role": "user", "content": crate::files::user_content(prompt, &root)}),
     ];
-    let _ = api::trim_chat_messages(&mut messages, cli_prompt_budget(&model, prefs.max_tokens));
+    let max_tokens = api::clamped_max_output(&model, prefs.max_tokens);
+    let _ = api::trim_chat_messages(&mut messages, cli_prompt_budget(&model, max_tokens));
     let request = api::ChatRequest {
         key,
         endpoint: api::endpoint(),
         model,
         effort: prefs.effort,
-        max_tokens: prefs.max_tokens,
+        max_tokens,
         messages,
     };
     match ask(&rt, &client, request, prefs.show_reasoning) {
@@ -437,10 +438,9 @@ impl Repl {
                 "content": crate::files::user_content(&text, &root)
             }));
         }
-        let removed = api::trim_chat_messages(
-            &mut messages,
-            cli_prompt_budget(&self.model, self.max_tokens),
-        );
+        let max_tokens = api::clamped_max_output(&self.model, self.max_tokens);
+        let removed =
+            api::trim_chat_messages(&mut messages, cli_prompt_budget(&self.model, max_tokens));
         if removed > 0 {
             println!("{DIM}{removed} older message(s) omitted to fit the context window.{RESET}");
         }
@@ -450,7 +450,7 @@ impl Repl {
             endpoint: api::endpoint(),
             model: self.model.clone(),
             effort: self.effort.clone(),
-            max_tokens: self.max_tokens,
+            max_tokens,
             messages,
         };
         match ask(&self.rt, &self.client, request, self.show_reasoning) {

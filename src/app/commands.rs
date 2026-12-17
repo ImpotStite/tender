@@ -16,7 +16,7 @@ impl App {
         let name = parts.next().unwrap_or("").to_lowercase();
         let arg = parts.next().unwrap_or("").trim();
         match name.as_str() {
-            "/help" | "/aide" => self.open_help(),
+            "/help" => self.open_help(),
             "/quit" | "/q" | "/exit" => self.quit(),
             "/agent" => {
                 let lower = arg.to_ascii_lowercase();
@@ -96,7 +96,7 @@ impl App {
                 }
             }
             "/handoff" => self.run_handoff(arg),
-            "/clear" | "/new" | "/nouveau" => {
+            "/clear" | "/new" => {
                 if self.agent.mode.is_agent() {
                     self.new_agent_session();
                 } else {
@@ -106,10 +106,10 @@ impl App {
                     ));
                 }
             }
-            "/history" | "/hist" | "/historique" | "/sessions" => {
+            "/history" | "/hist" | "/sessions" => {
                 self.open_session_picker();
             }
-            "/open" | "/ouvrir" => {
+            "/open" => {
                 if self.agent.mode.is_agent() {
                     let Some(index) = pick_index(arg, self.agent.sessions.len()) else {
                         self.push(Message::error(
@@ -143,7 +143,7 @@ impl App {
                     )));
                 }
             }
-            "/delete" | "/supprimer" | "/suppr" | "/del" => {
+            "/delete" | "/del" => {
                 if self.agent.mode.is_agent() {
                     let Some(index) = pick_index(arg, self.agent.sessions.len()) else {
                         self.push(Message::error(
@@ -244,7 +244,7 @@ impl App {
                     format!("System prompt updated:\n{arg}")
                 }));
             }
-            "/reasoning" | "/think" | "/pensee" => self.toggle_reasoning(),
+            "/reasoning" | "/think" => self.toggle_reasoning(),
             "/effort" => {
                 if arg.is_empty() {
                     self.open_choice_menu(ChoiceMenu::Effort);
@@ -261,7 +261,7 @@ impl App {
                 self.persist_effort();
                 self.push(Message::note(format!("Effort: {}.", self.effort)));
             }
-            "/max-tokens" | "/taille" => match arg.parse::<u32>() {
+            "/max-tokens" => match arg.parse::<u32>() {
                 Ok(value) if (1..=api::MAX_OUTPUT_TOKENS).contains(&value) => {
                     self.max_tokens = value;
                     self.save_config();
@@ -272,7 +272,7 @@ impl App {
                     api::MAX_OUTPUT_TOKENS
                 ))),
             },
-            "/model" | "/models" | "/modele" | "/modeles" | "/modèle" | "/modèles" => {
+            "/model" | "/models" => {
                 if arg.is_empty() {
                     self.open_model_menu();
                     return;
@@ -307,7 +307,7 @@ impl App {
                 self.open_setup();
             }
             "/palette" => self.open_palette(),
-            "/search" | "/recherche" | "/cherche" => self.open_search(arg),
+            "/search" => self.open_search(arg),
             "/regen" | "/retry" | "/regenerate" => self.regenerate(),
             "/undo" | "/rewind" => {
                 self.history_pos = None;
@@ -349,7 +349,7 @@ impl App {
                     "Last turn undone. The prompt was restored to the input.",
                 ));
             }
-            "/copy" | "/copier" => self.copy_last_response(arg == "code"),
+            "/copy" => self.copy_last_response(arg == "code"),
             "/cost" | "/stats" => self.open_stats(),
             "/workspace" | "/ws" | "/cwd" => {
                 if arg.is_empty() {
@@ -395,7 +395,7 @@ impl App {
                     )));
                 }
             }
-            "/title" | "/titre" | "/rename" => {
+            "/title" | "/rename" => {
                 if arg.is_empty() {
                     self.push(Message::note(format!(
                         "Current title: “{}”.",

@@ -8,12 +8,12 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::api::parse_sse_data;
 use crate::harness::types::wire::{
-    WireApiError, WireEvent, WireHealth, WireMessageEnvelope, WirePart, WireSession,
-    WireSessionStatus, WireSnapshotFileDiff,
+    WireApiError, WireEvent, WireMessageEnvelope, WirePart, WireSession, WireSessionStatus,
+    WireSnapshotFileDiff,
 };
 use crate::harness::types::{
     AgentEvent, AgentMessage, AgentRole, AgentSessionSummary, FileDiff, HarnessClient,
-    HarnessFuture, PermissionDecision, PromptRequest, SubagentItem, ToolCallStatus,
+    HarnessFuture, PermissionDecision, PromptRequest, SubagentItem, ToolCallItem, ToolCallStatus,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -95,6 +95,138 @@ impl OpenCodeClient {
             .map_err(|err| format!("OpenCode server connection failed: {err}"))?;
         check_response(resp).await?;
         Ok(())
+    }
+}
+
+fn decode_list<T: DeserializeOwned>(value: Value) -> Result<Vec<T>, String> {
+    let items = value.get("data").cloned().unwrap_or(value);
+    serde_json::from_value(items).map_err(|err| format!("Could not decode OpenCode JSON: {err}"))
+}
+
+fn decode_messages(session_id: &str, value: Value) -> Result<Vec<AgentMessage>, String> {
+    let items = value.get("data").cloned().unwrap_or(value);
+    if let Ok(envelopes) = serde_json::from_value::<Vec<WireMessageEnvelope>>(items.clone()) {
+        return Ok(envelopes
+            .into_iter()
+            .map(WireMessageEnvelope::into_domain)
+            .collect());
+    }
+    let Some(list) = items.as_array() else {
+        return Err("Could not decode OpenCode messages.".to_string());
+    };
+    Ok(list
+        .iter()
+        .filter_map(|item| v2_message(session_id, item))
+        .collect())
+}
+
+fn v2_message(session_id: &str, item: &Value) -> Option<AgentMessage> {
+    let kind = item.get("type").and_then(Value::as_str)?;
+    let id = item.get("id").and_then(Value::as_str)?.to_string();
+    let created_ms = item
+        .get("time")
+        .and_then(|time| time.get("created"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    match kind {
+        "user" | "synthetic" | "system" => Some(AgentMessage {
+            id,
+            session_id: session_id.to_string(),
+            role: AgentRole::User,
+            text: item
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            reasoning: String::new(),
+            tools: Vec::new(),
+            subagents: Vec::new(),
+            created_ms,
+            completed_ms: None,
+            tokens_in: 0,
+            tokens_out: 0,
+            tokens_cached: 0,
+            cost: 0.0,
+        }),
+        "assistant" => {
+            let mut text = String::new();
+            let mut reasoning = String::new();
+            let mut tools = Vec::new();
+            if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                for part in parts {
+                    match part.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            if !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(part.get("text").and_then(Value::as_str).unwrap_or(""));
+                        }
+                        Some("reasoning") => {
+                            if !reasoning.is_empty() {
+                                reasoning.push('\n');
+                            }
+                            reasoning
+                                .push_str(part.get("text").and_then(Value::as_str).unwrap_or(""));
+                        }
+                        Some("tool") => {
+                            let status = part
+                                .pointer("/state/status")
+                                .and_then(Value::as_str)
+                                .unwrap_or("running");
+                            tools.push(ToolCallItem {
+                                id: part
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("tool")
+                                    .to_string(),
+                                message_id: id.clone(),
+                                tool: part
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("tool")
+                                    .to_string(),
+                                title: None,
+                                status: match status {
+                                    "completed" => ToolCallStatus::Completed,
+                                    "error" => ToolCallStatus::Error,
+                                    _ => ToolCallStatus::Running,
+                                },
+                                input_summary: String::new(),
+                                input_detail: String::new(),
+                                output: None,
+                                diff: None,
+                                error: part
+                                    .pointer("/state/error/message")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string),
+                                started_ms: None,
+                                ended_ms: None,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Some(AgentMessage {
+                id,
+                session_id: session_id.to_string(),
+                role: AgentRole::Assistant,
+                text,
+                reasoning,
+                tools,
+                subagents: Vec::new(),
+                created_ms,
+                completed_ms: item
+                    .get("time")
+                    .and_then(|time| time.get("completed"))
+                    .and_then(Value::as_u64),
+                tokens_in: 0,
+                tokens_out: 0,
+                tokens_cached: 0,
+                cost: item.get("cost").and_then(Value::as_f64).unwrap_or(0.0),
+            })
+        }
+        _ => None,
     }
 }
 
@@ -302,17 +434,21 @@ impl SseTracker {
             WireEvent::MessagePartUpdated(ev) => self.map_part_updated(ev.session_id, ev.part),
             WireEvent::MessagePartDelta(ev) => {
                 if ev.delta.is_empty()
-                    || ev.field != "text"
                     || self.msg_roles.get(&ev.message_id) == Some(&AgentRole::User)
                 {
                     return Vec::new();
                 }
                 self.idle_sessions.remove(&ev.session_id);
-                let kind = self
-                    .part_kinds
-                    .get(&ev.part_id)
-                    .copied()
-                    .unwrap_or(PartKind::Text);
+                let kind = if ev.field == "reasoning" {
+                    PartKind::Reasoning
+                } else if ev.field == "text" {
+                    self.part_kinds
+                        .get(&ev.part_id)
+                        .copied()
+                        .unwrap_or(PartKind::Text)
+                } else {
+                    return Vec::new();
+                };
                 let streamed = self
                     .part_streamed_bytes
                     .entry(ev.part_id.clone())
@@ -468,14 +604,43 @@ impl SseTracker {
     }
 }
 
+fn form_answer(answers: &[Vec<String>]) -> Value {
+    let mut answer = serde_json::Map::new();
+    for (index, values) in answers.iter().enumerate() {
+        let key = format!("q{index}");
+        match values.as_slice() {
+            [] => {}
+            [one] => {
+                answer.insert(key, Value::String(one.clone()));
+            }
+            many => {
+                answer.insert(
+                    key,
+                    Value::Array(many.iter().cloned().map(Value::String).collect()),
+                );
+            }
+        }
+    }
+    Value::Object(answer)
+}
+
 impl HarnessClient for OpenCodeClient {
     fn health(&self) -> HarnessFuture<'_, String> {
         Box::pin(async move {
-            let health: WireHealth = self
-                .send_json(self.request(reqwest::Method::GET, self.url("/global/health")))
+            let info: Value = self
+                .send_json(self.request(reqwest::Method::GET, self.url("/api/info")))
                 .await?;
-            if health.healthy {
-                Ok(health.version)
+            let version = info
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let healthy = info
+                .get("healthy")
+                .and_then(Value::as_bool)
+                .unwrap_or(!version.is_empty());
+            if healthy && !version.is_empty() {
+                Ok(version)
             } else {
                 Err("OpenCode server reported unhealthy.".to_string())
             }
@@ -484,9 +649,10 @@ impl HarnessClient for OpenCodeClient {
 
     fn list_sessions(&self) -> HarnessFuture<'_, Vec<AgentSessionSummary>> {
         Box::pin(async move {
-            let sessions: Vec<WireSession> = self
-                .send_json(self.request(reqwest::Method::GET, self.url("/session")))
+            let payload: Value = self
+                .send_json(self.request(reqwest::Method::GET, self.url("/api/session?limit=100")))
                 .await?;
+            let sessions: Vec<WireSession> = decode_list(payload)?;
             Ok(sessions
                 .into_iter()
                 .map(WireSession::into_summary)
@@ -503,7 +669,7 @@ impl HarnessClient for OpenCodeClient {
             };
             let session: WireSession = self
                 .send_json(
-                    self.request(reqwest::Method::POST, self.url("/session"))
+                    self.request(reqwest::Method::POST, self.url("/api/session"))
                         .json(&body),
                 )
                 .await?;
@@ -513,21 +679,20 @@ impl HarnessClient for OpenCodeClient {
 
     fn get_messages<'a>(&'a self, session_id: &'a str) -> HarnessFuture<'a, Vec<AgentMessage>> {
         Box::pin(async move {
-            let path = format!("/session/{session_id}/message");
-            let envelopes: Vec<WireMessageEnvelope> = self
+            let path = format!("/api/session/{session_id}/message?limit=200");
+            let payload: Value = self
                 .send_json(self.request(reqwest::Method::GET, self.url(&path)))
                 .await?;
             let revert_cutoff = self
                 .send_json::<WireSession>(self.request(
                     reqwest::Method::GET,
-                    self.url(&format!("/session/{session_id}")),
+                    self.url(&format!("/api/session/{session_id}")),
                 ))
                 .await
                 .ok()
                 .and_then(|session| session.revert.map(|rev| rev.message_id));
-            Ok(envelopes
+            Ok(decode_messages(session_id, payload)?
                 .into_iter()
-                .map(WireMessageEnvelope::into_domain)
                 .filter(|msg| match revert_cutoff.as_deref() {
                     Some(cutoff) if !cutoff.is_empty() => msg.id.as_str() < cutoff,
                     _ => true,
@@ -538,14 +703,14 @@ impl HarnessClient for OpenCodeClient {
 
     fn send_prompt<'a>(&'a self, session_id: &'a str, req: PromptRequest) -> HarnessFuture<'a, ()> {
         Box::pin(async move {
-            let path = format!("/session/{session_id}/prompt_async");
-            let mut body = json!({
-                "parts": [{ "type": "text", "text": req.text }],
-                "model": {
+            let path = format!("/api/session/{session_id}/prompt");
+            let mut body = json!({ "text": req.text });
+            if !req.model_id.is_empty() {
+                body["model"] = json!({
                     "providerID": req.provider_id,
                     "modelID": req.model_id,
-                },
-            });
+                });
+            }
             if let Some(agent) = req.agent.filter(|s| !s.is_empty()) {
                 body["agent"] = Value::String(agent);
             }
@@ -565,7 +730,7 @@ impl HarnessClient for OpenCodeClient {
 
     fn abort<'a>(&'a self, session_id: &'a str) -> HarnessFuture<'a, ()> {
         Box::pin(async move {
-            let path = format!("/session/{session_id}/abort");
+            let path = format!("/api/session/{session_id}/interrupt");
             self.send_empty(self.request(reqwest::Method::POST, self.url(&path)))
                 .await
         })
@@ -577,12 +742,15 @@ impl HarnessClient for OpenCodeClient {
         message_id: &'a str,
     ) -> HarnessFuture<'a, AgentSessionSummary> {
         Box::pin(async move {
-            let path = format!("/session/{session_id}/revert");
+            let stage = format!("/api/session/{session_id}/revert/stage");
             let session: WireSession = self
                 .send_json(
-                    self.request(reqwest::Method::POST, self.url(&path))
+                    self.request(reqwest::Method::POST, self.url(&stage))
                         .json(&json!({ "messageID": message_id })),
                 )
+                .await?;
+            let commit = format!("/api/session/{session_id}/revert/commit");
+            self.send_empty(self.request(reqwest::Method::POST, self.url(&commit)))
                 .await?;
             Ok(session.into_summary())
         })
@@ -594,7 +762,7 @@ impl HarnessClient for OpenCodeClient {
         message_id: Option<&'a str>,
     ) -> HarnessFuture<'a, AgentSessionSummary> {
         Box::pin(async move {
-            let path = format!("/session/{session_id}/fork");
+            let path = format!("/api/session/{session_id}/fork");
             let body = match message_id {
                 Some(id) if !id.is_empty() => json!({ "messageID": id }),
                 _ => json!({}),
@@ -611,7 +779,7 @@ impl HarnessClient for OpenCodeClient {
 
     fn delete_session<'a>(&'a self, session_id: &'a str) -> HarnessFuture<'a, ()> {
         Box::pin(async move {
-            let path = format!("/session/{session_id}");
+            let path = format!("/api/session/{session_id}");
             self.send_empty(self.request(reqwest::Method::DELETE, self.url(&path)))
                 .await
         })
@@ -623,10 +791,10 @@ impl HarnessClient for OpenCodeClient {
         message_id: Option<&'a str>,
     ) -> HarnessFuture<'a, Vec<FileDiff>> {
         Box::pin(async move {
-            let path = format!("/session/{session_id}/diff");
+            let path = format!("/api/session/{session_id}/diff");
             let mut req = self.request(reqwest::Method::GET, self.url(&path));
             if let Some(id) = message_id.filter(|s| !s.is_empty()) {
-                req = req.query(&[("messageID", id)]);
+                req = req.query(&[("from", id)]);
             }
             let diffs: Vec<WireSnapshotFileDiff> = self.send_json(req).await?;
             Ok(diffs
@@ -638,13 +806,14 @@ impl HarnessClient for OpenCodeClient {
 
     fn reply_permission<'a>(
         &'a self,
+        session_id: &'a str,
         request_id: &'a str,
         decision: PermissionDecision,
         message: Option<&'a str>,
     ) -> HarnessFuture<'a, ()> {
         Box::pin(async move {
-            let path = format!("/permission/{request_id}/reply");
-            let mut body = json!({ "reply": decision });
+            let path = format!("/api/session/{session_id}/permission/{request_id}/reply");
+            let mut body = json!({ "decision": decision });
             if let Some(msg) = message.filter(|s| !s.is_empty()) {
                 body["message"] = Value::String(msg.to_string());
             }
@@ -658,23 +827,28 @@ impl HarnessClient for OpenCodeClient {
 
     fn reply_question<'a>(
         &'a self,
+        session_id: &'a str,
         request_id: &'a str,
         answers: Vec<Vec<String>>,
     ) -> HarnessFuture<'a, ()> {
         Box::pin(async move {
-            let path = format!("/question/{request_id}/reply");
+            let path = format!("/api/session/{session_id}/form/{request_id}/reply");
             self.send_empty(
                 self.request(reqwest::Method::POST, self.url(&path))
-                    .json(&json!({ "answers": answers })),
+                    .json(&json!({ "answer": form_answer(&answers) })),
             )
             .await
         })
     }
 
-    fn reject_question<'a>(&'a self, request_id: &'a str) -> HarnessFuture<'a, ()> {
+    fn reject_question<'a>(
+        &'a self,
+        session_id: &'a str,
+        request_id: &'a str,
+    ) -> HarnessFuture<'a, ()> {
         Box::pin(async move {
-            let path = format!("/question/{request_id}/reject");
-            self.send_empty(self.request(reqwest::Method::POST, self.url(&path)))
+            let path = format!("/api/session/{session_id}/form/{request_id}");
+            self.send_empty(self.request(reqwest::Method::DELETE, self.url(&path)))
                 .await
         })
     }
@@ -687,7 +861,7 @@ impl HarnessClient for OpenCodeClient {
             while !tx.is_closed() {
                 let connect_res = tokio::time::timeout(
                     SSE_CONNECT_TIMEOUT,
-                    self.request(reqwest::Method::GET, self.url("/event"))
+                    self.request(reqwest::Method::GET, self.url("/api/event"))
                         .header("Accept", "text/event-stream")
                         .send(),
                 )
@@ -853,6 +1027,20 @@ mod tests {
         std::fs::read(&path).unwrap()
     }
 
+    #[test]
+    fn reasoning_delta_reaches_the_transcript() {
+        let mut tracker = SseTracker::default();
+        let wire = WireEvent::from_slice(
+            br#"{"type":"session.reasoning.delta","data":{"sessionID":"ses_1","assistantMessageID":"msg_1","ordinal":0,"delta":"think"}}"#,
+        )
+        .unwrap();
+        let events = tracker.map_event(wire);
+        assert!(matches!(
+            events.as_slice(),
+            [AgentEvent::ReasoningDelta { delta, .. }] if delta == "think"
+        ));
+    }
+
     async fn spawn_mock_opencode(
         drop_first_sse: bool,
     ) -> (String, Arc<Mutex<Vec<(String, String, Value)>>>) {
@@ -910,50 +1098,59 @@ mod tests {
                         method.as_str(),
                         target.as_str(),
                     ) {
-                        ("GET", "/global/health") => {
+                        ("GET", p) if p.split('?').next() == Some("/api/info") => {
                             (200, "application/json", fixture("health.json"))
                         }
-                        ("GET", "/session") => {
+                        ("GET", p) if p.split('?').next() == Some("/api/session") => {
                             (200, "application/json", fixture("session_list.json"))
                         }
-                        ("POST", "/session") => {
+                        ("POST", "/api/session") => {
                             (200, "application/json", fixture("session_create.json"))
                         }
-                        ("GET", p) if p.ends_with("/message") && !p.contains("ses_missing") => {
+                        ("GET", p)
+                            if p.split('?')
+                                .next()
+                                .is_some_and(|path| path.ends_with("/message"))
+                                && !p.contains("ses_missing") =>
+                        {
                             (200, "application/json", fixture("messages_after_tool.json"))
                         }
-                        ("POST", p) if p.ends_with("/prompt_async") => {
-                            if json_body.get("parts").is_none() {
+                        ("POST", p)
+                            if p.split('?')
+                                .next()
+                                .is_some_and(|path| path.ends_with("/prompt")) =>
+                        {
+                            if json_body.get("text").is_none() {
                                 (400, "application/json", fixture("error_400.json"))
                             } else {
                                 (204, "application/json", Vec::new())
                             }
                         }
-                        ("POST", p) if p.ends_with("/abort") => {
+                        ("POST", p) if p.ends_with("/interrupt") => {
                             (200, "application/json", fixture("session_abort.json"))
                         }
-                        ("POST", p) if p.ends_with("/revert") => {
+                        ("POST", p) if p.ends_with("/revert/stage") => {
                             (200, "application/json", fixture("session_revert.json"))
+                        }
+                        ("POST", p) if p.ends_with("/revert/commit") => {
+                            (204, "application/json", Vec::new())
                         }
                         ("POST", p) if p.ends_with("/fork") => {
                             (200, "application/json", fixture("session_fork.json"))
                         }
-                        ("DELETE", p) if p.starts_with("/session/") => {
+                        ("DELETE", p) if p.starts_with("/api/session/") => {
                             (200, "application/json", b"true".to_vec())
                         }
                         ("GET", p) if p.contains("/diff") => {
                             (200, "application/json", fixture("session_diff.json"))
                         }
-                        ("POST", p) if p.starts_with("/permission/") && p.ends_with("/reply") => {
+                        ("POST", p) if p.contains("/permission/") && p.ends_with("/reply") => {
                             (200, "application/json", fixture("permission_reply.json"))
                         }
-                        ("POST", p) if p.starts_with("/question/") && p.ends_with("/reply") => {
+                        ("POST", p) if p.contains("/form/") && p.ends_with("/reply") => {
                             (200, "application/json", fixture("question_reply.json"))
                         }
-                        ("POST", p) if p.starts_with("/question/") && p.ends_with("/reject") => {
-                            (200, "application/json", b"true".to_vec())
-                        }
-                        ("GET", "/event") => {
+                        ("GET", p) if p.split('?').next() == Some("/api/event") => {
                             let hit = sse_hits_conn.fetch_add(1, Ordering::Relaxed);
                             let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
                             let _ = w.write_all(head.as_bytes()).await;
@@ -1021,14 +1218,14 @@ mod tests {
         assert_eq!(reverted.id, sid);
         assert!(client.get_diff(&sid, None).await.unwrap().is_empty());
         client
-            .reply_permission("per_1", PermissionDecision::Once, None)
+            .reply_permission("ses_1", "per_1", PermissionDecision::Once, None)
             .await
             .unwrap();
         client
-            .reply_question("que_1", vec![vec!["Proxy".to_string()]])
+            .reply_question("ses_1", "que_1", vec![vec!["Proxy".to_string()]])
             .await
             .unwrap();
-        client.reject_question("que_1").await.unwrap();
+        client.reject_question("ses_1", "que_1").await.unwrap();
         client.delete_session(&sid).await.unwrap();
 
         let err = client.get_messages("ses_missing").await.unwrap_err();
@@ -1036,8 +1233,20 @@ mod tests {
 
         let recorded = calls.lock().await;
         assert!(recorded.iter().any(|(m, p, b)| m == "POST"
-            && p.ends_with("/prompt_async")
+            && p.split('?')
+                .next()
+                .is_some_and(|path| path.ends_with("/prompt"))
             && b["variant"] == "medium"));
+        assert!(recorded.iter().any(|(m, p, b)| m == "POST"
+            && p.split('?')
+                .next()
+                .is_some_and(|path| path.ends_with("/permission/per_1/reply"))
+            && b["decision"] == "once"));
+        assert!(recorded.iter().any(|(m, p, b)| m == "POST"
+            && p.split('?')
+                .next()
+                .is_some_and(|path| path.ends_with("/form/que_1/reply"))
+            && b["answer"]["q0"] == "Proxy"));
     }
 
     #[tokio::test]
@@ -1220,7 +1429,8 @@ mod tests {
                         }
                     }
                     let target = req_line.split_whitespace().nth(1).unwrap_or("");
-                    let body = if target == "/session/ses_rev" {
+                    let path = target.split('?').next().unwrap_or(target);
+                    let body = if path == "/api/session/ses_rev" {
                         r#"{"id":"ses_rev","title":"Rev","directory":".","time":{"created":1,"updated":2},"revert":{"messageID":"msg_2"}}"#
                     } else {
                         r#"[

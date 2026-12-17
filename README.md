@@ -22,7 +22,7 @@ Tender is not affiliated with Fortytwo Network.
 - **Agent Mode by default (via OpenCode)**: starts in Agent `Build` mode when `opencode` is available (falling back cleanly to standalone **Chat** otherwise), and lets you switch anytime between **Agent** (`Build` / `Plan`) and **Chat** (`/agent off` or `/chat`) with automatic context carry-over, live tool cards, collapsible file diffs, subagent indicators, context occupancy gauge, interactive permission/question modals, `/handoff`, and Markdown export (`<details>`).
 - **API key isolation for Agent Mode**: OpenCode never sees your real `FORTYTWO_API_KEY`. It receives an ephemeral per-launch local token pointing to Tender's loopback proxy (`127.0.0.1`), which normalizes reasoning parameters, injects your real API key upstream, and computes billed Fortytwo costs.
 - **Reasoning model support**: show or hide `<think>` blocks and reasoning fields with `/reasoning`. Reasoning is saved with each conversation.
-- **Context and cost estimates**: tracks each model's published context window and up to 235,929 output tokens (`1,048,576` context for `deepseek/deepseek-v4.1-flash-1017` at `$0.30 / $0.014 / $1.20` per 1M input/cached/output; `262,144` for `qwen/qwen3.8-27b` at the active temporary 80% promo `$0.085 / $0.017 / $0.51` vs `$0.425 / $0.085 / $2.55` catalog, `nvidia/nemotron-3.5-super-vl` at `$0.15 / $0.015 / $0.45`, and any `:free` variant automatically at `$0` inheriting its base model's context window).
+- **Context and cost estimates**: Qwen4 `qwen/qwen4-35b-a3b` has a 1,048,576 context and a 131,072 output cap, at 20% off until 29 December 2026, 12:00 UTC (`$0.048 / $0.0024 / $0.288` per 1M input/cached/output, catalog `$0.06 / $0.003 / $0.36`). DeepSeek V4.1 Flash has the same context, a 262,144 output cap, and `$0.30 / $0.006 / $1.20`. Nemotron 3.5 Super VL has a 262,144 context and a 235,929 output cap. A `:free` id stays at `$0` and keeps its base model's window. The retired id `qwen/qwen3.8-27b` uses the Qwen4 window and prices while Fortytwo still serves it.
 - **Workspace `@file` mentions**: type `@` in the TUI input to autocomplete and attach files from the current workspace directly into your prompt (configurable via `/workspace`).
 - **Conversation history** saved as JSON under `history/`. Resume with `/open`, `/title`, `/fork`, and `/export`.
 - **CLI modes**: interactive `--cli`, one-shot `--once`, one-shot agent `--agent --once`, and `--check`.
@@ -119,7 +119,7 @@ Commands work in the TUI (Chat commands also work in `--cli`):
 | `/build` | Switch Agent mode to `Build` (full agent with configured permission policy). |
 | `/plan` | Switch Agent mode to read-only `Plan`. |
 | `/chat` | Return to direct Chat mode while preserving context. |
-| `/permissions [strict\|ask\|auto]` | Open the interactive Agent permission policy menu or set it directly (default `auto`; saved to `config.json`). |
+| `/permissions [strict\|ask\|auto]` | Open the interactive Agent permission policy menu or set it directly (default `ask`; saved to `config.json`). |
 | `/harness [status\|logs\|restart]` | Show OpenCode harness state/session, tail logs, or restart the process. |
 | `/handoff [goal]` | Summarize the current Agent session (goal, diffs, tool calls) into a fresh Agent session. |
 | `/system [text]` | View or set the global default system prompt (`/system reset` restores the built-in default). |
@@ -129,7 +129,7 @@ Commands work in the TUI (Chat commands also work in `--cli`):
 | `/new` | Start a new conversation or Agent session; previous ones remain saved. |
 | `/reasoning` | Toggle reasoning visibility. |
 | `/effort [level]` | Set the effort level. In the TUI, omitting the level opens a selection menu. |
-| `/max-tokens <n>` | Set the response token limit, from `1` to `235929`. |
+| `/max-tokens <n>` | Set the response token limit, from `1` to `262144`. Each request is clamped to the active model's published output cap. |
 | `/model [id]` | Choose a model. In the TUI, omitting the ID opens the selection menu and refreshes the list. |
 | `/theme [name]` | Choose a theme. In the TUI, omitting the name opens a selection menu. |
 | `/title <text>` | Rename the current conversation. |
@@ -143,8 +143,6 @@ Commands work in the TUI (Chat commands also work in `--cli`):
 | `/workspace [path]` | Show or set the folder used by `@file` mentions (`/workspace reset` restores the launch folder). |
 | `/setup` | Open the API key and endpoint menu. It also appears the first time Tender starts. |
 | `/quit` | Quit the application. |
-
-The previous French command spellings remain accepted as compatibility aliases.
 
 ---
 

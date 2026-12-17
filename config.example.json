@@ -1,6 +1,6 @@
 {
-  "model": "qwen/qwen3.8-27b",
-  "effort": "low",
+  "model": "qwen/qwen4-35b-a3b",
+  "effort": "medium",
   "max_tokens": 16384,
   "show_reasoning": false,
   "theme": "engine",

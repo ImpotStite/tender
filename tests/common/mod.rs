@@ -159,46 +159,54 @@ pub async fn spawn_fixture_opencode() -> (String, Arc<Mutex<Vec<(String, String,
                     .push((method.clone(), target.clone(), json_body));
 
                 match (method.as_str(), target.as_str()) {
-                    ("GET", "/global/health") => {
+                    ("GET", p) if p.split('?').next() == Some("/api/info") => {
                         write_json(&mut w, 200, &fixture_bytes("health.json")).await;
                     }
-                    ("GET", "/session") => {
+                    ("GET", p) if p.split('?').next() == Some("/api/session") => {
                         write_json(&mut w, 200, &fixture_bytes("session_list.json")).await;
                     }
-                    ("POST", "/session") => {
+                    ("POST", "/api/session") => {
                         write_json(&mut w, 200, &fixture_bytes("session_create.json")).await;
                     }
-                    ("GET", p) if p.ends_with("/message") => {
+                    ("GET", p)
+                        if p.split('?')
+                            .next()
+                            .is_some_and(|path| path.ends_with("/message")) =>
+                    {
                         write_json(&mut w, 200, &fixture_bytes("messages_after_tool.json")).await;
                     }
-                    ("POST", p) if p.ends_with("/prompt_async") => {
+                    ("POST", p)
+                        if p.split('?')
+                            .next()
+                            .is_some_and(|path| path.ends_with("/prompt")) =>
+                    {
                         write_json(&mut w, 204, &[]).await;
                     }
-                    ("POST", p) if p.ends_with("/abort") => {
+                    ("POST", p) if p.ends_with("/interrupt") => {
                         write_json(&mut w, 200, &fixture_bytes("session_abort.json")).await;
                     }
-                    ("POST", p) if p.ends_with("/revert") => {
+                    ("POST", p) if p.ends_with("/revert/stage") => {
                         write_json(&mut w, 200, &fixture_bytes("session_revert.json")).await;
+                    }
+                    ("POST", p) if p.ends_with("/revert/commit") => {
+                        write_json(&mut w, 204, &[]).await;
                     }
                     ("POST", p) if p.ends_with("/fork") => {
                         write_json(&mut w, 200, &fixture_bytes("session_fork.json")).await;
                     }
-                    ("DELETE", p) if p.starts_with("/session/") => {
+                    ("DELETE", p) if p.starts_with("/api/session/") => {
                         write_json(&mut w, 200, b"true").await;
                     }
                     ("GET", p) if p.contains("/diff") => {
                         write_json(&mut w, 200, &fixture_bytes("session_diff.json")).await;
                     }
-                    ("POST", p) if p.starts_with("/permission/") && p.ends_with("/reply") => {
+                    ("POST", p) if p.contains("/permission/") && p.ends_with("/reply") => {
                         write_json(&mut w, 200, &fixture_bytes("permission_reply.json")).await;
                     }
-                    ("POST", p) if p.starts_with("/question/") && p.ends_with("/reply") => {
+                    ("POST", p) if p.contains("/form/") && p.ends_with("/reply") => {
                         write_json(&mut w, 200, &fixture_bytes("question_reply.json")).await;
                     }
-                    ("POST", p) if p.starts_with("/question/") && p.ends_with("/reject") => {
-                        write_json(&mut w, 200, b"true").await;
-                    }
-                    ("GET", "/event") => {
+                    ("GET", p) if p.split('?').next() == Some("/api/event") => {
                         let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
                         let _ = w.write_all(head.as_bytes()).await;
                         let _ = w.write_all(&fixture_bytes("sse_stream.txt")).await;

@@ -267,9 +267,31 @@ fn upsert_session(sessions: &mut Vec<AgentSessionSummary>, summary: AgentSession
 
 fn upsert_tool(
     list: &mut Vec<crate::harness::types::ToolCallItem>,
-    tool: crate::harness::types::ToolCallItem,
+    mut tool: crate::harness::types::ToolCallItem,
 ) {
     if let Some(existing) = list.iter_mut().find(|t| t.id == tool.id) {
+        if tool.tool.is_empty() {
+            tool.tool = existing.tool.clone();
+        }
+        if tool.title.is_none() {
+            tool.title = existing.title.clone();
+        }
+        if tool.input_summary.is_empty() && matches!(tool.input_detail.trim(), "" | "{}" | "null") {
+            tool.input_summary = existing.input_summary.clone();
+            tool.input_detail = existing.input_detail.clone();
+        }
+        if tool.output.is_none() {
+            tool.output = existing.output.clone();
+        }
+        if tool.diff.is_none() {
+            tool.diff = existing.diff.clone();
+        }
+        if tool.started_ms.is_none() {
+            tool.started_ms = existing.started_ms;
+        }
+        if tool.ended_ms.is_none() {
+            tool.ended_ms = existing.ended_ms;
+        }
         *existing = tool;
     } else {
         list.push(tool);
@@ -1852,7 +1874,10 @@ impl App {
             (rt.client.clone(), rt.op_tx.clone())
         };
         let job = self.rt.spawn(async move {
-            if let Err(err) = client.reply_permission(&req.id, decision, None).await {
+            if let Err(err) = client
+                .reply_permission(&req.session_id, &req.id, decision, None)
+                .await
+            {
                 let _ = op_tx.send(AgentOp::PermissionDenied { request: req, err });
             }
         });
@@ -1915,7 +1940,10 @@ impl App {
         };
         let answers_sent = answers.clone();
         let job = self.rt.spawn(async move {
-            if let Err(err) = client.reply_question(&request_id, answers_sent).await {
+            if let Err(err) = client
+                .reply_question(&request.session_id, &request_id, answers_sent)
+                .await
+            {
                 let _ = op_tx.send(AgentOp::QuestionFailed {
                     request,
                     answers,
@@ -1942,7 +1970,7 @@ impl App {
             (rt.client.clone(), rt.op_tx.clone())
         };
         let job = self.rt.spawn(async move {
-            if let Err(err) = client.reject_question(&req.id).await {
+            if let Err(err) = client.reject_question(&req.session_id, &req.id).await {
                 let _ = op_tx.send(AgentOp::OperationFailed(err));
             }
         });
@@ -2119,12 +2147,12 @@ mod tests {
 
         app.on_proxy_usage(ProxyUsageEvent {
             model: "qwen/qwen3.8-27b".into(),
-            prompt_tokens: 200_000,
+            prompt_tokens: 800_000,
             completion_tokens: 1_000,
             cached_tokens: Some(50_000),
             request_id: None,
         });
-        assert_eq!(app.session_in, base_in + 200_000);
+        assert_eq!(app.session_in, base_in + 800_000);
         assert_eq!(app.session_out, base_out + 1_000);
         assert!(app.session_cost > base_cost);
         assert!(app.agent.gauge.percent() >= 75);

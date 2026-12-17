@@ -6,9 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-use crate::api::{
-    context_window_for_with_overrides, rates_for_with_overrides, EFFORTS, MAX_OUTPUT_TOKENS,
-};
+use crate::api::{context_window_for_with_overrides, rates_for_with_overrides, EFFORTS};
 use crate::harness::types::{ModelOverride, PermissionPolicy};
 
 static TMP_SEQ: AtomicU32 = AtomicU32::new(1);
@@ -179,7 +177,7 @@ pub fn configured_model_ids(input: &OpenCodeConfigInput) -> BTreeSet<String> {
     let mut model_ids = BTreeSet::new();
     for known in [
         "deepseek/deepseek-v4.1-flash-1017",
-        "qwen/qwen3.8-27b",
+        "qwen/qwen4-35b-a3b",
         "nvidia/nemotron-3.5-super-vl",
     ] {
         model_ids.insert(known.to_string());
@@ -216,10 +214,11 @@ pub fn build_opencode_config(input: &OpenCodeConfigInput) -> Value {
     let mut models = serde_json::Map::new();
     for id in model_ids {
         let context = context_window_for_with_overrides(&id, &input.model_overrides);
-        let output_limit = if context <= MAX_OUTPUT_TOKENS {
+        let cap = crate::api::max_output_for(&id);
+        let output_limit = if context <= cap {
             context.saturating_sub(4_096).max(1)
         } else {
-            MAX_OUTPUT_TOKENS
+            cap
         };
         let rates = rates_for_with_overrides(&id, &input.model_overrides);
         models.insert(
@@ -440,11 +439,11 @@ mod tests {
         );
         assert_eq!(
             parsed["provider"]["fortytwo"]["models"]["qwen/qwen3.8-27b"]["limit"]["context"],
-            262_144
+            1_048_576
         );
         assert_eq!(
             parsed["provider"]["fortytwo"]["models"]["qwen/qwen3.8-27b"]["limit"]["output"],
-            235_929
+            131_072
         );
         assert_eq!(
             parsed["provider"]["fortytwo"]["models"]["custom/model"]["limit"]["context"],
@@ -533,7 +532,7 @@ mod tests {
         let models = &strict["provider"]["fortytwo"]["models"];
         assert!(models.get("custom/model-x").is_some());
         let free_qwen = &models["qwen/qwen3.8-27b:free"];
-        assert_eq!(free_qwen["limit"]["context"], 262_144);
+        assert_eq!(free_qwen["limit"]["context"], 1_048_576);
         assert_eq!(free_qwen["cost"]["input"], 0.0);
         assert_eq!(free_qwen["cost"]["output"], 0.0);
 

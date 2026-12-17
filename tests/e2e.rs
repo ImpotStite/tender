@@ -215,11 +215,11 @@ async fn spawn_interactive_mock_opencode() -> (String, Arc<Mutex<Vec<(String, St
                     .push((method.clone(), target.clone(), parsed));
 
                 match (method.as_str(), target.as_str()) {
-                    ("GET", "/global/health") => {
+                    ("GET", "/api/info") => {
                         common::write_json(&mut w, 200, br#"{"healthy":true,"version":"1.19.5"}"#)
                             .await;
                     }
-                    ("POST", "/session") => {
+                    ("POST", "/api/session") => {
                         let n = seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let id = format!("ses_e2e_{n}");
                         let body = serde_json::to_vec(&json!({
@@ -231,7 +231,7 @@ async fn spawn_interactive_mock_opencode() -> (String, Arc<Mutex<Vec<(String, St
                         .unwrap();
                         common::write_json(&mut w, 200, &body).await;
                     }
-                    ("GET", "/session") => {
+                    ("GET", p) if p.split('?').next() == Some("/api/session") => {
                         let body = serde_json::to_vec(&json!([{
                             "id": "ses_e2e_1",
                             "title": "E2E Session",
@@ -241,16 +241,20 @@ async fn spawn_interactive_mock_opencode() -> (String, Arc<Mutex<Vec<(String, St
                         .unwrap();
                         common::write_json(&mut w, 200, &body).await;
                     }
-                    ("POST", p) if p.ends_with("/prompt_async") => {
+                    ("POST", p)
+                        if p.split('?')
+                            .next()
+                            .is_some_and(|path| path.ends_with("/prompt")) =>
+                    {
                         common::write_json(&mut w, 204, &[]).await;
                     }
-                    ("POST", p) if p.starts_with("/permission/") && p.ends_with("/reply") => {
+                    ("POST", p) if p.contains("/permission/") && p.ends_with("/reply") => {
                         common::write_json(&mut w, 200, b"true").await;
                     }
-                    ("POST", p) if p.starts_with("/question/") && p.ends_with("/reply") => {
+                    ("POST", p) if p.contains("/form/") && p.ends_with("/reply") => {
                         common::write_json(&mut w, 200, b"true").await;
                     }
-                    ("GET", "/event") => {
+                    ("GET", "/api/event") => {
                         let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
                         let _ = w.write_all(head.as_bytes()).await;
                         let _ = w.write_all(sse_conn.as_bytes()).await;
@@ -279,7 +283,7 @@ fn e2e_agent_full_loop_ui_modals_handoff_and_export() {
     let sse_lines = vec![
         "data: {\"choices\":[{\"delta\":{\"reasoning\":\"planning\"}}]}\n\n".to_string(),
         "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n".to_string(),
-        "data: {\"usage\":{\"prompt_tokens\":200000,\"completion_tokens\":1000,\"prompt_tokens_details\":{\"cached_tokens\":40000}}}\n\n".to_string(),
+        "data: {\"usage\":{\"prompt_tokens\":800000,\"completion_tokens\":1000,\"prompt_tokens_details\":{\"cached_tokens\":40000}}}\n\n".to_string(),
         "data: [DONE]\n\n".to_string(),
     ];
     let (upstream, upstream_calls) = server_rt.block_on(common::spawn_mock_fortytwo(sse_lines));
@@ -429,14 +433,19 @@ fn e2e_agent_full_loop_ui_modals_handoff_and_export() {
         app.drain();
         let captured = server_rt.block_on(oc_calls.lock()).clone();
         saw_perm_reply = captured.iter().any(|(m, p, b)| {
-            m == "POST" && p == "/permission/per_e2e_1/reply" && b["reply"] == "once"
+            m == "POST" && p.ends_with("/permission/per_e2e_1/reply") && b["decision"] == "once"
         });
         saw_question_reply = captured
             .iter()
-            .any(|(m, p, _)| m == "POST" && p == "/question/que_e2e_1/reply");
+            .any(|(m, p, _)| m == "POST" && p.ends_with("/form/que_e2e_1/reply"));
         prompt_posts = captured
             .iter()
-            .filter(|(m, p, _)| m == "POST" && p.ends_with("/prompt_async"))
+            .filter(|(m, p, _)| {
+                m == "POST"
+                    && p.split('?')
+                        .next()
+                        .is_some_and(|path| path.ends_with("/prompt"))
+            })
             .count();
         if saw_perm_reply && saw_question_reply && prompt_posts >= 2 {
             break;
@@ -445,10 +454,7 @@ fn e2e_agent_full_loop_ui_modals_handoff_and_export() {
     }
     assert!(saw_perm_reply, "expected permission reply POST");
     assert!(saw_question_reply, "expected question reply POST");
-    assert!(
-        prompt_posts >= 2,
-        "expected initial + handoff prompt_async POSTs"
-    );
+    assert!(prompt_posts >= 2, "expected initial + handoff prompt POSTs");
 
     let recorded_upstream = server_rt.block_on(upstream_calls.lock()).clone();
     assert_eq!(recorded_upstream.len(), 1);
@@ -525,9 +531,7 @@ fn live_opencode_smoke() {
         .expect("spawn opencode serve");
 
     let client = OpenCodeClient::new(proc.base_url(), reqwest::Client::new());
-    let version = rt
-        .block_on(client.health())
-        .expect("opencode /global/health");
+    let version = rt.block_on(client.health()).expect("opencode /api/info");
     assert!(!version.is_empty());
 
     let (ev_tx, mut ev_rx) = unbounded_channel();

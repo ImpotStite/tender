@@ -1797,11 +1797,14 @@ mod tests {
             model_context_limit("deepseek/deepseek-v4.1-flash-1017"),
             api::DEEPSEEK_CONTEXT_TOKENS
         );
-        assert_eq!(model_context_limit("qwen/qwen3.8-27b"), api::CONTEXT_TOKENS);
+        assert_eq!(
+            model_context_limit("qwen/qwen4-35b-a3b"),
+            api::CONTEXT_TOKENS
+        );
         assert_eq!(model_context_limit("autre"), api::CONTEXT_TOKENS);
-        assert_eq!(api::CONTEXT_TOKENS, 262_144);
+        assert_eq!(api::CONTEXT_TOKENS, 1_048_576);
         assert_eq!(api::DEEPSEEK_CONTEXT_TOKENS, 1_048_576);
-        assert_eq!(api::MAX_OUTPUT_TOKENS, 235_929);
+        assert_eq!(api::MAX_OUTPUT_TOKENS, 262_144);
 
         assert_eq!(format_tokens(500), "500");
         assert_eq!(format_tokens(15_400), "15.4k");
@@ -1814,23 +1817,23 @@ mod tests {
         assert!((deepseek - 1.50).abs() < 1e-9);
         let deepseek_cache =
             estimate_cost("deepseek/deepseek-v4.1-flash-1017", 1_000_000, 0, 1_000_000);
-        assert!((deepseek_cache - 0.014).abs() < 1e-9);
+        assert!((deepseek_cache - 0.006).abs() < 1e-9);
         let deepseek_partial = estimate_cost(
             "deepseek/deepseek-v4.1-flash-1017",
             1_000_000,
             500_000,
             200_000,
         );
-        assert!((deepseek_partial - 0.8428).abs() < 1e-9);
+        assert!((deepseek_partial - 0.8412).abs() < 1e-9);
 
-        let cost = estimate_cost("qwen/qwen3.8-27b", 1_000_000, 1_000_000, 0);
-        assert!((cost - 0.595).abs() < 1e-9);
+        let cost = estimate_cost("qwen/qwen4-35b-a3b", 1_000_000, 1_000_000, 0);
+        assert!((cost - 0.336).abs() < 1e-9);
 
-        let cached = estimate_cost("qwen/qwen3.8-27b", 1_000_000, 0, 1_000_000);
-        assert!((cached - 0.017).abs() < 1e-9);
+        let cached = estimate_cost("qwen/qwen4-35b-a3b", 1_000_000, 0, 1_000_000);
+        assert!((cached - 0.0024).abs() < 1e-9);
 
-        let partial = estimate_cost("qwen/qwen3.8-27b", 1_000_000, 0, 200_000);
-        assert!((partial - 0.0714).abs() < 1e-9);
+        let partial = estimate_cost("qwen/qwen4-35b-a3b", 1_000_000, 0, 200_000);
+        assert!((partial - 0.03888).abs() < 1e-9);
 
         let nemotron = estimate_cost("nvidia/nemotron-3.5-super-vl", 1_000_000, 1_000_000, 0);
         assert!((nemotron - 0.60).abs() < 1e-9);
@@ -1875,7 +1878,7 @@ mod tests {
 
     #[test]
     fn model_command_aliases_open_the_same_menu() {
-        for name in ["/model", "/models", "/modele", "/modèle"] {
+        for name in ["/model", "/models"] {
             let mut app = chat_app();
             app.command(name);
             assert_eq!(app.choice_menu, Some(ChoiceMenu::Model), "{name}");
@@ -2478,10 +2481,38 @@ mod tests {
 
     #[test]
     fn history_aliases_open_the_session_picker() {
-        for name in ["/history", "/hist", "/historique", "/sessions"] {
+        for name in ["/history", "/hist", "/sessions"] {
             let mut app = chat_app();
             app.command(name);
             assert!(app.session_picker_open, "{name}");
+        }
+    }
+
+    #[test]
+    fn french_command_spellings_are_unknown() {
+        for name in [
+            "/aide",
+            "/nouveau",
+            "/historique",
+            "/ouvrir",
+            "/supprimer",
+            "/modele",
+            "/modèle",
+            "/copier",
+            "/titre",
+            "/pensee",
+            "/taille",
+            "/recherche",
+        ] {
+            let mut app = chat_app();
+            app.command(name);
+            assert_eq!(app.choice_menu, None, "{name}");
+            assert!(
+                app.messages.iter().any(|message| {
+                    message.kind == Kind::Error && message.body.contains("Unknown command")
+                }),
+                "{name}"
+            );
         }
     }
 

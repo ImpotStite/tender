@@ -19,6 +19,6 @@ Full runbook: [`../workflows/multi-agent.md`](../workflows/multi-agent.md). Shor
    - Worktrees & branches: `git worktree list` / `t3_worktree_list`.
    - Open PRs & issues: `pull_request_list` and `list_issues`.
 2. **Respect file ownership:** If another active thread or Draft PR already touches the same file, warn the user. Do not take a "slice". PLAN lots have exclusive file lists; `src/harness/types.rs` (once it exists) is read-only outside a `chore/contract-*` PR.
-3. **Do not use `BACKLOG.md` as a live lock file:** Status lives in the thread, the Draft PR, and `PLAN.md` checkboxes **on `main` after merge**. Update [`BACKLOG.md`](../tasks/BACKLOG.md) only when landing into `main`.
+3. **Do not use `BACKLOG.md` as a live lock file:** Status lives in the thread and the Draft PR. Update [`BACKLOG.md`](../tasks/BACKLOG.md) only when landing into `main`.
 4. **The user merges to `main`.** Open Draft PRs early. Do not merge, force-push, or rebase someone else's lot unasked.
 5. **Commit only when the user asks.** Handoff is `git diff --stat` plus the CI commands you ran.

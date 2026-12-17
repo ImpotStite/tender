@@ -376,7 +376,7 @@ pub(crate) fn run(args: &AgentOnceArgs, prompt: &str) -> i32 {
                                     }
                                     break 130;
                                 }
-                                res = client.reply_permission(&req.id, decision, msg) => res,
+                                res = client.reply_permission(&req.session_id, &req.id, decision, msg) => res,
                             };
                             if let Err(err) = replied {
                                 eprintln!("{RED}Permission reply failed: {err}{RESET}");
@@ -391,7 +391,7 @@ pub(crate) fn run(args: &AgentOnceArgs, prompt: &str) -> i32 {
                                     }
                                     break 130;
                                 }
-                                res = client.reject_question(&req.id) => res,
+                                res = client.reject_question(&req.session_id, &req.id) => res,
                             };
                             if let Err(err) = rejected {
                                 eprintln!("{RED}Question reject failed: {err}{RESET}");

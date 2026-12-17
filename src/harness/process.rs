@@ -10,8 +10,6 @@ use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 
 use crate::harness::config::{xdg_cache_dir, xdg_config_dir, xdg_data_dir, xdg_state_dir};
-use crate::harness::types::wire::WireHealth;
-
 const MAX_LOG_LINES: usize = 500;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 const POLL_INTERVAL: Duration = Duration::from_millis(120);
@@ -181,7 +179,7 @@ fn apply_isolated_env_tokio(
         .env("XDG_CACHE_HOME", xdg_cache)
         .env("XDG_STATE_HOME", xdg_state);
     if let Some(password) = server_password {
-        cmd.env("OPENCODE_SERVER_USERNAME", "opencode")
+        cmd.env("OPENCODE_PASSWORD", password)
             .env("OPENCODE_SERVER_PASSWORD", password);
     }
 }
@@ -516,10 +514,6 @@ impl HarnessProcess {
             "127.0.0.1",
             "--port",
             port_string.as_str(),
-            "--pure",
-            "--print-logs",
-            "--log-level",
-            "WARN",
         ];
         let mut cmd = command_for_bin(bin, &serve_args);
         cmd.current_dir(&options.workspace)
@@ -596,7 +590,7 @@ impl HarnessProcess {
             )
         );
 
-        let health_url = format!("{base_url}/global/health");
+        let health_url = format!("{base_url}/api/info");
         let start = Instant::now();
         while start.elapsed() < STARTUP_TIMEOUT {
             if let Some(child) = proc.child.as_mut() {
@@ -615,9 +609,17 @@ impl HarnessProcess {
                 .await
             {
                 if resp.status().is_success() {
-                    if let Ok(health) = resp.json::<WireHealth>().await {
-                        if health.healthy {
-                            proc.version = health.version;
+                    if let Ok(info) = resp.json::<serde_json::Value>().await {
+                        let version = info
+                            .get("version")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        let healthy = info
+                            .get("healthy")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(!version.is_empty());
+                        if healthy && !version.is_empty() {
+                            proc.version = version.to_string();
                             return Ok(proc);
                         }
                     }

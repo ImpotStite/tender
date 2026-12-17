@@ -443,7 +443,6 @@ fn image_mime(path: &Path) -> Option<&'static str> {
     match ext.as_str() {
         "png" => Some("image/png"),
         "jpg" | "jpeg" => Some("image/jpeg"),
-        "gif" => Some("image/gif"),
         "webp" => Some("image/webp"),
         _ => None,
     }

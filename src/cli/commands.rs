@@ -21,17 +21,17 @@ impl Repl {
         let arg = parts.next().unwrap_or("").trim();
         match command.as_str() {
             "/quit" | "/q" | "/exit" => return false,
-            "/help" | "/aide" => print_help(),
-            "/clear" | "/new" | "/nouveau" => {
+            "/help" => print_help(),
+            "/clear" | "/new" => {
                 self.workspace = self.workspace_launch.clone();
                 self.conv = self.fresh_conversation();
                 println!(
                     "{DIM}Started a new conversation. The previous one is still in history.{RESET}\n"
                 );
             }
-            "/history" | "/hist" | "/historique" | "/sessions" => self.list_conversations(),
-            "/open" | "/ouvrir" | "/o" => self.open_conversation(arg),
-            "/delete" | "/supprimer" | "/suppr" | "/del" => self.delete_conversation(arg),
+            "/history" | "/hist" | "/sessions" => self.list_conversations(),
+            "/open" | "/o" => self.open_conversation(arg),
+            "/delete" | "/del" => self.delete_conversation(arg),
             "/export" | "/exp" => self.export_conversation(arg),
             "/system" => {
                 if arg.is_empty() {
@@ -57,7 +57,7 @@ impl Repl {
                     }
                 }
             }
-            "/reasoning" | "/think" | "/pensee" => {
+            "/reasoning" | "/think" => {
                 self.show_reasoning = !self.show_reasoning;
                 self.save_settings();
                 let state = if self.show_reasoning {
@@ -87,7 +87,7 @@ impl Repl {
                     println!("{DIM}Effort: {}.{RESET}\n", self.effort);
                 }
             }
-            "/max-tokens" | "/taille" => {
+            "/max-tokens" => {
                 let value = arg.parse::<u32>().unwrap_or(0);
                 if !(1..=api::MAX_OUTPUT_TOKENS).contains(&value) {
                     println!(
@@ -100,7 +100,7 @@ impl Repl {
                     println!("{DIM}Max output: {} tokens.{RESET}\n", self.max_tokens);
                 }
             }
-            "/model" | "/models" | "/modele" | "/modeles" | "/modèle" | "/modèles" => {
+            "/model" | "/models" => {
                 if arg.is_empty() {
                     self.show_models();
                 } else {
@@ -110,11 +110,11 @@ impl Repl {
             "/theme" | "/themes" => self.change_theme(arg),
             "/undo" | "/rewind" => self.undo(),
             "/regen" | "/retry" | "/regenerate" => self.regen(),
-            "/copy" | "/copier" => self.copy_last(arg == "code"),
+            "/copy" => self.copy_last(arg == "code"),
             "/fork" => self.fork(),
-            "/title" | "/titre" | "/rename" => self.rename(arg),
+            "/title" | "/rename" => self.rename(arg),
             "/cost" | "/stats" => self.print_stats(),
-            "/search" | "/recherche" | "/cherche" => self.search(arg),
+            "/search" => self.search(arg),
             "/workspace" | "/ws" | "/cwd" => self.set_workspace(arg),
             "/palette" => println!(
                 "{DIM}The action palette is available in the full-screen interface with Ctrl+P.{RESET}\n"

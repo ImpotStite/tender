@@ -8,12 +8,23 @@ use crate::harness::types::ModelOverride;
 
 pub const DEFAULT_ENDPOINT: &str = "https://api.fortytwo.network/v1";
 
-/// Published context window shared by Qwen and Nemotron in the Fortytwo catalog.
-pub const CONTEXT_TOKENS: u32 = 262_144;
-/// Published context window for DeepSeek V4.1 Flash in the Fortytwo catalog.
+pub const QWEN_MODEL: &str = "qwen/qwen4-35b-a3b";
+/// Retired id. Fortytwo serves it as Qwen4, at Qwen4 prices, until 23 January 2027, 12:00 UTC.
+pub const QWEN_RETIRED_MODEL: &str = "qwen/qwen3.8-27b";
+pub const DEEPSEEK_MODEL: &str = "deepseek/deepseek-v4.1-flash-1017";
+pub const NEMOTRON_MODEL: &str = "nvidia/nemotron-3.5-super-vl";
+
+pub const QWEN_CONTEXT_TOKENS: u32 = 1_048_576;
 pub const DEEPSEEK_CONTEXT_TOKENS: u32 = 1_048_576;
-/// Published maximum output size shared by the current Fortytwo catalog.
-pub const MAX_OUTPUT_TOKENS: u32 = 235_929;
+pub const NEMOTRON_CONTEXT_TOKENS: u32 = 262_144;
+/// Fallback window for an unknown paid id. Matches Qwen4.
+pub const CONTEXT_TOKENS: u32 = QWEN_CONTEXT_TOKENS;
+
+pub const QWEN_MAX_OUTPUT: u32 = 131_072;
+pub const DEEPSEEK_MAX_OUTPUT: u32 = 262_144;
+pub const NEMOTRON_MAX_OUTPUT: u32 = 235_929;
+/// Highest published output cap. `/max-tokens` accepts up to this, and each request is clamped per model.
+pub const MAX_OUTPUT_TOKENS: u32 = DEEPSEEK_MAX_OUTPUT;
 
 /// Dollars per million tokens: input, cached input, and output.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -27,24 +38,24 @@ pub struct ModelRates {
 /// Published rates for DeepSeek V4.1 Flash (`deepseek/deepseek-v4.1-flash-1017`).
 pub const DEEPSEEK_RATES: ModelRates = ModelRates {
     input: 0.30,
-    cached: 0.014,
+    cached: 0.006,
     output: 1.20,
     promotional: false,
 };
 
-/// List prices from the Fortytwo docs. Promotions are not shown there.
+/// List prices for Qwen4 (`qwen/qwen4-35b-a3b`). Promotions are not on the pricing page.
 pub const QWEN_CATALOG: ModelRates = ModelRates {
-    input: 0.425,
-    cached: 0.085,
-    output: 2.55,
+    input: 0.06,
+    cached: 0.003,
+    output: 0.36,
     promotional: false,
 };
 
-/// Current platform rates for Qwen (temporary 80% promotion vs catalog).
+/// Qwen4 platform rates, 20% below catalog through 29 December 2026, 12:00 UTC.
 pub const QWEN_RATES: ModelRates = ModelRates {
-    input: 0.085,
-    cached: 0.017,
-    output: 0.51,
+    input: 0.048,
+    cached: 0.0024,
+    output: 0.288,
     promotional: true,
 };
 
@@ -87,37 +98,52 @@ fn strip_free_suffix(model: &str) -> &str {
     }
 }
 
+fn catalog_id(model: &str) -> &str {
+    match strip_free_suffix(model) {
+        QWEN_RETIRED_MODEL => QWEN_MODEL,
+        other => other,
+    }
+}
+
 /// Billed Fortytwo rates for `model`. IDs ending in `:free` are $0.
 /// Unknown paid IDs fall back to the current Qwen rates.
 pub fn rates_for(model: &str) -> ModelRates {
     if is_free_model(model) {
         return FREE_RATES;
     }
-    match model.trim() {
-        "deepseek/deepseek-v4.1-flash-1017" => DEEPSEEK_RATES,
-        "qwen/qwen3.8-27b" => QWEN_RATES,
-        "nvidia/nemotron-3.5-super-vl" => NEMOTRON_RATES,
+    match catalog_id(model) {
+        DEEPSEEK_MODEL => DEEPSEEK_RATES,
+        NEMOTRON_MODEL => NEMOTRON_RATES,
         _ => QWEN_RATES,
     }
 }
 
 pub fn rates_are_known(model: &str) -> bool {
     let id = model.trim();
-    is_free_model(id)
-        || matches!(
-            id,
-            "deepseek/deepseek-v4.1-flash-1017"
-                | "qwen/qwen3.8-27b"
-                | "nvidia/nemotron-3.5-super-vl"
-        )
+    is_free_model(id) || matches!(catalog_id(id), DEEPSEEK_MODEL | QWEN_MODEL | NEMOTRON_MODEL)
 }
 
-/// Published context window in tokens for `model`.
+/// Published context window in tokens for `model`. A `:free` id keeps its base model's window.
 pub fn context_window_for(model: &str) -> u32 {
-    match strip_free_suffix(model) {
-        "deepseek/deepseek-v4.1-flash-1017" => DEEPSEEK_CONTEXT_TOKENS,
-        _ => CONTEXT_TOKENS,
+    match catalog_id(model) {
+        DEEPSEEK_MODEL => DEEPSEEK_CONTEXT_TOKENS,
+        NEMOTRON_MODEL => NEMOTRON_CONTEXT_TOKENS,
+        _ => QWEN_CONTEXT_TOKENS,
     }
+}
+
+/// Published maximum output for `model`.
+pub fn max_output_for(model: &str) -> u32 {
+    match catalog_id(model) {
+        DEEPSEEK_MODEL => DEEPSEEK_MAX_OUTPUT,
+        NEMOTRON_MODEL => NEMOTRON_MAX_OUTPUT,
+        _ => QWEN_MAX_OUTPUT,
+    }
+}
+
+/// Clamps a requested output cap to the model's published maximum.
+pub fn clamped_max_output(model: &str, requested: u32) -> u32 {
+    requested.clamp(1, max_output_for(model))
 }
 
 /// Parses optional `model_overrides` (`model_id -> { context, input, cached, output }`) from settings.
@@ -210,11 +236,11 @@ pub fn rates_note(model: &str) -> Option<String> {
         return Some("free tier ($0 per 1M tokens)".to_string());
     }
     let id = model.trim();
-    if id != "qwen/qwen3.8-27b" || !QWEN_RATES.promotional {
+    if catalog_id(id) != QWEN_MODEL || !QWEN_RATES.promotional {
         return None;
     }
     Some(format!(
-        "temporary promo, catalog {} / {} / {}",
+        "20% off until 29 December 2026, 12:00 UTC, catalog {} / {} / {}",
         format_per_million(QWEN_CATALOG.input),
         format_per_million(QWEN_CATALOG.cached),
         format_per_million(QWEN_CATALOG.output)
@@ -294,7 +320,7 @@ pub fn trim_chat_messages(messages: &mut Vec<Value>, budget: u32) -> usize {
     removed
 }
 
-pub const DEFAULT_MODEL: &str = "qwen/qwen3.8-27b";
+pub const DEFAULT_MODEL: &str = QWEN_MODEL;
 pub const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 pub const MISSING_API_KEY: &str =
     "No API key. Set FORTYTWO_API_KEY, or run Tender and enter it on first launch.";
@@ -522,7 +548,7 @@ async fn run_chat(
         "stream": true,
         "stream_options": { "include_usage": true },
         "reasoning_effort": request.effort,
-        "max_tokens": request.max_tokens,
+        "max_tokens": clamped_max_output(&request.model, request.max_tokens),
     });
     let resp = with_timeout(
         STREAM_IDLE_TIMEOUT,
@@ -1103,7 +1129,9 @@ mod tests {
             rates_for("deepseek/deepseek-v4.1-flash-1017"),
             DEEPSEEK_RATES
         );
+        assert_eq!(rates_for("qwen/qwen4-35b-a3b"), QWEN_RATES);
         assert_eq!(rates_for("qwen/qwen3.8-27b"), QWEN_RATES);
+        assert_eq!(rates_for("qwen/qwen4-35b-a3b:free"), FREE_RATES);
         assert_eq!(rates_for("nvidia/nemotron-3.5-super-vl"), NEMOTRON_RATES);
         assert_eq!(rates_for("nvidia/nemotron-3.5-super-vl:free"), FREE_RATES);
         assert_eq!(rates_for("anything:free"), FREE_RATES);
@@ -1115,9 +1143,11 @@ mod tests {
         assert!(!is_free_model("free/model-v1"));
         assert_eq!(rates_for("unknown-paid"), QWEN_RATES);
         assert!(!rates_are_known("unknown-paid"));
+        assert!(rates_are_known("qwen/qwen4-35b-a3b"));
         assert!(rates_are_known("qwen/qwen3.8-27b"));
         assert!(rates_are_known("custom/anything:free"));
         assert!(!rates_for("deepseek/deepseek-v4.1-flash-1017").promotional);
+        assert!(rates_for("qwen/qwen4-35b-a3b").promotional);
         assert!(rates_for("qwen/qwen3.8-27b").promotional);
         assert!(!rates_for("nvidia/nemotron-3.5-super-vl").promotional);
         assert_eq!(format_per_million(0.425), "$0.425");
@@ -1127,9 +1157,12 @@ mod tests {
         assert_eq!(format_per_million(0.15), "$0.15");
         assert_eq!(format_per_million(0.017), "$0.017");
         assert_eq!(format_per_million(0.0), "$0");
-        assert!(rates_note("qwen/qwen3.8-27b")
+        let qwen_note = rates_note("qwen/qwen4-35b-a3b").unwrap_or_default();
+        assert!(qwen_note.contains("20% off until 29 December 2026, 12:00 UTC"));
+        assert!(qwen_note.contains("$0.06"));
+        assert!(rates_note("qwen/qwen4-35b-a3b:free")
             .unwrap_or_default()
-            .contains("$0.425"));
+            .contains("free"));
         assert!(rates_note("custom/anything:free")
             .unwrap_or_default()
             .contains("free"));
@@ -1144,13 +1177,21 @@ mod tests {
             context_window_for("deepseek/deepseek-v4.1-flash-1017:free"),
             1_048_576
         );
-        assert_eq!(context_window_for("qwen/qwen3.8-27b:FREE"), 262_144);
-        assert_eq!(context_window_for("qwen/qwen3.8-27b"), 262_144);
+        assert_eq!(context_window_for("qwen/qwen4-35b-a3b"), 1_048_576);
+        assert_eq!(context_window_for("qwen/qwen4-35b-a3b:FREE"), 1_048_576);
+        assert_eq!(context_window_for("qwen/qwen3.8-27b"), 1_048_576);
+        assert_eq!(context_window_for("nvidia/nemotron-3.5-super-vl"), 262_144);
+        assert_eq!(max_output_for("qwen/qwen4-35b-a3b"), 131_072);
+        assert_eq!(max_output_for("deepseek/deepseek-v4.1-flash-1017"), 262_144);
+        assert_eq!(max_output_for("nvidia/nemotron-3.5-super-vl"), 235_929);
         assert_eq!(
             prompt_budget("deepseek/deepseek-v4.1-flash-1017", 2_048),
             1_048_576 - 2_048
         );
-        assert_eq!(prompt_budget("qwen/qwen3.8-27b", 2_048), 262_144 - 2_048);
+        assert_eq!(
+            prompt_budget("qwen/qwen4-35b-a3b", 2_048),
+            1_048_576 - 2_048
+        );
     }
 
     #[test]

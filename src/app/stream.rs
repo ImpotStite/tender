@@ -217,9 +217,10 @@ impl App {
                 "content": fresh_content
             }));
         }
+        let max_tokens = api::clamped_max_output(&self.model, self.max_tokens);
         let removed = api::trim_chat_messages(
             &mut payload,
-            api::prompt_budget_with_overrides(&self.model, self.max_tokens, &self.model_overrides),
+            api::prompt_budget_with_overrides(&self.model, max_tokens, &self.model_overrides),
         );
         if removed > 0 {
             self.push(Message::note(format!(
@@ -251,7 +252,7 @@ impl App {
             endpoint: api::endpoint(),
             model: self.model.clone(),
             effort: self.effort.clone(),
-            max_tokens: self.max_tokens,
+            max_tokens,
             messages: payload,
         };
         let (tx, rx) = unbounded_channel();
