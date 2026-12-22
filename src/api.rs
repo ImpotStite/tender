@@ -9,22 +9,29 @@ use crate::harness::types::ModelOverride;
 pub const DEFAULT_ENDPOINT: &str = "https://api.fortytwo.network/v1";
 
 pub const QWEN_MODEL: &str = "qwen/qwen4-35b-a3b";
-/// Retired id. Fortytwo serves it as Qwen4, at Qwen4 prices, until 23 January 2027, 12:00 UTC.
+/// Retired id. Fortytwo now returns `404 model_not_found`; kept for historical session lookups.
 pub const QWEN_RETIRED_MODEL: &str = "qwen/qwen3.8-27b";
-pub const DEEPSEEK_MODEL: &str = "deepseek/deepseek-v4.1-flash-1017";
+pub const DEEPSEEK_MODEL: &str = "deepseek/deepseek-v4.1-flash-1214";
+/// Previous id. Live API currently redirects it to `deepseek/deepseek-v4.1-flash-1214`.
+pub const DEEPSEEK_PREV_MODEL: &str = "deepseek/deepseek-v4.1-flash-1017";
+pub const LASER_BLUE_MODEL: &str = "fortytwo/laser-blue";
 pub const NEMOTRON_MODEL: &str = "nvidia/nemotron-3.5-super-vl";
 
 pub const QWEN_CONTEXT_TOKENS: u32 = 1_048_576;
 pub const DEEPSEEK_CONTEXT_TOKENS: u32 = 1_048_576;
+pub const LASER_BLUE_CONTEXT_TOKENS: u32 = 1_048_576;
 pub const NEMOTRON_CONTEXT_TOKENS: u32 = 262_144;
 /// Fallback window for an unknown paid id. Matches Qwen4.
 pub const CONTEXT_TOKENS: u32 = QWEN_CONTEXT_TOKENS;
 
 pub const QWEN_MAX_OUTPUT: u32 = 131_072;
 pub const DEEPSEEK_MAX_OUTPUT: u32 = 262_144;
+pub const LASER_BLUE_MAX_OUTPUT: u32 = 262_144;
 pub const NEMOTRON_MAX_OUTPUT: u32 = 235_929;
 /// Highest published output cap. `/max-tokens` accepts up to this, and each request is clamped per model.
 pub const MAX_OUTPUT_TOKENS: u32 = DEEPSEEK_MAX_OUTPUT;
+/// Published Fortytwo web search fee per search that returns results (empty results included).
+pub const WEB_SEARCH_COST_PER_REQUEST: f64 = 0.008;
 
 /// Dollars per million tokens: input, cached input, and output.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -35,12 +42,28 @@ pub struct ModelRates {
     pub promotional: bool,
 }
 
-/// Published rates for DeepSeek V4.1 Flash (`deepseek/deepseek-v4.1-flash-1017`).
+/// Published rates for DeepSeek V4.1 Flash 1214 (`deepseek/deepseek-v4.1-flash-1214`).
 pub const DEEPSEEK_RATES: ModelRates = ModelRates {
-    input: 0.30,
-    cached: 0.006,
-    output: 1.20,
+    input: 0.15,
+    cached: 0.003,
+    output: 0.60,
     promotional: false,
+};
+
+/// List prices for Laser Blue (`fortytwo/laser-blue`).
+pub const LASER_BLUE_CATALOG: ModelRates = ModelRates {
+    input: 0.225,
+    cached: 0.004,
+    output: 0.90,
+    promotional: false,
+};
+
+/// Laser Blue platform rates, 50% below catalog.
+pub const LASER_BLUE_RATES: ModelRates = ModelRates {
+    input: 0.113,
+    cached: 0.002,
+    output: 0.45,
+    promotional: true,
 };
 
 /// List prices for Qwen4 (`qwen/qwen4-35b-a3b`). Promotions are not on the pricing page.
@@ -51,11 +74,11 @@ pub const QWEN_CATALOG: ModelRates = ModelRates {
     promotional: false,
 };
 
-/// Qwen4 platform rates, 20% below catalog through 29 December 2026, 12:00 UTC.
+/// Qwen4 platform rates, 80% below catalog.
 pub const QWEN_RATES: ModelRates = ModelRates {
-    input: 0.048,
-    cached: 0.0024,
-    output: 0.288,
+    input: 0.012,
+    cached: 0.0006,
+    output: 0.072,
     promotional: true,
 };
 
@@ -101,6 +124,7 @@ fn strip_free_suffix(model: &str) -> &str {
 fn catalog_id(model: &str) -> &str {
     match strip_free_suffix(model) {
         QWEN_RETIRED_MODEL => QWEN_MODEL,
+        DEEPSEEK_PREV_MODEL => DEEPSEEK_MODEL,
         other => other,
     }
 }
@@ -113,6 +137,7 @@ pub fn rates_for(model: &str) -> ModelRates {
     }
     match catalog_id(model) {
         DEEPSEEK_MODEL => DEEPSEEK_RATES,
+        LASER_BLUE_MODEL => LASER_BLUE_RATES,
         NEMOTRON_MODEL => NEMOTRON_RATES,
         _ => QWEN_RATES,
     }
@@ -120,13 +145,18 @@ pub fn rates_for(model: &str) -> ModelRates {
 
 pub fn rates_are_known(model: &str) -> bool {
     let id = model.trim();
-    is_free_model(id) || matches!(catalog_id(id), DEEPSEEK_MODEL | QWEN_MODEL | NEMOTRON_MODEL)
+    is_free_model(id)
+        || matches!(
+            catalog_id(id),
+            DEEPSEEK_MODEL | LASER_BLUE_MODEL | QWEN_MODEL | NEMOTRON_MODEL
+        )
 }
 
 /// Published context window in tokens for `model`. A `:free` id keeps its base model's window.
 pub fn context_window_for(model: &str) -> u32 {
     match catalog_id(model) {
         DEEPSEEK_MODEL => DEEPSEEK_CONTEXT_TOKENS,
+        LASER_BLUE_MODEL => LASER_BLUE_CONTEXT_TOKENS,
         NEMOTRON_MODEL => NEMOTRON_CONTEXT_TOKENS,
         _ => QWEN_CONTEXT_TOKENS,
     }
@@ -136,6 +166,7 @@ pub fn context_window_for(model: &str) -> u32 {
 pub fn max_output_for(model: &str) -> u32 {
     match catalog_id(model) {
         DEEPSEEK_MODEL => DEEPSEEK_MAX_OUTPUT,
+        LASER_BLUE_MODEL => LASER_BLUE_MAX_OUTPUT,
         NEMOTRON_MODEL => NEMOTRON_MAX_OUTPUT,
         _ => QWEN_MAX_OUTPUT,
     }
@@ -235,16 +266,21 @@ pub fn rates_note(model: &str) -> Option<String> {
     if is_free_model(model) {
         return Some("free tier ($0 per 1M tokens)".to_string());
     }
-    let id = model.trim();
-    if catalog_id(id) != QWEN_MODEL || !QWEN_RATES.promotional {
-        return None;
+    match catalog_id(model.trim()) {
+        QWEN_MODEL if QWEN_RATES.promotional => Some(format!(
+            "80% off, catalog {} / {} / {}",
+            format_per_million(QWEN_CATALOG.input),
+            format_per_million(QWEN_CATALOG.cached),
+            format_per_million(QWEN_CATALOG.output)
+        )),
+        LASER_BLUE_MODEL if LASER_BLUE_RATES.promotional => Some(format!(
+            "50% off, catalog {} / {} / {}",
+            format_per_million(LASER_BLUE_CATALOG.input),
+            format_per_million(LASER_BLUE_CATALOG.cached),
+            format_per_million(LASER_BLUE_CATALOG.output)
+        )),
+        _ => None,
     }
-    Some(format!(
-        "20% off until 29 December 2026, 12:00 UTC, catalog {} / {} / {}",
-        format_per_million(QWEN_CATALOG.input),
-        format_per_million(QWEN_CATALOG.cached),
-        format_per_million(QWEN_CATALOG.output)
-    ))
 }
 
 pub fn prompt_budget(model: &str, max_output: u32) -> u32 {
@@ -332,6 +368,16 @@ pub struct UsageStats {
     pub prompt: u32,
     pub completion: u32,
     pub cached: Option<u32>,
+    pub web_search_requests: Option<u32>,
+}
+
+impl UsageStats {
+    pub fn cost(self, rates: ModelRates) -> f64 {
+        let token_cost = rates.cost(self.prompt, self.completion, self.cached.unwrap_or(0));
+        let search_cost =
+            f64::from(self.web_search_requests.unwrap_or(0)) * WEB_SEARCH_COST_PER_REQUEST;
+        token_cost + search_cost
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -758,8 +804,8 @@ pub fn parse_sse_data(line: &str) -> Option<&str> {
     }
 }
 
-/// Parses OpenAI/Fortytwo `usage` objects, supporting nested `prompt_tokens_details.cached_tokens`
-/// and top-level `cached_tokens` as a fallback.
+/// Parses OpenAI/Fortytwo `usage` objects, supporting nested `prompt_tokens_details.cached_tokens`,
+/// top-level `cached_tokens` as a fallback, and `server_tool_use.web_search_requests`.
 pub fn parse_usage_value(usage: &Value) -> Option<UsageStats> {
     let prompt = usage.get("prompt_tokens").and_then(Value::as_u64)?;
     let completion = usage.get("completion_tokens").and_then(Value::as_u64)?;
@@ -769,10 +815,16 @@ pub fn parse_usage_value(usage: &Value) -> Option<UsageStats> {
         .and_then(Value::as_u64)
         .or_else(|| usage.get("cached_tokens").and_then(Value::as_u64))
         .map(|count| count.min(u32::MAX as u64) as u32);
+    let web_search_requests = usage
+        .get("server_tool_use")
+        .and_then(|tool_use| tool_use.get("web_search_requests"))
+        .and_then(Value::as_u64)
+        .map(|count| count.min(u32::MAX as u64) as u32);
     Some(UsageStats {
         prompt: prompt.min(u32::MAX as u64) as u32,
         completion: completion.min(u32::MAX as u64) as u32,
         cached,
+        web_search_requests,
     })
 }
 
@@ -796,7 +848,7 @@ pub fn normalize_chat_request_body(body: &mut Value) {
     let Some(obj) = body.as_object_mut() else {
         return;
     };
-    if let Some(reasoning) = obj.get("reasoning") {
+    if let Some(reasoning) = obj.remove("reasoning") {
         let effort = reasoning
             .as_object()
             .and_then(|map| map.get("effort"))
@@ -807,9 +859,6 @@ pub fn normalize_chat_request_body(body: &mut Value) {
             if needs_effort {
                 obj.insert("reasoning_effort".to_string(), Value::String(effort));
             }
-            obj.remove("reasoning");
-        } else if reasoning.is_null() {
-            obj.remove("reasoning");
         }
     }
     for key in NULL_STRIP_KEYS {
@@ -907,23 +956,46 @@ fn http_error(status: reqwest::StatusCode, body: &str) -> String {
             .and_then(Value::as_str)
             .or_else(|| error.as_str());
         let code = error.get("code").and_then(Value::as_str);
+        let request_id = value
+            .get("request_id")
+            .and_then(Value::as_str)
+            .or_else(|| error.get("request_id").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let with_id = |text: String| match request_id {
+            Some(id) => format!("{text} [{id}]"),
+            None => text,
+        };
 
         if let Some(c) = code {
             if c == "context_length_exceeded" {
-                if let Some(msg) = message {
-                    return format!("Maximum context length exceeded. ({msg})");
-                }
-                return "Maximum context length exceeded.".to_string();
+                let text = match message {
+                    Some(msg) => format!("Maximum context length exceeded. ({msg})"),
+                    None => "Maximum context length exceeded.".to_string(),
+                };
+                return with_id(text);
             }
             let explanation = match c {
+                "invalid_request" => "Invalid request.",
+                "unsupported_content_type" => "Unsupported content type.",
+                "zdr_storage_not_supported" => {
+                    "Server-side storage is not supported (zero data retention)."
+                }
                 "invalid_api_key" => "The API key is invalid, expired, or disabled.",
+                "payment_hold" => "Credits are on hold after a payment dispute.",
                 "insufficient_quota" => "Credit balance depleted.",
                 "account_spend_limit_reached" => "Monthly account limit reached.",
+                "account_suspended" => "The account is suspended.",
+                "account_restricted" => "The account is restricted.",
+                "web_search_disabled" => "Web search is disabled for this API key or account.",
                 "billing_limit_exceeded" => "API key spending limit exceeded.",
                 "rate_limit_exceeded" => "Per-minute or per-hour request limit reached.",
                 "concurrency_limit_exceeded" => "Too many concurrent requests.",
+                "token_quota_exceeded" => "Free-model token quota exceeded. Try again later.",
                 "capacity_exhausted" => "Server capacity is temporarily exhausted.",
                 "model_not_found" => "Model not found or unavailable.",
+                "request_timeout" => "The request body timed out.",
+                "request_too_large" => "The request or image exceeds the size limit.",
                 "upstream_timeout" => "The upstream server timed out.",
                 "upstream_error" => "Internal server error during generation.",
                 "admission_unavailable" | "server_draining" => {
@@ -932,22 +1004,28 @@ fn http_error(status: reqwest::StatusCode, body: &str) -> String {
                 _ => "",
             };
             if !explanation.is_empty() {
-                if let Some(msg) = message {
-                    return format!("{explanation} ({msg})");
-                }
-                return explanation.to_string();
+                let text = match message {
+                    Some(msg) => format!("{explanation} ({msg})"),
+                    None => explanation.to_string(),
+                };
+                return with_id(text);
             }
         }
 
         if let Some(msg) = message {
-            return msg.to_string();
+            return with_id(msg.to_string());
         }
     }
 
     match status.as_u16() {
+        400 => "Invalid request.".into(),
         401 => "The API key was rejected or is invalid.".into(),
         402 => "Insufficient credits.".into(),
+        403 => "Access denied.".into(),
         404 => "Model or endpoint not found.".into(),
+        408 => "The request timed out.".into(),
+        413 => "The request or image exceeds the size limit.".into(),
+        415 => "Unsupported content type.".into(),
         429 => "Too many requests. Try again shortly.".into(),
         500..=599 => "Fortytwo Network service error.".into(),
         _ => format!("HTTP error {}.", status.as_u16()),
@@ -1012,6 +1090,7 @@ mod tests {
                 prompt: 12,
                 completion: 42,
                 cached: None,
+                web_search_requests: None,
             })]
         );
     }
@@ -1026,6 +1105,7 @@ mod tests {
                 prompt: 100,
                 completion: 50,
                 cached: Some(80),
+                web_search_requests: None,
             })]
         );
     }
@@ -1040,8 +1120,28 @@ mod tests {
     #[test]
     fn handles_http_status_errors() {
         assert_eq!(
+            http_error(reqwest::StatusCode::BAD_REQUEST, ""),
+            "Invalid request."
+        );
+        assert_eq!(
             http_error(reqwest::StatusCode::UNAUTHORIZED, ""),
             "The API key was rejected or is invalid."
+        );
+        assert_eq!(
+            http_error(reqwest::StatusCode::FORBIDDEN, ""),
+            "Access denied."
+        );
+        assert_eq!(
+            http_error(reqwest::StatusCode::REQUEST_TIMEOUT, ""),
+            "The request timed out."
+        );
+        assert_eq!(
+            http_error(reqwest::StatusCode::PAYLOAD_TOO_LARGE, ""),
+            "The request or image exceeds the size limit."
+        );
+        assert_eq!(
+            http_error(reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE, ""),
+            "Unsupported content type."
         );
         assert_eq!(
             http_error(reqwest::StatusCode::TOO_MANY_REQUESTS, ""),
@@ -1055,6 +1155,24 @@ mod tests {
             http_error(reqwest::StatusCode::PAYMENT_REQUIRED, ""),
             "Insufficient credits."
         );
+    }
+
+    #[test]
+    fn maps_fortytwo_error_codes_and_request_id() {
+        let body =
+            r#"{"error":{"code":"web_search_disabled","message":"off"},"request_id":"req_abc"}"#;
+        let text = http_error(reqwest::StatusCode::FORBIDDEN, body);
+        assert!(text.contains("Web search is disabled"));
+        assert!(text.contains("[req_abc]"));
+
+        let zdr = r#"{"error":{"code":"zdr_storage_not_supported","message":"no store"}}"#;
+        assert!(http_error(reqwest::StatusCode::BAD_REQUEST, zdr).contains("zero data retention"));
+
+        let hold = r#"{"error":{"code":"payment_hold"}}"#;
+        assert!(http_error(reqwest::StatusCode::PAYMENT_REQUIRED, hold).contains("on hold"));
+
+        let quota = r#"{"error":{"code":"token_quota_exceeded"}}"#;
+        assert!(http_error(reqwest::StatusCode::TOO_MANY_REQUESTS, quota).contains("token quota"));
     }
 
     #[test]
@@ -1126,9 +1244,20 @@ mod tests {
     #[test]
     fn published_rates_match_the_fortytwo_catalog() {
         assert_eq!(
+            rates_for("deepseek/deepseek-v4.1-flash-1214"),
+            DEEPSEEK_RATES
+        );
+        assert_eq!(
             rates_for("deepseek/deepseek-v4.1-flash-1017"),
             DEEPSEEK_RATES
         );
+        assert!(rates_are_known("deepseek/deepseek-v4.1-flash-1214"));
+        assert!(rates_are_known("fortytwo/laser-blue"));
+        assert_eq!(rates_for("fortytwo/laser-blue"), LASER_BLUE_RATES);
+        assert!(rates_for("fortytwo/laser-blue").promotional);
+        assert_eq!(context_window_for("fortytwo/laser-blue"), 1_048_576);
+        assert_eq!(max_output_for("fortytwo/laser-blue"), 262_144);
+        assert_eq!(max_output_for("deepseek/deepseek-v4.1-flash-1214"), 262_144);
         assert_eq!(rates_for("qwen/qwen4-35b-a3b"), QWEN_RATES);
         assert_eq!(rates_for("qwen/qwen3.8-27b"), QWEN_RATES);
         assert_eq!(rates_for("qwen/qwen4-35b-a3b:free"), FREE_RATES);
@@ -1158,14 +1287,18 @@ mod tests {
         assert_eq!(format_per_million(0.017), "$0.017");
         assert_eq!(format_per_million(0.0), "$0");
         let qwen_note = rates_note("qwen/qwen4-35b-a3b").unwrap_or_default();
-        assert!(qwen_note.contains("20% off until 29 December 2026, 12:00 UTC"));
+        assert!(qwen_note.contains("80% off"));
         assert!(qwen_note.contains("$0.06"));
+        let laser_note = rates_note("fortytwo/laser-blue").unwrap_or_default();
+        assert!(laser_note.contains("50% off"));
+        assert!(laser_note.contains("$0.225"));
         assert!(rates_note("qwen/qwen4-35b-a3b:free")
             .unwrap_or_default()
             .contains("free"));
         assert!(rates_note("custom/anything:free")
             .unwrap_or_default()
             .contains("free"));
+        assert!(rates_note("deepseek/deepseek-v4.1-flash-1214").is_none());
         assert!(rates_note("deepseek/deepseek-v4.1-flash-1017").is_none());
         assert!(rates_note("nvidia/nemotron-3.5-super-vl").is_none());
         assert!(rates_note("unknown-paid").is_none());
@@ -1229,19 +1362,25 @@ mod tests {
 
     #[test]
     fn parses_usage_details_and_fallback() {
+        let with_search = parse_usage_value(&json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 25,
+            "prompt_tokens_details": { "cached_tokens": 60 },
+            "cached_tokens": 10,
+            "server_tool_use": { "web_search_requests": 2 }
+        }))
+        .unwrap();
         assert_eq!(
-            parse_usage_value(&json!({
-                "prompt_tokens": 100,
-                "completion_tokens": 25,
-                "prompt_tokens_details": { "cached_tokens": 60 },
-                "cached_tokens": 10
-            })),
-            Some(UsageStats {
+            with_search,
+            UsageStats {
                 prompt: 100,
                 completion: 25,
                 cached: Some(60),
-            })
+                web_search_requests: Some(2),
+            }
         );
+        let expected_cost = DEEPSEEK_RATES.cost(100, 25, 60) + 2.0 * WEB_SEARCH_COST_PER_REQUEST;
+        assert!((with_search.cost(DEEPSEEK_RATES) - expected_cost).abs() < 1e-12);
         assert_eq!(
             parse_usage_value(&json!({
                 "prompt_tokens": 50,
@@ -1252,6 +1391,7 @@ mod tests {
                 prompt: 50,
                 completion: 12,
                 cached: Some(30),
+                web_search_requests: None,
             })
         );
         assert_eq!(parse_usage_value(&json!({ "prompt_tokens": 10 })), None);
@@ -1301,6 +1441,14 @@ mod tests {
         assert_eq!(existing.get("reasoning_effort"), Some(&json!("high")));
         assert_eq!(existing.get("max_tokens"), None);
         assert_eq!(existing.get("reasoning_extra"), Some(&Value::Null));
+
+        let mut effortless = json!({
+            "reasoning": { "enabled": true },
+            "messages": messages
+        });
+        normalize_chat_request_body(&mut effortless);
+        assert_eq!(effortless.get("reasoning"), None);
+        assert_eq!(effortless.get("reasoning_effort"), None);
     }
 
     #[test]

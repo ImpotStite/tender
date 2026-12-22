@@ -176,9 +176,9 @@ pub fn configured_model_ids(input: &OpenCodeConfigInput) -> BTreeSet<String> {
     };
     let mut model_ids = BTreeSet::new();
     for known in [
-        "deepseek/deepseek-v4.1-flash-1017",
-        "qwen/qwen4-35b-a3b",
-        "nvidia/nemotron-3.5-super-vl",
+        crate::api::LASER_BLUE_MODEL,
+        crate::api::DEEPSEEK_MODEL,
+        crate::api::QWEN_MODEL,
     ] {
         model_ids.insert(known.to_string());
         model_ids.insert(format!("{known}:free"));
@@ -232,7 +232,7 @@ pub fn build_opencode_config(input: &OpenCodeConfigInput) -> Value {
                     "input": rates.input,
                     "output": rates.output,
                     "cache_read": rates.cached,
-                    "cache_write": rates.input,
+                    "cache_write": 0.0,
                 },
                 "limit": {
                     "context": context,
@@ -433,9 +433,22 @@ mod tests {
             "http://127.0.0.1:43210/v1"
         );
         assert_eq!(
-            parsed["provider"]["fortytwo"]["models"]["deepseek/deepseek-v4.1-flash-1017"]["limit"]
+            parsed["provider"]["fortytwo"]["models"]["deepseek/deepseek-v4.1-flash-1214"]["limit"]
                 ["context"],
             1_048_576
+        );
+        assert_eq!(
+            parsed["provider"]["fortytwo"]["models"]["deepseek/deepseek-v4.1-flash-1214"]["limit"]
+                ["output"],
+            262_144
+        );
+        assert_eq!(
+            parsed["provider"]["fortytwo"]["models"]["fortytwo/laser-blue"]["limit"]["output"],
+            262_144
+        );
+        assert_eq!(
+            parsed["provider"]["fortytwo"]["models"]["fortytwo/laser-blue"]["cost"]["cache_write"],
+            0.0
         );
         assert_eq!(
             parsed["provider"]["fortytwo"]["models"]["qwen/qwen3.8-27b"]["limit"]["context"],

@@ -419,8 +419,7 @@ impl App {
                 if cached > 0 {
                     self.session_cached = self.session_cached.saturating_add(cached);
                 }
-                self.session_cost +=
-                    crate::api::rates_for(&self.model).cost(stats.prompt, stats.completion, cached);
+                self.session_cost += stats.cost(crate::api::rates_for(&self.model));
                 self.session_cost_tracked = true;
                 if let Some(message) = self
                     .messages

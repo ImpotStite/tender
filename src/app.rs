@@ -1813,27 +1813,34 @@ mod tests {
 
     #[test]
     fn estimates_costs_accurately() {
-        let deepseek = estimate_cost("deepseek/deepseek-v4.1-flash-1017", 1_000_000, 1_000_000, 0);
-        assert!((deepseek - 1.50).abs() < 1e-9);
+        let deepseek = estimate_cost("deepseek/deepseek-v4.1-flash-1214", 1_000_000, 1_000_000, 0);
+        assert!((deepseek - 0.75).abs() < 1e-9);
         let deepseek_cache =
             estimate_cost("deepseek/deepseek-v4.1-flash-1017", 1_000_000, 0, 1_000_000);
-        assert!((deepseek_cache - 0.006).abs() < 1e-9);
+        assert!((deepseek_cache - 0.003).abs() < 1e-9);
         let deepseek_partial = estimate_cost(
-            "deepseek/deepseek-v4.1-flash-1017",
+            "deepseek/deepseek-v4.1-flash-1214",
             1_000_000,
             500_000,
             200_000,
         );
-        assert!((deepseek_partial - 0.8412).abs() < 1e-9);
+        assert!((deepseek_partial - 0.4206).abs() < 1e-9);
+
+        let laser = estimate_cost("fortytwo/laser-blue", 1_000_000, 1_000_000, 0);
+        assert!((laser - 0.563).abs() < 1e-9);
+        let laser_cache = estimate_cost("fortytwo/laser-blue", 1_000_000, 0, 1_000_000);
+        assert!((laser_cache - 0.002).abs() < 1e-9);
+        let laser_partial = estimate_cost("fortytwo/laser-blue", 1_000_000, 0, 500_000);
+        assert!((laser_partial - 0.0575).abs() < 1e-9);
 
         let cost = estimate_cost("qwen/qwen4-35b-a3b", 1_000_000, 1_000_000, 0);
-        assert!((cost - 0.336).abs() < 1e-9);
+        assert!((cost - 0.084).abs() < 1e-9);
 
         let cached = estimate_cost("qwen/qwen4-35b-a3b", 1_000_000, 0, 1_000_000);
-        assert!((cached - 0.0024).abs() < 1e-9);
+        assert!((cached - 0.0006).abs() < 1e-9);
 
         let partial = estimate_cost("qwen/qwen4-35b-a3b", 1_000_000, 0, 200_000);
-        assert!((partial - 0.03888).abs() < 1e-9);
+        assert!((partial - 0.00972).abs() < 1e-9);
 
         let nemotron = estimate_cost("nvidia/nemotron-3.5-super-vl", 1_000_000, 1_000_000, 0);
         assert!((nemotron - 0.60).abs() < 1e-9);

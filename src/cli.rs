@@ -484,8 +484,7 @@ impl Repl {
         if cached > 0 {
             self.session_cached = self.session_cached.saturating_add(cached);
         }
-        self.session_cost +=
-            api::rates_for(&self.model).cost(stats.prompt, stats.completion, cached);
+        self.session_cost += stats.cost(api::rates_for(&self.model));
     }
 
     fn record(&mut self, user: String, answer: String, reasoning: String, partial: bool) {

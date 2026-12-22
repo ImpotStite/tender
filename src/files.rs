@@ -17,6 +17,7 @@ static REFRESHING: AtomicBool = AtomicBool::new(false);
 const MAX_FILES: usize = 4_000;
 const MAX_BYTES: u64 = 256 * 1024;
 const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_IMAGE_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_ATTACHMENT_BYTES: u64 = 1024 * 1024;
 const SKIP_DIRS: &[&str] = &[
     ".git",
@@ -155,17 +156,23 @@ struct Planned {
 }
 
 fn plan_mentions(text: &str, root: &Path) -> (Vec<Planned>, Vec<String>) {
-    let mut used = 0u64;
+    let mut used_text = 0u64;
+    let mut used_images = 0u64;
     let mut seen_paths = HashSet::new();
     let mut seen_unresolved = HashSet::new();
     let mut planned = Vec::new();
     let mut unresolved = Vec::new();
     for (_, _, token) in mentions(text) {
-        let remaining = MAX_ATTACHMENT_BYTES.saturating_sub(used);
-        match resolve_attachment_meta(root, &token, remaining) {
+        let rem_text = MAX_ATTACHMENT_BYTES.saturating_sub(used_text);
+        let rem_image = MAX_IMAGE_TOTAL_BYTES.saturating_sub(used_images);
+        match resolve_attachment_meta(root, &token, rem_text, rem_image) {
             Some((path, (label, is_image), len)) => {
                 if seen_paths.insert(path.clone()) {
-                    used = used.saturating_add(len);
+                    if is_image {
+                        used_images = used_images.saturating_add(len);
+                    } else {
+                        used_text = used_text.saturating_add(len);
+                    }
                     planned.push(Planned {
                         path,
                         label,
@@ -297,11 +304,12 @@ fn mentions(text: &str) -> Vec<(usize, usize, String)> {
 }
 
 /// Resolves a `@token` inside `root`, verifying image size or UTF-8 text validity (no NUL bytes)
-/// within `MAX_BYTES` so UI attachment labels match what `read_attachment` sends.
+/// within the remaining text/image budgets so UI attachment labels match what `read_attachment` sends.
 fn resolve_attachment_meta(
     root: &Path,
     token: &str,
-    remaining: u64,
+    remaining_text: u64,
+    remaining_image: u64,
 ) -> Option<(PathBuf, (String, bool), u64)> {
     let token = token.replace('\\', "/");
     if token.is_empty()
@@ -335,17 +343,14 @@ fn resolve_attachment_meta(
             continue;
         };
         let len = meta.len();
-        if len > remaining {
-            continue;
-        }
         let label = rel.to_string_lossy().replace('\\', "/");
         if image_mime(&path).is_some() {
-            if len > MAX_IMAGE_BYTES {
+            if len > MAX_IMAGE_BYTES || len > remaining_image {
                 continue;
             }
             return Some((path, (label, true), len));
         }
-        if len > MAX_BYTES || !is_valid_text_file(&path) {
+        if len > MAX_BYTES || len > remaining_text || !is_valid_text_file(&path) {
             continue;
         }
         return Some((path, (label, false), len));
@@ -799,9 +804,27 @@ mod tests {
         fs::write(folder.join("ok.rs"), "fn main() {}").unwrap();
         fs::write(folder.join(".git").join("config"), "gitdir").unwrap();
 
-        assert!(resolve_attachment_meta(&folder, ".env", MAX_ATTACHMENT_BYTES).is_none());
-        assert!(resolve_attachment_meta(&folder, ".git/config", MAX_ATTACHMENT_BYTES).is_none());
-        assert!(resolve_attachment_meta(&folder, "ok.rs", MAX_ATTACHMENT_BYTES).is_some());
+        assert!(resolve_attachment_meta(
+            &folder,
+            ".env",
+            MAX_ATTACHMENT_BYTES,
+            MAX_IMAGE_TOTAL_BYTES
+        )
+        .is_none());
+        assert!(resolve_attachment_meta(
+            &folder,
+            ".git/config",
+            MAX_ATTACHMENT_BYTES,
+            MAX_IMAGE_TOTAL_BYTES
+        )
+        .is_none());
+        assert!(resolve_attachment_meta(
+            &folder,
+            "ok.rs",
+            MAX_ATTACHMENT_BYTES,
+            MAX_IMAGE_TOTAL_BYTES
+        )
+        .is_some());
         assert!(expand_user("read @ok.rs", &folder).contains("fn main()"));
         assert!(!expand_user("read @.env", &folder).contains("SECRET"));
         assert!(!expand_user("read @.git/config", &folder).contains("gitdir"));
@@ -810,11 +833,11 @@ mod tests {
     }
 
     #[test]
-    fn attachment_sum_stops_past_one_mebibyte() {
+    fn image_budget_allows_up_to_four_mebibytes_separately_from_text() {
         let folder = std::env::temp_dir().join(format!("tender-budget-{}", std::process::id()));
         let _ = fs::remove_dir_all(&folder);
         fs::create_dir_all(&folder).unwrap();
-        let chunk = vec![0u8; (MAX_ATTACHMENT_BYTES / 2) as usize + 1];
+        let chunk = vec![0u8; (MAX_IMAGE_TOTAL_BYTES / 2) as usize + 1];
         fs::write(folder.join("a.png"), &chunk).unwrap();
         fs::write(folder.join("b.png"), &chunk).unwrap();
         let text = "see @a.png and @b.png";
